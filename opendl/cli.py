@@ -1,4 +1,4 @@
-"""OpenDL command-line interface."""
+﻿"""OpenDL command-line interface."""
 from __future__ import annotations
 
 import argparse
@@ -109,8 +109,8 @@ def build_parser() -> argparse.ArgumentParser:
     ssub.add_parser("ls"); sd = ssub.add_parser("rm"); sd.add_argument("id")
 
     mcp = sub.add_parser("mcp", help="run OpenDL MCP server (stdio or --http)"); mcp.add_argument("rest", nargs=argparse.REMAINDER)
-    svc = sub.add_parser("service", help="print user-service snippets (not auto-installed)"); svc.add_argument("--name", default="opendl"); svc.add_argument("--root", default="Downloads"); svc.add_argument("--port", type=int, default=8000)
-    conn = sub.add_parser("connect", help="connect to a remote OpenDL daemon/MCP (token + http; tunnel SSH)"); conn.add_argument("host"); conn.add_argument("--token", default=None)
+    svc = sub.add_parser("service", help="print user-service snippets (not auto-installed)"); svc.add_argument("--name", default="opendl"); svc.add_argument("--root", default="Downloads"); svc.add_argument("--port", type=int, default=8000); svc.add_argument("--install", action="store_true", help="write systemd user unit (not auto-start)"); svc.add_argument("--dest-dir", default=None); svc.add_argument("--token", default="CHANGE_ME")
+    conn = sub.add_parser("connect", help="connect to a remote OpenDL daemon/MCP (token + http; tunnel SSH)"); conn.add_argument("host"); conn.add_argument("--token", default=None); conn.add_argument("--local-port", type=int, default=None); conn.add_argument("--ssh-user", default=None); conn.add_argument("--ssh-port", type=int, default=22)
     sub.add_parser("metrics", help="render Prometheus-style metrics")
     logp = sub.add_parser("log", help="recent events"); logp.add_argument("-n", type=int, default=20); logp.add_argument("--json", action="store_true")
     sub.add_parser("config"); sub.add_parser("token"); sub.add_parser("status"); sub.add_parser("version")
@@ -298,3 +298,5 @@ def main(argv: Optional[list] = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+

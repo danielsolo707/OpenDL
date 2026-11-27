@@ -118,3 +118,19 @@ P10 **from-scratch BitTorrent** (optional, high-risk).
 ## H) Tests for every added feature
 
 48 tests (`tests/test_core.py` + `tests/test_mcp.py` + `TestSSRFRedirect`) + new `tests/test_extras.py`. Colab `python scripts/colab_test.py`. Local `python -m unittest discover`. 
+
+
+---
+## UPDATE (this round)
+**P1-P8 implemented + tested** (`opendl/extra2.py`, `tests/test_extra2.py`, 82 tests OK):
+P1 per-domain rate + `DomainAuth`(headers/cookie/basic/netrc/proxy/no-proxy/TLS) + `PerDomainLimiter`, `HttpEngine(domain_limiter=,auth=)`.
+P2 `BandwidthScheduler` + `in_time_window` + `Quota`.
+P3 `aria2_torrent_args` full BitTorrent passthrough + seeding ratio/time + DHT/LPD/PeX + tracker + web-seed + ports + upload limit.
+P4 `gpg_verify` + `cosign_verify` (honest False if binary/sig absent).
+P5 `ffmpeg_available` + `ffmpeg_convert` + `ytdlp_postprocess`.
+P6 TUI `/` search (`search_jobs`,`format_search`) + keys.
+P7 web dashboard full controls (pause/resume/cancel/rm + add).
+P8 `write_service` (dry-run + `opendl service --install` writes systemd user unit 0600, not auto-start) + `ssh_tunnel_command` + `connect_remote` (`opendl connect --local-port --ssh-user --ssh-port`).
+`opendl log`. `opendl service` prints snippets; not auto-installed; no secrets committed.
+**P9 Rust + P10 from-scratch BitTorrent remain out-of-scope.**
+**Colab was 404 this round; re-run `bash scripts/run_colab_tests.sh`.**

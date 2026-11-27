@@ -62,7 +62,7 @@ def _open_conn(scheme: str, host: str, port: int, timeout: int):
 
 
 def _http_get_range(url, start, end, headers, timeout, sink, limiter, progress,
-                    total, counter, lock, stop_event, pause_event, retries, chunk=CHUNK):
+                    total, counter, lock, stop_event, pause_event, retries, chunk=CHUNK, domain_limiter=None):
     """Download bytes [start, end] (inclusive) appending to open binary file `sink` at current pos."""
     scheme, host, port, path = _split_host(url)
     hdrs = dict(headers or {})
@@ -90,6 +90,8 @@ def _http_get_range(url, start, end, headers, timeout, sink, limiter, progress,
                 sink.write(block)
                 sink.flush()
                 limiter.acquire(len(block))
+                if domain_limiter is not None:
+                    domain_limiter.acquire(url, len(block))
                 with lock:
                     counter[0] += len(block)
                     if progress:
@@ -123,9 +125,13 @@ class HttpEngine:
         checksum: Optional[str] = None,
         timeout: int = 30,
         redirect_guard=None,
+        domain_limiter=None,
+        auth=None,
     ) -> str:
         dest = os.path.abspath(dest)
         os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+        if auth is not None and hasattr(auth, "headers_for"):
+            headers = auth.headers_for(url, headers)
         info = probe(url, headers=headers, timeout=timeout, redirect_guard=redirect_guard)
         if info.final_url:
             url = info.final_url  # follow redirects probed by `probe`
@@ -193,7 +199,7 @@ class HttpEngine:
                 try:
                     with open(segfile, "ab") as sink:
                         _http_get_range(url, rs, e, headers, timeout, sink, limiter, progress,
-                                        total, counter, lock, stop_event, pause_event, retries)
+                                        total, counter, lock, stop_event, pause_event, retries, domain_limiter=domain_limiter)
                 except _Canceled:
                     raise
                 except Exception as e:  # noqa
@@ -255,6 +261,8 @@ class HttpEngine:
             existing = os.path.getsize(part_path) if os.path.exists(part_path) else 0
             scheme, host, port, path = _split_host(url)
             hdrs = dict(headers or {})
+            if auth is not None and hasattr(auth, "headers_for"):
+                hdrs = auth.headers_for(url, hdrs)
             hdrs.setdefault("User-Agent", "OpenDL/0.1")
             lock = threading.Lock()
             if progress:
@@ -334,6 +342,9 @@ class HttpEngine:
             if got.lower() != checksum.lower():
                 raise DownloadError(f"checksum mismatch ({checksum_type}): got {got}, expected {checksum}")
         return dest
+
+
+
 
 
 

@@ -1,4 +1,4 @@
-"""Simple attractive web dashboard for OpenDL daemon (no extra deps). Served at `GET /`."""
+﻿"""Simple attractive web dashboard for OpenDL daemon (no extra deps). Served at `GET /`."""
 from __future__ import annotations
 
 DASHBOARD_HTML = """<!doctype html>
@@ -29,7 +29,7 @@ DASHBOARD_HTML = """<!doctype html>
 <div class="wrap">
  <div class="stats" id="stats"></div>
  <form id="addf"><input id="url" placeholder="https://example.com/file.zip  (or magnet:…)" autocomplete="off"><button>Add download</button></form>
- <table><thead><tr><th>File</th><th>Status</th><th>Progress</th><th>Speed</th><th>Size</th><th>ID</th></tr></thead><tbody id="rows"><tr><td colspan="6" class="empty">no downloads yet</td></tr></tbody></table>
+ <table><thead><tr><th>File</th><th>Status</th><th>Progress</th><th>Speed</th><th>Size</th><th>ID</th><th>Actions</th></tr></thead><tbody id="rows"><tr><td colspan="7" class="empty">no downloads yet</td></tr></tbody></table>
 </div>
 <script>
 const TOKEN = localStorage.getItem('opendl_token') || new URLSearchParams(location.search).get('token') || '';
@@ -37,6 +37,7 @@ if(new URLSearchParams(location.search).get('token')) localStorage.setItem('open
 const H={'Authorization':'Bearer '+TOKEN,'Content-Type':'application/json'};
 const human=n=>{n=+n||0;const u=['B','K','M','G','T'];let i=0;while(n>=1024&&i<u.length-1){n/=1024;i++}return n.toFixed(1)+u[i]};
 async function api(p,d){const r=await fetch(p,{method:d?'POST':'GET',headers:H,body:d?JSON.stringify(d):undefined});return r.json()}
+async function op(kind,id){const map={pause:'/api/pause',resume:'/api/resume',cancel:'/api/cancel',rm:'/api/rm'};await api(map[kind],{id});refresh();}
 async function refresh(){
  try{
   const [ls,st]=await Promise.all([api('/api/ls'),api('/api/status')]);
@@ -48,14 +49,15 @@ async function refresh(){
    `<div class=stat><b>${human(s.downloading_bytes_per_sec??0)}/s</b><small>speed</small></div>`;
   const jobs=(ls.data||[]).slice().sort((a,b)=>(b.created||0)-(a.created||0));
   const tb=document.getElementById('rows');
-  if(!jobs.length){tb.innerHTML='<tr><td colspan=6 class=empty>no downloads yet</td></tr>';return}
+  if(!jobs.length){tb.innerHTML='<tr><td colspan=7 class=empty>no downloads yet</td></tr>';return}
   tb.innerHTML=jobs.map(j=>`<tr>
     <td class=name title="${(j.filename||'').replace(/"/g,'')}">${j.filename||''}</td>
     <td><span class="st ${j.status}">${j.status}</span></td>
     <td><div class=bar><i style="width:${Math.min(100,j.progress||0)}%"></i></div> <span class=dim>${(j.progress||0).toFixed(1)}%</span></td>
-    <td>${j.speed?human(j.speed)+'/s':'-'}</td><td>${j.total?human(j.total):'-'}</td><td class=dim>${j.id}</td></tr>`).join('');
+    <td>${j.speed?human(j.speed)+'/s':'-'}</td><td>${j.total?human(j.total):'-'}</td><td class=dim>${j.id}</td><td><button onclick="op('pause','${j.id}')">⏸</button> <button onclick="op('resume','${j.id}')">▶</button> <button onclick="op('cancel','${j.id}')">⏹</button> <button onclick="op('rm','${j.id}')">🗑</button></td></tr>`).join('');
  }catch(e){}
 }
 document.getElementById('addf').addEventListener('submit',async e=>{e.preventDefault();const u=document.getElementById('url').value.trim();if(!u)return;await api('/api/add',{url:u});document.getElementById('url').value='';refresh();});
 refresh();setInterval(refresh,1000);
 </script></body></html>"""
+

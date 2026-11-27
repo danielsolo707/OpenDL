@@ -1,4 +1,4 @@
-"""Attractive terminal UI. `rich` if available; plain fallback. No-TTY safe.
+﻿"""Attractive terminal UI. `rich` if available; plain fallback. No-TTY safe.
 
 Keys (real TTY): q quit, p pause-all, r resume-all, x cancel-all, a add, +/- concurrency, ? help.
 """
@@ -112,6 +112,16 @@ def render_rich(mgr):
     console.print(panel)
 
 
+def search_jobs(mgr, query: str) -> list:
+    q = (query or "").lower()
+    return [j for j in mgr.list() if q in (j.filename or "").lower() or q in (j.url or "").lower() or q in j.id]
+
+
+def format_search(mgr, query: str) -> str:
+    js = search_jobs(mgr, query)
+    return "\\n".join(f"{j.id}  {j.status.value:<10} {j.filename or j.url}" for j in js) or "(no matches)"
+
+
 def handle_key(mgr, key: str) -> bool:
     """Process one key. Returns False to quit."""
     if not key:
@@ -188,3 +198,4 @@ def run_tui(mgr, interval: float = 1.0):
 
 def smoke(mgr) -> str:
     return render_once(mgr)
+
