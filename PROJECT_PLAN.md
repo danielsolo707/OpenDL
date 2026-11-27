@@ -193,3 +193,12 @@ Persistence در SQLite (`opendl.db`).
 - ویندوز path → `pathlib`, جلوگیری از traversal. 
 - وابستگی → stdlib هسته، extras اختیاری. 
 - «کاملاً بی‌نقص» → معیار قابل‌اثبات + تکرار + امتیاز صادقانه.
+
+
+
+---
+
+## UPDATE (final)
+**Implemented + tested (82 tests):** MCP (FastMCP 21 tools + resources + prompts + stdio + streamable-http + `TokenVerifier` + SSRF/scheme/path safety); **SSRF-via-redirect hardening**; mirrors/failover + fastest-mirror; checksum manifests (`.sha256/.md5/SHSUMS/SHA256SUMS`); **GPG/cosign**; **ffmpeg/yt-dlp** post; **watch-folder**; **RSS/Atom**; **notifications**; **metrics**; `opendl log`; **attractive rich TUI**; **web dashboard** + `/metrics`; **P1-P8** (`opendl/extra2.py`): per-domain rate + per-domain auth + proxy/TLS; bandwidth scheduling + quota; BitTorrent passthrough + seeding; `service` + `connect`. 
+**Bare `opendl` opens TUI.** `opendl tui`. `opendl web`. `opendl server`. `opendl mcp`. `opendl-mcp`. 
+**`service` + `connect`** now implemented. **Still out-of-scope:** P9 Rust, P10 from-scratch BitTorrent. `DanielEmpire` pre-existed; project in `OpenDL`. **`FEATURES_PLAN.md`.** **local git; user pushes to GitHub; no secrets.** CI `.github/workflows/ci.yml`.

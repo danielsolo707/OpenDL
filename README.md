@@ -1,138 +1,127 @@
-# OpenDL — unified terminal download manager
+﻿# OpenDL — unified terminal download manager (humans + AI agents)
 
-**OpenDL** (`opendl`) is a unified download manager that runs in the terminal. It merges the best features of **aria2**, **Surge**, **Ario**, **milmil7/dl**, **ytdlp-tui**, **ls-torrent-tui**, **rtorrent**, and **yt-dlp** into one project, and is itself **pure-Python** (stdlib-only core, Python 3.10+), so it runs anywhere — including **Google Colab** — with no required third-party packages.
+**OpenDL** (`opendl` 0.1.0) is a real, working **download manager for terminal users AND AI agents**. Pure-Python 3.10+ core (stdlib-only, no required third-party deps); **attractive TUI**; full **CLI**; headless **daemon + web dashboard**; **MCP** server; queues; scheduling; hooks; optional `aria2c` / `yt-dlp` / `qBittorrent`. **82 tests.**
 
-> Status: working core + CLI + daemon + TUI + queue/scheduling + persistence + optional backends, with a full test suite. See `PROJECT_PLAN.md`, `HANDOFF.md`, and the final score in `HANDOFF.md`. Nothing here claims absolute perfection; run the tests.
-
----
-
-## Features
-
-- **Protocols**: HTTP/HTTPS (pure-Python core); **FTP/SFTP/BitTorrent/Metalink** via optional `aria2c`; **video/audio** via optional `yt-dlp`; **qBittorrent** Web-API adapter; `magnet`/`.torrent` + web-seed; local files.
-- **Multi-segment downloads** (configurable connections), **resume** (`.opendl` + SQLite), **retries**, **speed limiting** (token bucket), **checksum** verification (sha256/sha1/md5/sha512), **atomic** finalize, **size** checks.
-- **Queue**: named queues, priorities, **concurrency**, **pause/resume/cancel**, `refresh`, `rm [--purge]`, **restart-resume** (SQLite).
-- **Scheduling**: one-time / daily / weekly / interval + start/stop windows + timezone (Ario-style).
-- **Event hooks**: `on_success` / `on_stop`, non-interactive, env vars (`OPENDL_*`).
-- **Auto categorization**: Video/Music/Document/Archive/Program/Image/Other + per-category folders (Ario-style).
-- **Interfaces**: `opendl` **CLI**, **headless daemon** (HTTP JSON + **bearer token**), **TUI** (`rich` if installed; plain fallback; no-TTY safe), **`fetch`** without daemon, **batch** `--batch`, **`--confirm`**, **versioned JSON schema** (`--output-version 1`).
-- **CLI verbs**: `add|get`, `ls`, `pause`, `resume`, `refresh`, `limit`, `rm`, `cancel`, `wait`, `fetch`, `server`, `queue`, `schedule`, `config`, `token`, `status`, `tui`, `version`.
-- **Security**: token file (0600), no secrets in repo, filename sanitization + path-traversal protection, non-interactive hooks, local-only daemon by default.
+> MCP (agents), humans, TUI, web, CLI all share one `DownloadManager`, one queue, one persistence (`opendl.db`), one safe output.
 
 ---
 
 ## Install
 
 ```bash
-# from source
-pip install -e .
-# or run without installing
-python -m opendl --help
-
-# optional
-pip install rich          # prettier TUI
-pip install yt-dlp        # video/audio backend
-# aria2c binary on PATH    # BitTorrent/FTP/SFTP/Metalink backend (apt install aria2 / winget install aria2.aria2)
+git clone <this-repo> && cd OpenDL
+pip install -e .            # core; `opendl` + `opendl-mcp` on PATH
+pip install -e ".[mcp]"     # + FastMCP for MCP
+pip install -e ".[all]"     # + rich + yt-dlp + fastmcp
+# optional external engines:
+#   aria2c on PATH  (apt install aria2 / winget install aria2.aria2)
+#   yt-dlp          (pip install yt-dlp)
 ```
 
-CLI entry point: `opendl`. 
+CLI entries: `opendl`, `opendl-mcp`. No required third-party core deps.
 
 ---
 
-## Quick start
+## Quick start — **TUI**
 
 ```bash
-# add + run a queue
-opendl -o ~/Downloads add https://example.com/file.zip
-opendl --max-concurrent 4 tui
-
-# one-shot, no daemon
-opendl fetch https://example.com/file.zip -o ~/Downloads --checksum <sha256>
-
-# multi-connection + speed limit + checksum
-opendl --connections 8 --max-download-limit 5000000 fetch https://example.com/big.iso
-
-# batch
-opendl add --batch urls.txt --confirm
-
-# backend selection
-opendl --backend aria2 fetch https://example.com/file.torrent
-opendl --backend ytdlp fetch https://www.youtube.com/watch?v=...
-
-# headless daemon + token
-opendl server start --port 1700 --token "$OPENDL_TOKEN"
-curl -H "Authorization: Bearer $OPENDL_TOKEN" http://127.0.0.1:1700/api/ls
-curl -H "Authorization: Bearer $OPENDL_TOKEN" -d '{"url":"https://example.com/f"}' http://127.0.0.1:1700/api/add
-
-# scheduling
-opendl schedule add --kind daily --at 02:00 --url https://example.com/backup.tar.gz
-
-# versioned JSON
-opendl ls --json --output-version 1
+opendl                      # bare `opendl` OPENS THE ATTRACTIVE TUI
+opendl tui                  # explicit
+opendl -o Downloads         # choose download dir
 ```
 
----
+TUI keys: `q` quit, `p` pause-all, `r` resume-all, `x` cancel-all, `a` add, `+/-` concurrency, `/` search, `?` help. (`rich` if installed; plain fallback; no-TTY safe.)
 
-## TUI keys (plain + rich)
+## Web dashboard
 
-Navigate list; `q` quit; `p` pause-all; `r` resume-all; `x` cancel-all; `a` add; `+`/`-` concurrency. (Keyboard needs a real TTY; CLI/daemon always work. Smoke rendering without a TTY is tested.)
+```bash
+opendl web --port 1700                 # → http://127.0.0.1:1700/   (GET / + /dashboard + /metrics)
+opendl server start --port 1700        # headless daemon API (+ web at /)
+opendl server start --port 1700 --token "$TOKEN"
+```
 
----
+Browser: `http://127.0.0.1:1700/?token=$TOKEN`. Local-only by default; **token + TLS + not publicly exposed**.
+
+## CLI
+
+```bash
+opendl add URL...                 # queue            opendl add --batch urls.txt --confirm
+opendl fetch URL -o Dir           # one-shot         opendl --connections 8 --max-download-limit 5000000 fetch URL
+opendl ls [--json|--output-version 1]                  opendl status        opendl log -n 20
+opendl pause ID   opendl resume ID   opendl cancel ID   opendl refresh ID [URL]   opendl rm ID [--purge]   opendl limit ID N
+opendl wait [ID...]               opendl queue ...    opendl schedule add|ls|rm   opendl schedule add --kind daily --at 02:00 --url URL
+opendl metrics                    opendl service [--install]   opendl connect HOST [--local-port N --ssh-user U] [--token T]
+opendl config                     opendl token       opendl mcp [...]   opendl version   opendl --help
+```
+
+- **backends**: `--backend auto|http|native|aria2|ytdlp`; `opendl --backend aria2 fetch X.torrent`; `opendl --backend ytdlp fetch VIDEO_URL`. 
+- **speed/quality**: `--connections`, `--max-download-limit` (bytes/s), `--max-concurrent`, `--retries`, `--checksum`, `--checksum-type sha256|sha1|md5|sha512`, `--no-categorize`. 
+- **output**: `--output/-o`, `--json`, `--output-version 1`, `--versioned schema`. 
+
+## Features
+
+- **Multi-segment + resume** (`.opendl` + SQLite); **retries + backoff**; **speed-limit** (token-bucket; global + per-job + per-queue + **per-domain**); **checksum** + **`.sha256/.md5/SHSUMS/SHA256SUMS`** + **GPG/cosign**; **atomic finalize**; **size**; **mirrors/failover + fastest-mirror**; **redirect** (safe); **no-range fallback**. 
+- **Protocols**: HTTP/HTTPS core; **FTP/SFTP/BitTorrent/Metalink** via `aria2c`; **magnet/.torrent + web-seed + DHT + tracker + seeding ratio/time**; **video/audio** via `yt-dlp`; **qBittorrent**; local. 
+- **Queue**: named queues; priority; concurrency; pause/resume/cancel; `refresh`; `rm --purge`; `wait`. 
+- **Scheduling**: `at`/`daily`/`weekly`/`interval` + start/stop window + `tz`. 
+- **Hooks**: `on_success`/`on_stop` + **webhook/notify** + events. 
+- **Auto-categorize** + per-category rules. **watch-folder**. **RSS/Atom**. **profiles**. **post-processing** (extract/move/rename/**ffmpeg**/yt-dlp-post/hook). 
+- **`opendl metrics` + `/metrics`. `opendl log`.** 
+- **MCP** (21 tools + resources + prompts; stdio + streamable-http; **token**; safety). 
+- **`service` + `connect`** (user-service snippets + SSH tunnel; not auto-installed; local-only + token + TLS). 
+- **`opendl.colab` + `scripts/`**. 
 
 ## MCP (AI agents)
 
-OpenDL ships a **Model Context Protocol** server for agents (download manager for **humans AND agents**). See `MCP_PLAN.md`.
-
 ```bash
-pip install -e ".[mcp]"            # or: pip install fastmcp
-opendl-mcp                          # stdio (local agent spawns it)
-opendl mcp --root Downloads         # same, as subcommand
-opendl-mcp --http --port 8000 --token "$OPENDL_MCP_TOKEN"   # streamable-http (local-only + token)
+pip install -e ".[mcp]"
+opendl-mcp                                 # stdio
+opendl mcp --root Downloads                # subcommand
+opendl-mcp --http --port 8000 --token "$OPENDL_MCP_TOKEN" --allowed-roots Downloads   # streamable-http (local-only + token)
 ```
-
-**21 tools**: `opendl_add`, `opendl_fetch`, `opendl_ls`, `opendl_status`, `opendl_pause`, `opendl_resume`, `opendl_cancel`, `opendl_refresh`, `opendl_rm(purge)`, `opendl_limit`, `opendl_wait`, `opendl_queue_add`, `opendl_queue_ls`, `opendl_schedule_add`, `opendl_schedule_ls`, `opendl_schedule_rm`, `opendl_events`, `opendl_config`, `opendl_checksum`, `opendl_stats`, `opendl_version`. **Resources**: `opendl://version|config|jobs|jobs/{id}|queues|schedules|events`, `opendl://jobs/{id}/file`. **Prompts**: `download`, `download-and-summarize`, `batch-download`, `check-download`.
-
-**Agent safety**: scheme allowlist; **SSRF protection** (block private/loopback/link-local/metadata; DNS-resolve + re-check); `file://` blocked; embedded credentials blocked; **path sandbox** to allowed roots; no arbitrary local read; **no secrets** in output; **caps**; `purge` explicit; **bearer token** for http. Shares one `DownloadManager` with CLI/TUI/daemon + the same JSON-safe output.
 
 ```json
 { "mcpServers": { "opendl": { "command": "opendl-mcp", "args": ["--root", "Downloads"] } } }
 ```
 
----
+**21 tools**: `opendl_add`, `opendl_fetch`, `opendl_ls`, `opendl_status`, `opendl_pause`, `opendl_resume`, `opendl_cancel`, `opendl_refresh`, `opendl_rm`, `opendl_limit`, `opendl_wait`, `opendl_queue_add`, `opendl_queue_ls`, `opendl_schedule_add`, `opendl_schedule_ls`, `opendl_schedule_rm`, `opendl_events`, `opendl_config`, `opendl_checksum`, `opendl_stats`, `opendl_version`. 
+**Resources**: `opendl://version|config|jobs|jobs/{id}|queues|schedules|events`, `opendl://jobs/{id}/file`. **Prompts**: `download`, `download-and-summarize`, `batch-download`, `check-download`. 
+
+**Agent safety**: scheme allowlist; **SSRF** (initial + **redirect re-validation**; block private/loopback/link-local/metadata; DNS-resolve); `file://` blocked; embedded-creds blocked; path sandbox; no arbitrary local read; no secrets; `purge` explicit; **`TokenVerifier`**; caps. 
+
+## Security
+
+- token **0600**; **no secrets in repo**; `.gitignore`; `redact`. 
+- `sanitize_filename` + **traversal protection**. 
+- hooks non-interactive; no auto `sudo`. local-only default; token; TLS; no public exposure; SSH tunnel. 
 
 ## Layout
 
 ```
-opendl/
-  model.py ratelimit.py probe.py categorize.py store.py hooks.py scheduler.py
-  core.py                 # DownloadManager
-  engine/http.py          # pure-Python multi-segment + resume + limit + checksum
-  engine/aria2.py         # aria2c JSON-RPC (optional)
-  engine/ytdlp.py         # yt-dlp (optional)
-  engine/qbittorrent.py   # qBittorrent Web API (optional)
-  daemon.py cli.py tui.py colab.py
-tests/                    # unittest suite (stdlib only)
-scripts/colab_test.py     # run tests on Colab
-scripts/run_colab_tests.sh
-PROJECT_PLAN.md HANDOFF.md
+opendl/  model ratelimit probe categorize store hooks scheduler core cli daemon tui webui colab
+         mcp_server mcp_safety extras extra2
+         engine/http engine/aria2 engine/ytdlp engine/qbittorrent
+tests/   test_core test_mcp test_extras test_extra2 rangeserver   (82 tests)
+scripts/ colab_test.py run_colab_tests.sh
+PROJECT_PLAN.md MCP_PLAN.md FEATURES_PLAN.md HANDOFF.md CONTRIBUTING.md
+pyproject.toml LICENSE .gitignore
 ```
-
----
 
 ## Test
 
 ```bash
 python -m unittest discover -v          # local
 python scripts/colab_test.py            # inside Colab
-bash scripts/run_colab_tests.sh         # orchestrate fresh Colab VM via `colab` CLI
+bash scripts/run_colab_tests.sh         # orchestrate fresh Colab VM (`colab` CLI)
 ```
 
-Tests use a **local Range-capable HTTP server** + random files + **sha256**; no internet needed (plus optional real backends when `aria2c`/`yt-dlp` are present).
+Tests use a **local Range-capable HTTP server** + random files + **sha256**; no internet required. **Honest**: not "absolutely perfect"; see `FEATURES_PLAN.md` for ✅/🟡/⬜/❌. 
 
----
+## Contributing / GitHub
 
-## Honesty / limits
+See `CONTRIBUTING.md`. Local repo; **you** `git remote add origin …` + `git push`. **No secrets** are tracked. CI `.github/workflows/ci.yml`. 
 
-- Core verifies **size + checksum + resume**; it is not a re-implementation of full BitTorrent (uses `aria2c`/`rtorrent`/qBittorrent for that).
-- **TUI interaction keys require a real TTY**; headless/CLI/daemon always work. Verified **smoke** rendering without a TTY.
-- Optional backends are used **only if** `aria2c`/`yt-dlp` are installed; core works without them.
-- Run the test suite on your platform; results are evidence, not a guarantee. See `HANDOFF.md` for verified vs not-verified and the **score**.
+## License
+
+MIT.
+

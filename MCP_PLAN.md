@@ -1,7 +1,7 @@
-# OpenDL + MCP — Plan (humans AND agents)
+﻿# OpenDL + MCP — Plan (humans AND agents)
 
 > **Goal:** turn OpenDL into a **download manager for humans and AI agents**. Humans keep CLI + TUI + daemon; **agents connect over MCP (Model Context Protocol)** and can add/download/manage downloads. 
-> Status: **plan only** — nothing here is implemented yet. Core `opendl` + 33 tests remain green.
+> Status: **implemented** (`opendl.mcp_server`, `opendl.mcp_safety`, `opendl-mcp`, 21 tools + resources + prompts, stdio + http + token, safety). Core `opendl` + **82 tests** green. `service`+`connect` implemented. (P9 Rust / P10 from-scratch BT remain out-of-scope; see `FEATURES_PLAN.md`.)
 
 ---
 
@@ -183,4 +183,7 @@ P0 recap+plan → P1 `mcp_server` skeleton + 1 tool → P2 full tools → P3 res
 - Remote http transport needs token + local-only + TLS + not exposed publicly. 
 - "for agents" doesn't mean agents can read arbitrary local files; only confined download artifacts.
 
-**Not implemented yet.** Next: implement P1+ on `C:\Users\ASUS\Desktop\DanielEmpire\OpenDL`.
+**Implemented.** `opendl/mcp_server.py`, `mcp_safety.py`, `opendl-mcp`, `opendl mcp`, `[mcp]`, `MCP_PLAN.md`, `tests/test_mcp.py`, **82 tests**. (Project at `C:\Users\ASUS\Desktop\DanielEmpire\OpenDL`.)
+
+
+

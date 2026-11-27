@@ -134,3 +134,10 @@ P8 `write_service` (dry-run + `opendl service --install` writes systemd user uni
 `opendl log`. `opendl service` prints snippets; not auto-installed; no secrets committed.
 **P9 Rust + P10 from-scratch BitTorrent remain out-of-scope.**
 **Colab was 404 this round; re-run `bash scripts/run_colab_tests.sh`.**
+
+
+
+---
+
+## FINAL STATE
+**82 tests `OK`.** Bare `opendl`->TUI; `opendl tui`; `opendl web`; `opendl server`; `opendl mcp`/`opendl-mcp`; `opendl service [--install]`; `opendl connect [--local-port --ssh-user]`; `opendl log`; `opendl metrics`. Folder tidied; docs synced; GitHub-ready (`.github/workflows/ci.yml`, `CONTRIBUTING.md`, `.gitignore`, `LICENSE`, no secrets). **Local repo; user pushes.** Remaining: P9 Rust, P10 from-scratch BT, full proxy/TLS wire, auto-install, absolute perfection. 

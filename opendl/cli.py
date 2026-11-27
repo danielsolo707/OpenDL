@@ -90,6 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
     common(f)
 
     srv = sub.add_parser("server", help="run headless daemon")
+    web = sub.add_parser("web", help="run daemon + web dashboard"); web.add_argument("--port", type=int, default=1700); web.add_argument("--host", default="127.0.0.1"); web.add_argument("--token", default=None)
     srv.add_argument("action", nargs="?", default="start", choices=["start", "status", "stop"])
     srv.add_argument("--port", type=int, default=1700)
     srv.add_argument("--host", default="127.0.0.1")
@@ -218,6 +219,10 @@ def main(argv: Optional[list] = None) -> int:
             if args.json or args.output_version == 1:
                 _json(results, version1=args.output_version == 1)
             return 0 if all(r["ok"] for r in results) else 1
+
+        if cmd == "web":
+            from . import daemon
+            mgr.start(); daemon.serve(mgr, host=args.host, port=args.port, token=args.token); return 0
 
         if cmd == "server":
             from . import daemon

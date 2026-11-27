@@ -1,4 +1,4 @@
-__pycache__/
+﻿__pycache__/
 *.py[cod]
 *.egg-info/
 .eggs/
@@ -22,3 +22,21 @@ opendl.token
 # editor
 .vscode/
 .idea/
+
+# downloads / runtime artifacts
+*.opendl
+*.opendl-parts/
+.opendl-parts/
+Archive/
+Video/
+Music/
+Document/
+Program/
+Image/
+Other/
+Downloads/
+/downloads/
+*.part
+*.aria2
+*.torrent
+
