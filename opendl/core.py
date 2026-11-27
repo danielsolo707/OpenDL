@@ -482,6 +482,9 @@ class DownloadManager:
     # ---------------- standalone fetch (no daemon) ----------------
     def fetch(self, url: str, dest_dir: Optional[str] = None, **kw) -> str:
         job = self.add(url, dest_dir=dest_dir, **kw)
+        # local file: already completed + copied by _add_local_file
+        if job.status == Status.COMPLETED and job.dest and os.path.exists(job.dest):
+            return job.dest
         self._active.add(job.id)
         try:
             self._run_job(job.id)
