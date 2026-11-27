@@ -152,6 +152,10 @@ def _make_handler(mgr: DownloadManager, token: str):
                     self._send({"ok": mgr.set_limit(body["id"], int(body.get("bytes_per_sec", 0)))})
                 elif path == "/api/refresh":
                     self._send({"ok": mgr.refresh(body["id"], body.get("url"))})
+                elif path == "/api/queue_add":
+                    from .model import Queue
+                    mgr.add_queue(Queue(name=body["name"], concurrency=int(body.get("concurrency", 4)), speed_limit=int(body.get("speed_limit", 0))))
+                    self._send({"ok": True})
                 elif path == "/api/schedule":
                     from .model import Schedule
                     s = Schedule(**body); mgr.add_schedule(s); self._send({"ok": True, "data": s.to_dict()})

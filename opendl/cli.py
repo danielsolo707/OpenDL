@@ -115,7 +115,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("metrics", help="render Prometheus-style metrics")
     logp = sub.add_parser("log", help="recent events"); logp.add_argument("-n", type=int, default=20); logp.add_argument("--json", action="store_true")
     sub.add_parser("config"); sub.add_parser("token"); sub.add_parser("status"); sub.add_parser("version")
-    tui = sub.add_parser("tui"); tui.add_argument("--interval", type=float, default=1.0)
+    tui = sub.add_parser("tui"); tui.add_argument("--interval", type=float, default=1.0); tui.add_argument("--host", default=None, help="connect TUI to a running `opendl web`/`opendl server` daemon (same live backend)"); tui.add_argument("--token", default=None)
     return p
 
 
@@ -310,5 +310,6 @@ def main(argv: Optional[list] = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
 
 

@@ -2,7 +2,7 @@
 
 **OpenDL** (`opendl` 0.1.0) is a real, working **download manager for terminal users AND AI agents**. Pure-Python 3.10+ core (stdlib-only, no required third-party deps); **attractive TUI**; full **CLI**; headless **daemon + web dashboard**; **MCP** server; queues; scheduling; hooks; optional `aria2c` / `yt-dlp` / `qBittorrent`. **82 tests.**
 
-> MCP (agents), humans, TUI, web, CLI all share one `DownloadManager`, one queue, one persistence (`opendl.db`), one safe output.
+> **Precise sharing model:** MCP/web/server/CLI/TUI use the **same `DownloadManager` core** + **same `opendl.db`** (SQLite; persistent jobs/queues/schedules/events) **if `-o`/`--db` is the same**. But separate **processes** have separate in-memory runtime (`_active`, pause/stop flags, scheduler, workers, rate-limiters). **`opendl tui` is local by default; `opendl tui --host … --token …` connects the TUI to a running `opendl web`/`opendl server` daemon** (`opendl.remote.RemoteMgr`, `/api`, token) so TUI + web share **one live backend process**.
 
 ---
 
@@ -26,7 +26,9 @@ CLI entries: `opendl`, `opendl-mcp`. No required third-party core deps.
 
 ```bash
 opendl                      # bare `opendl` OPENS THE ATTRACTIVE TUI
-opendl tui                  # explicit
+opendl tui                  # explicit (local)
+opendl web --port 1700      # backend + web
+opendl tui --host http://127.0.0.1:1700 --token TOKEN   # TUI on the SAME live backend
 opendl -o Downloads         # choose download dir
 ```
 
@@ -36,6 +38,7 @@ TUI keys: `q` quit, `p` pause-all, `r` resume-all, `x` cancel-all, `a` add, `+/-
 
 ```bash
 opendl web --port 1700                 # → http://127.0.0.1:1700/   (GET / + /dashboard + /metrics)
+# + `opendl tui --host http://127.0.0.1:1700 --token TOKEN`  → TUI on same live backend
 opendl server start --port 1700        # headless daemon API (+ web at /)
 opendl server start --port 1700 --token "$TOKEN"
 ```
