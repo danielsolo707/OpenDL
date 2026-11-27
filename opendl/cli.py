@@ -42,7 +42,7 @@ def _json(obj, version1=False):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="opendl", description="OpenDL — unified terminal download manager")
+    p = argparse.ArgumentParser(prog="opendl", description="OpenDL unified terminal download manager")
     p.add_argument("--version", action="store_true", help="print version and exit")
     p.add_argument("--output", "-o", default=None, help="download directory")
     p.add_argument("--download-dir", default=None)
@@ -108,6 +108,7 @@ def build_parser() -> argparse.ArgumentParser:
     sa.add_argument("--queue", default="default"); sa.add_argument("--start", default=None); sa.add_argument("--stop", default=None); sa.add_argument("--days", default=None)
     ssub.add_parser("ls"); sd = ssub.add_parser("rm"); sd.add_argument("id")
 
+    mcp = sub.add_parser("mcp", help="run OpenDL MCP server (stdio or --http)"); mcp.add_argument("rest", nargs=argparse.REMAINDER)
     sub.add_parser("config"); sub.add_parser("token"); sub.add_parser("status"); sub.add_parser("version")
     tui = sub.add_parser("tui"); tui.add_argument("--interval", type=float, default=1.0)
     return p
@@ -120,6 +121,9 @@ def main(argv: Optional[list] = None) -> int:
     if args.command is None:
         build_parser().print_help(); return 0
 
+    if args.command == "mcp":
+        from .mcp_server import main as mcp_main
+        return mcp_main(args.rest)
     mgr = _mgr(args)
     cmd = args.command
     try:

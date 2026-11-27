@@ -1,4 +1,4 @@
-"""OpenDL test suite (stdlib unittest; runs on Colab and local)."""
+﻿"""OpenDL test suite (stdlib unittest; runs on Colab and local)."""
 from __future__ import annotations
 
 import hashlib
@@ -201,7 +201,8 @@ class TestHttpEngine(_ServerMixin):
             HttpEngine().download(self.url("nope.bin"), os.path.join(self.tmp, "x.bin"), connections=1, retries=1)
 
     def test_file_checksum_types(self):
-        p = os.path.join(self.tmp, "c"); open(p, "wb").write(b"hello")
+        p = os.path.join(self.tmp, "c")
+        with open(p, "wb") as _f: _f.write(b"hello")
         self.assertEqual(file_checksum(p, "md5"), hashlib.md5(b"hello").hexdigest())
         self.assertEqual(file_checksum(p, "sha1"), hashlib.sha1(b"hello").hexdigest())
         self.assertEqual(file_checksum(p, "sha256"), hashlib.sha256(b"hello").hexdigest())
@@ -258,7 +259,8 @@ class TestManager(_ServerMixin):
         m = self._mgr(); m.add_queue(Queue(name="q", concurrency=1)); self.assertEqual(m.list_queues()[0].name in ("default", "q"), True)
 
     def test_local_file(self):
-        p = os.path.join(self.tmp, "local.txt"); open(p, "w").write("hi")
+        p = os.path.join(self.tmp, "local.txt")
+        with open(p, "w") as _f: _f.write("hi")
         m = self._mgr(); j = m.add(p); self.assertEqual(j.status, Status.COMPLETED); self.assertTrue(os.path.exists(j.dest))
 
 
@@ -351,6 +353,7 @@ class TestYtDlpBackend(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
 
 
 

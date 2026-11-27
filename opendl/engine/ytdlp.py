@@ -1,4 +1,4 @@
-"""Optional yt-dlp backend for video/audio sites."""
+﻿"""Optional yt-dlp backend for video/audio sites."""
 from __future__ import annotations
 
 import os
@@ -39,6 +39,8 @@ class YtDlpEngine:
             if rc != 0:
                 raise DownloadError(f"yt-dlp exited {rc}")
         finally:
+            if proc.stdout:
+                proc.stdout.close()
             if proc.poll() is None:
                 proc.terminate()
         # find produced file
@@ -53,3 +55,4 @@ class YtDlpEngine:
             newest = max((os.path.join(out_dir, f) for f in os.listdir(out_dir)), key=os.path.getmtime)
             return newest
         raise DownloadError("yt-dlp produced no output")
+

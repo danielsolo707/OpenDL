@@ -24,7 +24,8 @@ colab ssh -s "$SESSION" -- bash -c '
   cd /content/work
   tar -xzf DanielEmpire.tar.gz
   cd DanielEmpire
-  pip install -q -e . 2>/dev/null || pip install -q -e . --break-system-packages || true
+  pip install -q -e ".[mcp]" 2>/dev/null || pip install -q -e ".[mcp]" --break-system-packages || pip install -q -e . 2>/dev/null || true
+  pip install -q fastmcp rich yt-dlp 2>/dev/null || true
   pip install -q aria2 2>/dev/null || true
   apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq aria2 >/dev/null 2>&1 || true
   python scripts/colab_test.py
