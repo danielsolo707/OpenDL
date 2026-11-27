@@ -78,6 +78,27 @@ Navigate list; `q` quit; `p` pause-all; `r` resume-all; `x` cancel-all; `a` add;
 
 ---
 
+## MCP (AI agents)
+
+OpenDL ships a **Model Context Protocol** server for agents (download manager for **humans AND agents**). See `MCP_PLAN.md`.
+
+```bash
+pip install -e ".[mcp]"            # or: pip install fastmcp
+opendl-mcp                          # stdio (local agent spawns it)
+opendl mcp --root Downloads         # same, as subcommand
+opendl-mcp --http --port 8000 --token "$OPENDL_MCP_TOKEN"   # streamable-http (local-only + token)
+```
+
+**21 tools**: `opendl_add`, `opendl_fetch`, `opendl_ls`, `opendl_status`, `opendl_pause`, `opendl_resume`, `opendl_cancel`, `opendl_refresh`, `opendl_rm(purge)`, `opendl_limit`, `opendl_wait`, `opendl_queue_add`, `opendl_queue_ls`, `opendl_schedule_add`, `opendl_schedule_ls`, `opendl_schedule_rm`, `opendl_events`, `opendl_config`, `opendl_checksum`, `opendl_stats`, `opendl_version`. **Resources**: `opendl://version|config|jobs|jobs/{id}|queues|schedules|events`, `opendl://jobs/{id}/file`. **Prompts**: `download`, `download-and-summarize`, `batch-download`, `check-download`.
+
+**Agent safety**: scheme allowlist; **SSRF protection** (block private/loopback/link-local/metadata; DNS-resolve + re-check); `file://` blocked; embedded credentials blocked; **path sandbox** to allowed roots; no arbitrary local read; **no secrets** in output; **caps**; `purge` explicit; **bearer token** for http. Shares one `DownloadManager` with CLI/TUI/daemon + the same JSON-safe output.
+
+```json
+{ "mcpServers": { "opendl": { "command": "opendl-mcp", "args": ["--root", "Downloads"] } } }
+```
+
+---
+
 ## Layout
 
 ```
