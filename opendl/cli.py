@@ -123,7 +123,14 @@ def main(argv: Optional[list] = None) -> int:
     if args.version or args.command == "version":
         print(f"opendl {__version__}"); return 0
     if args.command is None:
-        build_parser().print_help(); return 0
+        # bare `opendl` opens the attractive TUI (like Surge); `opendl --help` still prints help
+        from .tui import run_tui
+        mgr = _mgr(args); mgr.start()
+        try:
+            run_tui(mgr)
+        finally:
+            mgr.stop(); mgr.store.close()
+        return 0
 
     if args.command == "mcp":
         from .mcp_server import main as mcp_main
