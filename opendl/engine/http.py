@@ -122,10 +122,11 @@ class HttpEngine:
         checksum_type: str = "sha256",
         checksum: Optional[str] = None,
         timeout: int = 30,
+        redirect_guard=None,
     ) -> str:
         dest = os.path.abspath(dest)
         os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
-        info = probe(url, headers=headers, timeout=timeout)
+        info = probe(url, headers=headers, timeout=timeout, redirect_guard=redirect_guard)
         if info.final_url:
             url = info.final_url  # follow redirects probed by `probe`
         total = info.size if info.size >= 0 else 0
@@ -333,5 +334,6 @@ class HttpEngine:
             if got.lower() != checksum.lower():
                 raise DownloadError(f"checksum mismatch ({checksum_type}): got {got}, expected {checksum}")
         return dest
+
 
 

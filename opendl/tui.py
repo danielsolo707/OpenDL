@@ -1,6 +1,6 @@
-"""Terminal UI. Uses `rich` if available; falls back to plain text. Works without a real TTY.
+"""Attractive terminal UI. `rich` if available; plain fallback. No-TTY safe.
 
-Keyboard (real TTY): q quit, p pause-all, r resume-all, x cancel-all, +/- concurrency, a add (prompt).
+Keys (real TTY): q quit, p pause-all, r resume-all, x cancel-all, a add, +/- concurrency, ? help.
 """
 from __future__ import annotations
 
@@ -11,11 +11,21 @@ import time
 from .model import Status
 
 try:
-    from rich.console import Console
+    from rich.console import Console, Group
+    from rich.panel import Panel
     from rich.table import Table
+    from rich.text import Text
     _HAS_RICH = True
 except Exception:  # noqa
     _HAS_RICH = False
+
+_STATUS_STYLE = {
+    "queued": "yellow", "active": "cyan", "paused": "magenta",
+    "completed": "green", "failed": "red", "canceled": "grey50",
+}
+_STATUS_ICON = {
+    "queued": "…", "active": "↓", "paused": "⏸", "completed": "✓", "failed": "✗", "canceled": "⊘",
+}
 
 
 def _human(n: float) -> str:
@@ -25,6 +35,15 @@ def _human(n: float) -> str:
             return f"{n:.1f}{u}"
         n /= 1024
     return f"{n:.1f}P"
+
+
+def _bar(pct: float, width: int = 18, color: str = "green") -> "Text | str":
+    pct = max(0.0, min(100.0, pct))
+    filled = int(round(width * pct / 100))
+    bar = "█" * filled + "░" * (width - filled)
+    if _HAS_RICH:
+        return Text(f"{bar} {pct:>5.1f}%", style=color)
+    return f"{bar} {pct:>5.1f}%"
 
 
 def render_once(mgr) -> str:
@@ -45,15 +64,52 @@ def render_once(mgr) -> str:
 def render_rich(mgr):
     if not _HAS_RICH:
         print(render_once(mgr)); return
+    console = Console()
     stats = mgr.stats()
-    table = Table(title=f"OpenDL active={stats['active']} queued={stats['queued']} done={stats['completed']} "
-                        f"speed={_human(stats['downloading_bytes_per_sec'])}/s concurrency={mgr.max_concurrent}")
-    for col in ("ID", "File", "Status", "Prog", "Speed", "Size"):
-        table.add_column(col)
-    for j in mgr.list():
-        table.add_row(j.id, (j.filename or "")[:28], j.status.value, f"{j.progress}%",
-                      f"{_human(j.speed)}/s" if j.speed else "-", _human(j.total) if j.total else "-")
-    Console().print(table)
+    theme = os.environ.get("OPENDL_THEME", "magenta")
+
+    header = Table.grid(expand=True)
+    header.add_column(justify="left"); header.add_column(justify="right")
+    title = Text("OpenDL", style=f"bold {theme}") + Text("  unified download manager · humans + agents", style="dim")
+    summary = Text.assemble(
+        ("● active ", "cyan"), (str(stats["active"]), "bold cyan"), "  ",
+        ("⏳ queued ", "yellow"), (str(stats["queued"]), "bold yellow"), "  ",
+        ("✓ done ", "green"), (str(stats["completed"]), "bold green"), "  ",
+        ("✗ failed ", "red"), (str(stats["failed"]), "bold red"), "  ",
+        ("↓ ", "cyan"), (f"{_human(stats['downloading_bytes_per_sec'])}/s", "bold"), "  ",
+        ("⇶ ", "dim"), (f"conc={mgr.max_concurrent}", "dim"),
+    )
+    header.add_row(title, summary)
+
+    table = Table(expand=True, header_style=f"bold {theme}", border_style=theme, pad_edge=True, show_lines=False)
+    table.add_column("ID", style="dim", width=14, no_wrap=True)
+    table.add_column("File", ratio=3, no_wrap=True)
+    table.add_column("Status", width=12, no_wrap=True)
+    table.add_column("Progress", width=26, no_wrap=True)
+    table.add_column("Speed", width=11, justify="right", no_wrap=True)
+    table.add_column("Size", width=10, justify="right", no_wrap=True)
+
+    jobs = mgr.list()
+    if not jobs:
+        table.add_row("—", Text("no downloads yet — press 'a' or `opendl add`", style="dim"), "", "", "", "")
+    for j in jobs:
+        st = j.status.value
+        style = _STATUS_STYLE.get(st, "white")
+        icon = _STATUS_ICON.get(st, "")
+        fn = (j.filename or "")[:40]
+        speed = f"{_human(j.speed)}/s" if j.speed else "-"
+        size = _human(j.total) if j.total else "-"
+        barcolor = {"failed": "red", "completed": "green", "paused": "magenta", "canceled": "grey50"}.get(st, "cyan")
+        table.add_row(
+            j.id[:14], fn,
+            Text(f"{icon} {st}", style=style),
+            _bar(j.progress, color=barcolor),
+            speed, size,
+        )
+
+    footer = Text("[q]uit  [p]ause-all  [r]esume-all  [x]cancel-all  [a]dd  [+/-]concurrency  [?]help", style="dim")
+    panel = Panel(Group(header, table, footer), title=f"[bold {theme}]OpenDL[/]", border_style=theme, padding=(1, 2))
+    console.print(panel)
 
 
 def handle_key(mgr, key: str) -> bool:
@@ -63,15 +119,15 @@ def handle_key(mgr, key: str) -> bool:
     k = key.lower()
     if k == "q":
         return False
-    if k == "p":  # pause active
+    if k == "p":
         for j in mgr.list():
             if j.status in (Status.ACTIVE, Status.QUEUED):
                 mgr.pause(j.id)
-    elif k == "r":  # resume paused/failed/canceled
+    elif k == "r":
         for j in mgr.list():
             if j.status in (Status.PAUSED, Status.FAILED, Status.CANCELED):
                 mgr.resume(j.id)
-    elif k == "x":  # cancel active/queued
+    elif k == "x":
         for j in mgr.list():
             if j.status in (Status.ACTIVE, Status.QUEUED, Status.PAUSED):
                 mgr.cancel(j.id)
@@ -79,13 +135,15 @@ def handle_key(mgr, key: str) -> bool:
         mgr.max_concurrent += 1
     elif k == "-":
         mgr.max_concurrent = max(1, mgr.max_concurrent - 1)
-    elif k == "a":  # add URL via prompt (real TTY)
+    elif k == "a":
         try:
             url = input("\nadd URL: ").strip()
             if url:
                 mgr.add(url)
         except (EOFError, KeyboardInterrupt):
             pass
+    elif k == "?":
+        print("\nkeys: q p r x a + - ?\n")
     return True
 
 
@@ -116,9 +174,8 @@ def run_tui(mgr, interval: float = 1.0):
                 render_rich(mgr)
             else:
                 print(render_once(mgr))
-            sys.stdout.write("[q]uit [p]ause-all [r]esume-all [x]cancel-all [+/-]concurrency [a]dd")
+                print("[q]uit [p]ause-all [r]esume-all [x]cancel-all [+/-]concurrency [a]dd [?]help")
             sys.stdout.flush()
-            # responsive key loop
             end = time.time() + max(0.2, interval)
             while time.time() < end:
                 key = _read_key()

@@ -70,6 +70,14 @@ def _make_handler(mgr: DownloadManager, token: str):
             q = urlparse(self.path).query
             return f"token={token}" in q
 
+        def _send_html(self, html: str, code=200):
+            body = html.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def _send(self, obj, code=200):
             body = json.dumps(obj, ensure_ascii=False).encode()
             self.send_response(code)
@@ -88,9 +96,18 @@ def _make_handler(mgr: DownloadManager, token: str):
                 return {}
 
         def do_GET(self):
+            path = urlparse(self.path).path
+            if path in ("/", "/dashboard"):  # web dashboard loads without token; API calls use token
+                from .webui import DASHBOARD_HTML
+                self._send_html(DASHBOARD_HTML); return
             if not self._auth_ok():
                 self._send({"ok": False, "error": "unauthorized"}, 401); return
-            path = urlparse(self.path).path
+            if path == "/metrics":
+                s = mgr.stats()
+                body = (f"opendl_total {s['total']}\nopendl_active {s['active']}\nopendl_queued {s['queued']}\n"
+                        f"opendl_completed {s['completed']}\nopendl_failed {s['failed']}\nopendl_canceled {s['canceled']}\n"
+                        f"opendl_downloading_bytes_per_second {s['downloading_bytes_per_sec']}\n").encode()
+                self.send_response(200); self.send_header("Content-Type", "text/plain"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body); return
             try:
                 if path == "/api/version":
                     self._send({"ok": True, "version": __version__})

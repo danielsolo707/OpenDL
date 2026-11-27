@@ -359,3 +359,36 @@ if __name__ == "__main__":
 
 
 
+
+
+class TestSSRFRedirect(TempMixin):
+    def test_redirect_guard_blocks_unsafe_target(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from opendl.probe import probe
+        TARGET = "http://169.254.169.254/latest/meta-data"
+
+        class Redir(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self):
+                self.send_response(302); self.send_header("Location", TARGET); self.end_headers()
+            def do_HEAD(self):
+                self.send_response(302); self.send_header("Location", TARGET); self.end_headers()
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Redir)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True); t.start()
+        self.addCleanup(httpd.server_close); self.addCleanup(httpd.shutdown)
+
+        seen = []
+        def guard(u):
+            seen.append(u)
+            return not u.startswith("http://169.254.169.254")
+
+        info = probe(f"http://127.0.0.1:{port}/redir", redirect_guard=guard)
+        self.assertTrue(seen, "redirect target was not re-validated")
+        self.assertIn(TARGET, seen)
+        self.assertNotEqual(info.final_url, TARGET, "must not follow to blocked target")
+
+        # core wires `mgr.redirect_guard` into `HttpEngine` + `probe`; `mcp` sets it (SSRF-via-redirect hardening)
+

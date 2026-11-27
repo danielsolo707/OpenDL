@@ -1,4 +1,4 @@
-"""DownloadManager: queue, concurrency, pause/resume/cancel, scheduling, hooks, categorization."""
+﻿"""DownloadManager: queue, concurrency, pause/resume/cancel, scheduling, hooks, categorization."""
 from __future__ import annotations
 
 import os
@@ -38,6 +38,7 @@ class DownloadManager:
         speed_limit: int = 0,
         auto_categorize: bool = True,
         on_event=None,
+        redirect_guard=None,
     ):
         self.download_dir = os.path.abspath(download_dir)
         os.makedirs(self.download_dir, exist_ok=True)
@@ -49,6 +50,7 @@ class DownloadManager:
         self.speed_limit = speed_limit
         self.auto_categorize = auto_categorize
         self.on_event = on_event
+        self.redirect_guard = redirect_guard
 
         self._lock = threading.RLock()
         self._active: set = set()
@@ -125,6 +127,7 @@ class DownloadManager:
         category: Optional[str] = None,
         schedule_id: Optional[str] = None,
         meta: Optional[dict] = None,
+        mirrors: Optional[list] = None,
     ) -> Job:
         protocol = detect_protocol(url)
         # local file
@@ -135,7 +138,7 @@ class DownloadManager:
         size = 0
         if protocol in CORE_PROTOCOLS:
             try:
-                info = probe(url, timeout=20)
+                info = probe(url, timeout=20, redirect_guard=self.redirect_guard)
                 if not info_filename:
                     info_filename = info.filename
                 size = max(0, info.size)
@@ -159,7 +162,8 @@ class DownloadManager:
             queue=queue or "default", protocol=protocol, backend=backend or self.backend,
             total=size, connections=connections or self.default_connections,
             speed_limit=speed_limit, retries=retries, checksum_type=checksum_type,
-            checksum=checksum, category=cat, schedule_id=schedule_id, meta=meta or {},
+            checksum=checksum, category=cat, schedule_id=schedule_id,
+                    meta={**(meta or {}), **({"mirrors": mirrors} if mirrors else {})},
         )
         self.store.upsert_job(job)
         self._emit("job.queued", job)
@@ -315,8 +319,8 @@ class DownloadManager:
                     except Exception:
                         pass
 
-            engine.download(
-                job.url, job.dest,
+            mirrors = job.meta.get("mirrors", []) if isinstance(job.meta, dict) else []
+            kw = dict(
                 connections=job.connections,
                 speed_limit=job.speed_limit or self.speed_limit,
                 retries=job.retries,
@@ -325,7 +329,13 @@ class DownloadManager:
                 pause_event=pause,
                 checksum_type=job.checksum_type,
                 checksum=job.checksum,
+                redirect_guard=self.redirect_guard,
             )
+            if mirrors and engine.name == "http":
+                from .extras import download_with_mirrors
+                download_with_mirrors(engine, [job.url, *mirrors], job.dest, **kw)
+            else:
+                engine.download(job.url, job.dest, **kw)
             job = self.store.get_job(job_id) or job
             job.status = Status.COMPLETED
             job.finished = time.time()
@@ -511,4 +521,6 @@ class DownloadManager:
 def urlparse_scheme(url: str) -> str:
     from urllib.parse import urlparse
     return urlparse(url).scheme
+
+
 

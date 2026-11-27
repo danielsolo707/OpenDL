@@ -1,12 +1,13 @@
-"""URL probing: size, range support, filename, content-type."""
+﻿"""URL probing: size, range support, filename, content-type."""
 from __future__ import annotations
 
 import os
 import re
 from dataclasses import dataclass
 from typing import Optional
+from urllib.error import HTTPError
 from urllib.parse import urlparse, unquote
-from urllib.request import Request, urlopen
+from urllib.request import Request, urlopen, HTTPRedirectHandler, build_opener
 
 
 @dataclass
@@ -51,13 +52,26 @@ def _filename_from_headers(headers, url: str) -> Optional[str]:
     return None
 
 
-def probe(url: str, headers: Optional[dict] = None, timeout: int = 30) -> ProbeInfo:
+class _SafeRedirectHandler(HTTPRedirectHandler):
+    """Re-validate every redirect target; block unsafe redirects (SSRF-via-redirect)."""
+    def __init__(self, guard=None):
+        super().__init__()
+        self.guard = guard
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if self.guard is not None and not self.guard(newurl):
+            raise HTTPError(newurl, code, "blocked redirect", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def probe(url: str, headers: Optional[dict] = None, timeout: int = 30, redirect_guard=None) -> ProbeInfo:
     headers = headers or {}
     info = ProbeInfo(url=url, final_url=url)
+    opener = build_opener(_SafeRedirectHandler(redirect_guard))
     # 1) HEAD
     try:
         req = Request(url, method="HEAD", headers=headers)
-        with urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             info.final_url = resp.geturl()
             h = resp.headers
             cl = h.get("Content-Length")
@@ -74,7 +88,7 @@ def probe(url: str, headers: Optional[dict] = None, timeout: int = 30) -> ProbeI
     if info.size < 0 or not info.supports_ranges:
         try:
             req = Request(url, headers={**headers, "Range": "bytes=0-0"})
-            with urlopen(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 info.final_url = resp.geturl()
                 h = resp.headers
                 status = getattr(resp, "status", resp.getcode())
@@ -124,4 +138,5 @@ def detect_protocol(url: str) -> str:
     if len(scheme) == 1 and len(url) >= 2 and url[1] == ":":  # Windows drive letter
         return "file"
     return scheme or "http"
+
 

@@ -1,4 +1,4 @@
-"""OpenDL MCP server (FastMCP). Download manager for humans AND AI agents.
+﻿"""OpenDL MCP server (FastMCP). Download manager for humans AND AI agents.
 
 stdio (default) or streamable-http. Reuses DownloadManager. Safe for untrusted agents.
 """
@@ -78,6 +78,15 @@ def build_mcp(mgr: DownloadManager, token: Optional[str] = None, allowed_roots: 
 
     def check_url(url: str) -> str:
         return validate_url(url, allowed_schemes=allowed_schemes, allow_private=allow_private, allow_torrent=allow_torrent)
+
+    def _redirect_guard(u: str) -> bool:
+        try:
+            validate_url(u, allowed_schemes=allowed_schemes, allow_private=allow_private, allow_torrent=allow_torrent)
+            return True
+        except Exception:
+            return False
+
+    mgr.redirect_guard = _redirect_guard  # re-validate redirects (SSRF-via-redirect)
 
     def _confined_output(output: Optional[str]) -> str:
         if not output:
@@ -391,3 +400,4 @@ def main(argv: Optional[list] = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
