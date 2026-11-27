@@ -112,6 +112,7 @@ def build_parser() -> argparse.ArgumentParser:
     svc = sub.add_parser("service", help="print user-service snippets (not auto-installed)"); svc.add_argument("--name", default="opendl"); svc.add_argument("--root", default="Downloads"); svc.add_argument("--port", type=int, default=8000)
     conn = sub.add_parser("connect", help="connect to a remote OpenDL daemon/MCP (token + http; tunnel SSH)"); conn.add_argument("host"); conn.add_argument("--token", default=None)
     sub.add_parser("metrics", help="render Prometheus-style metrics")
+    logp = sub.add_parser("log", help="recent events"); logp.add_argument("-n", type=int, default=20); logp.add_argument("--json", action="store_true")
     sub.add_parser("config"); sub.add_parser("token"); sub.add_parser("status"); sub.add_parser("version")
     tui = sub.add_parser("tui"); tui.add_argument("--interval", type=float, default=1.0)
     return p
@@ -254,6 +255,15 @@ def main(argv: Optional[list] = None) -> int:
         if cmd == "connect":
             from .extras import connect_info
             _json(connect_info(args.host, args.token)); return 0
+
+        if cmd == "log":
+            events = mgr.store.list_events(max(1, args.n))
+            if args.json:
+                _json(events)
+            else:
+                for e in events:
+                    print(f"{e.get('time',''):<12} {e.get('type',''):<18} job={e.get('job_id') or '-':<16} queue={e.get('queue') or '-'}")
+            return 0
 
         if cmd == "metrics":
             s = mgr.stats()
