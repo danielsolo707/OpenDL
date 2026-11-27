@@ -1,4 +1,4 @@
-"""Pure-Python multi-segment HTTP(S) downloader with resume, speed limit, retries, checksum."""
+﻿"""Pure-Python multi-segment HTTP(S) downloader with resume, speed limit, retries, checksum."""
 from __future__ import annotations
 
 import hashlib
@@ -126,6 +126,8 @@ class HttpEngine:
         dest = os.path.abspath(dest)
         os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
         info = probe(url, headers=headers, timeout=timeout)
+        if info.final_url:
+            url = info.final_url  # follow redirects probed by `probe`
         total = info.size if info.size >= 0 else 0
         connections = max(1, int(connections))
         limiter = RateLimiter(speed_limit)
@@ -331,4 +333,5 @@ class HttpEngine:
             if got.lower() != checksum.lower():
                 raise DownloadError(f"checksum mismatch ({checksum_type}): got {got}, expected {checksum}")
         return dest
+
 
