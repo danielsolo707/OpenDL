@@ -1,0 +1,24 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+# local data
+*.db
+*.sqlite3
+opendl.token
+*.token
+# downloads
+/downloads/
+/DanielEmpire-downloads/
+# secrets
+.env
+*.key
+*.pem
+# editor
+.vscode/
+.idea/

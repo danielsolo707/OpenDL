@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "opendl"
+version = "0.1.0"
+description = "OpenDL — unified terminal download manager (pure-stdlib core; optional aria2c/yt-dlp/qBittorrent backends)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "OpenDL" }]
+keywords = ["download", "download-manager", "terminal", "tui", "cli", "aria2", "bittorrent", "yt-dlp"]
+classifiers = [
+  "Environment :: Console",
+  "Intended Audience :: End Users/Desktop",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Topic :: Internet",
+  "Topic :: System :: Networking",
+]
+# Core has NO required third-party dependencies.
+dependencies = []
+
+[project.optional-dependencies]
+tui = ["rich>=13"]
+aria2 = []   # needs external `aria2c` binary on PATH
+ytdlp = ["yt-dlp>=2024.0.0"]
+all = ["rich>=13", "yt-dlp>=2024.0.0"]
+dev = ["rich>=13", "yt-dlp>=2024.0.0", "pytest>=7"]
+
+[project.scripts]
+opendl = "opendl.cli:main"
+
+[tool.setuptools]
+packages = ["opendl", "opendl.engine"]
+
+[tool.setuptools.package-data]
+opendl = ["py.typed"]
