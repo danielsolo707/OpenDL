@@ -2,7 +2,7 @@
 
 > تاریخ بررسی: 2026-11-27  
 > محدوده: کل مخزن `OpenDL` (کد، CLI، daemon، MCP، TUI، WebUI، موتورها، تست‌ها، مستندات)  
-> وضعیت: اصلاح شد — `python -m unittest discover` = **136 تست** (۱ skip فقط برای symlink در Windows).
+> وضعیت: اصلاح شد — `python -m unittest discover` = **138 تست** (۱ skip فقط برای symlink در Windows).
 
 ## راهنمای اولویت
 

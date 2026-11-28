@@ -23,7 +23,8 @@ class _BadRequest(ValueError):
 
 
 def _token_path(mgr: DownloadManager) -> str:
-    return os.path.join(mgr.download_dir, _TOKEN_FILE)
+    base = os.path.dirname(os.path.abspath(mgr.db_path)) if getattr(mgr, "db_path", None) else mgr.download_dir
+    return os.path.join(base, _TOKEN_FILE)
 
 
 def read_token(mgr: DownloadManager) -> str | None:

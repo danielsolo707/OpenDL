@@ -31,6 +31,34 @@ def ytdlp_available() -> bool:
     return shutil.which("yt-dlp") is not None or shutil.which("youtube-dl") is not None
 
 
+def default_state_dir() -> str:
+    """Return central OpenDL state dir (project folder when editable, else ~/.opendl)."""
+    env = os.environ.get("OPENDL_HOME") or os.environ.get("OPENDL_STATE_DIR")
+    if env and env.strip():
+        d = os.path.abspath(os.path.expanduser(env.strip()))
+        os.makedirs(d, exist_ok=True)
+        return d
+    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if os.path.isfile(os.path.join(pkg_parent, "pyproject.toml")) and os.access(pkg_parent, os.W_OK):
+        return pkg_parent
+    fallback = os.path.join(os.path.expanduser("~"), ".opendl")
+    os.makedirs(fallback, exist_ok=True)
+    return fallback
+
+
+def default_db_path(filename: str = "opendl.db") -> str:
+    """Return path inside the central OpenDL state directory."""
+    return os.path.join(default_state_dir(), filename)
+
+
+def default_download_dir() -> str:
+    """Return user's Downloads folder if present, else <state_dir>/Downloads."""
+    dl = os.path.join(os.path.expanduser("~"), "Downloads")
+    if os.path.isdir(dl):
+        return os.path.abspath(dl)
+    return os.path.join(default_state_dir(), "Downloads")
+
+
 def _path_size(path: str) -> int:
     """Size of a file, or total size of all files under a directory."""
     try:
@@ -76,7 +104,7 @@ class _JobLimiter:
 class DownloadManager:
     def __init__(
         self,
-        download_dir: str = ".",
+        download_dir: Optional[str] = None,
         db_path: Optional[str] = None,
         max_concurrent: Optional[int] = None,
         default_connections: Optional[int] = None,
@@ -86,10 +114,23 @@ class DownloadManager:
         on_event=None,
         redirect_guard=None,
     ):
-        self.download_dir = os.path.abspath(download_dir)
-        os.makedirs(self.download_dir, exist_ok=True)
-        self.db_path = db_path or os.path.join(self.download_dir, "opendl.db")
+        explicit_dl = os.path.abspath(os.path.expanduser(download_dir)) if (download_dir is not None and str(download_dir).strip()) else None
+        if db_path:
+            self.db_path = os.path.abspath(os.path.expanduser(db_path))
+        elif explicit_dl:
+            self.db_path = os.path.join(explicit_dl, "opendl.db")
+        else:
+            self.db_path = default_db_path()
         self.store = Store(self.db_path)
+
+        saved_dir = self.store.get_setting("download_dir", None)
+        if explicit_dl:
+            self.download_dir = explicit_dl
+        elif saved_dir and str(saved_dir).strip():
+            self.download_dir = os.path.abspath(os.path.expanduser(str(saved_dir).strip()))
+        else:
+            self.download_dir = default_download_dir()
+        os.makedirs(self.download_dir, exist_ok=True)
 
         default = self.store.get_queue("default")
         if max_concurrent is None:
@@ -1018,9 +1059,10 @@ class DownloadManager:
             self.auto_categorize = bool(auto_categorize)
             self.store.set_setting("auto_categorize", self.auto_categorize)
         if download_dir is not None and str(download_dir).strip():
-            d = os.path.abspath(str(download_dir).strip())
+            d = os.path.abspath(os.path.expanduser(str(download_dir).strip()))
             os.makedirs(d, exist_ok=True)
             self.download_dir = d
+            self.store.set_setting("download_dir", d)
         if tui_theme is not None and str(tui_theme).strip():
             self.tui_theme = str(tui_theme).strip().lower()
             self.store.set_setting("tui_theme", self.tui_theme)

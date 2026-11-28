@@ -11,7 +11,7 @@ import secrets
 from typing import Optional
 
 from . import __version__
-from .core import DownloadManager, aria2c_available, ytdlp_available
+from .core import DownloadManager, aria2c_available, default_db_path, default_download_dir, ytdlp_available
 from .engine.http import file_checksum
 from .mcp_safety import (
     UnsafePath,
@@ -421,11 +421,52 @@ def build_mcp(mgr: DownloadManager, token: Optional[str] = None, allowed_roots: 
     return mcp
 
 
+def _serve_stdio_legacy(mcp) -> None:
+    """Serve stdio strictly in the legacy MCP initialize era (safe for OpenCode auto-probing)."""
+    import anyio
+    from mcp.server.lowlevel.server import NotificationOptions
+    from mcp.server.runner import _serve_legacy_stream
+    from mcp.server.stdio import stdio_server
+
+    async def _run():
+        low = mcp._mcp_server
+        init_opts = low.create_initialization_options(
+            notification_options=NotificationOptions(
+                prompts_changed=True, resources_changed=True, tools_changed=True
+            )
+        )
+        async with low.lifespan(low) as lifespan_state:
+            async with stdio_server() as (read_stream, write_stream):
+                try:
+                    await _serve_legacy_stream(
+                        low,
+                        read_stream,
+                        write_stream,
+                        lifespan_state=lifespan_state,
+                        session_id=None,
+                        init_options=init_opts,
+                        raise_exceptions=False,
+                    )
+                finally:
+                    await write_stream.aclose()
+
+    anyio.run(_run)
+
+
+def _run_fastmcp(mcp, **kwargs) -> None:
+    try:
+        mcp.run(**kwargs, show_banner=False)
+    except TypeError:
+        mcp.run(**kwargs)
+
+
 def main(argv: Optional[list] = None) -> int:
     import argparse
+    os.environ.setdefault("FASTMCP_SHOW_SERVER_BANNER", "false")
+    os.environ.setdefault("FASTMCP_CHECK_FOR_UPDATES", "off")
     p = argparse.ArgumentParser(prog="opendl-mcp", description="OpenDL MCP server (stdio default; --http for streamable-http)")
-    p.add_argument("--root", default=os.environ.get("OPENDL_ROOT", os.path.join(os.getcwd(), "Downloads")), help="download root (allowed root)")
-    p.add_argument("--db", default=os.environ.get("OPENDL_DB"))
+    p.add_argument("--root", default=os.environ.get("OPENDL_ROOT") or default_download_dir(), help="download root (allowed root)")
+    p.add_argument("--db", default=os.environ.get("OPENDL_DB") or default_db_path("opendl-mcp.db"))
     p.add_argument("--max-concurrent", type=int, default=int(os.environ.get("OPENDL_MAX_CONCURRENT", "4")))
     p.add_argument("--connections", type=int, default=int(os.environ.get("OPENDL_CONNECTIONS", "4")))
     p.add_argument("--http", action="store_true", help="streamable-http transport instead of stdio")
@@ -435,6 +476,9 @@ def main(argv: Optional[list] = None) -> int:
     p.add_argument("--allow-private", action="store_true", default=_env_bool("OPENDL_MCP_ALLOW_PRIVATE"), help="allow private/loopback hosts (DANGER)")
     p.add_argument("--allow-torrent", action="store_true", default=_env_bool("OPENDL_MCP_ALLOW_TORRENT"), help="allow magnet/.torrent (needs aria2c)")
     p.add_argument("--allowed-roots", nargs="*", default=None)
+    p.add_argument("--protocol", default=os.environ.get("OPENDL_MCP_PROTOCOL", "auto"),
+                   choices=["auto", "legacy"],
+                   help="MCP handshake mode: 'legacy' avoids 2026-07-28 probe lockouts in OpenCode (default: auto)")
     args = p.parse_args(argv)
 
     if not _HAS_MCP:
@@ -449,8 +493,9 @@ def main(argv: Optional[list] = None) -> int:
             print("ERROR: refusing to bind non-loopback HTTP without --token", flush=True)
             return 2
         if not http_token:
-            http_token = _ensure_mcp_http_token(args.root, None)
-            print(f"MCP HTTP token file: {os.path.join(os.path.abspath(args.root), 'opendl-mcp.token')}", flush=True)
+            tok_dir = os.path.dirname(os.path.abspath(args.db)) if args.db else os.path.abspath(args.root)
+            http_token = _ensure_mcp_http_token(tok_dir, None)
+            print(f"MCP HTTP token file: {os.path.join(tok_dir, 'opendl-mcp.token')}", flush=True)
 
     mgr = DownloadManager(
         download_dir=args.root, db_path=args.db,
@@ -464,9 +509,14 @@ def main(argv: Optional[list] = None) -> int:
     )
     try:
         if args.http:
-            mcp.run(transport="http", host=args.host, port=args.port)
+            _run_fastmcp(mcp, transport="http", host=args.host, port=args.port)
+        elif args.protocol == "legacy":
+            try:
+                _serve_stdio_legacy(mcp)
+            except ImportError:
+                _run_fastmcp(mcp)
         else:
-            mcp.run()  # stdio
+            _run_fastmcp(mcp)  # stdio
     finally:
         mgr.stop()
         mgr.store.close()

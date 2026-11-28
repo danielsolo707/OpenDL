@@ -156,7 +156,8 @@ class TestMCP(unittest.TestCase):
             self.assertFalse(ok, u)
 
     def test_add_pause_resume_cancel_rm_limit(self):
-        data = b"hello" * 1000
+        # Throttle initial transfer so pause deterministically runs before completion.
+        data = b"hello" * 1200
         src = os.path.join(self.www, "p.bin")
         with open(src, "wb") as f:
             f.write(data)
@@ -164,7 +165,7 @@ class TestMCP(unittest.TestCase):
         async def run():
             from fastmcp import Client
             async with Client(self._mcp(allow_private=True)) as c:
-                add = await c.call_tool("opendl_add", {"url": self.url("p.bin")})
+                add = await c.call_tool("opendl_add", {"url": self.url("p.bin"), "speed_limit": 500, "connections": 1})
                 jid = add.data["id"]
                 st = await c.call_tool("opendl_status", {"id": jid})
                 p = await c.call_tool("opendl_pause", {"id": jid})
@@ -177,7 +178,7 @@ class TestMCP(unittest.TestCase):
                 return {"jid": jid, "st_ok": st.data["ok"], "p": p.data["ok"], "r": r.data["ok"],
                         "lim": lim.data["ok"], "w": w.data["ok"], "lst_ok": lst.data["ok"], "cancel": cancel.data["ok"], "rm": rm.data["ok"]}
         d = asyncio.run(run())
-        self.assertTrue(d["st_ok"]); self.assertTrue(d["p"]); self.assertTrue(d["r"]); self.assertTrue(d["lim"]); self.assertTrue(d["lst_ok"]); self.assertTrue(d["cancel"]); self.assertTrue(d["rm"])
+        self.assertTrue(d["st_ok"]); self.assertTrue(d["p"]); self.assertTrue(d["r"]); self.assertTrue(d["lim"]); self.assertTrue(d["w"]); self.assertTrue(d["lst_ok"]); self.assertTrue(d["cancel"]); self.assertTrue(d["rm"])
 
     def test_schedule_and_queue(self):
         async def run():
@@ -259,6 +260,34 @@ class TestTokenVerifier(unittest.TestCase):
         good, bad = asyncio.run(run())
         self.assertIsNotNone(good); self.assertIsNone(bad)
         self.assertIsNone(_make_verifier(None))
+
+    def test_mcp_stdio_legacy_and_no_banner_handshake(self):
+        import json
+        import shutil
+        import subprocess
+        import sys
+        import tempfile
+        td = tempfile.mkdtemp(prefix="opendl-mcp-stdio-")
+        self.addCleanup(shutil.rmtree, td, ignore_errors=True)
+        p = subprocess.Popen(
+            [sys.executable, "-B", "-m", "opendl.mcp_server", "--root", td, "--protocol", "legacy"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        probe = json.dumps({
+            "jsonrpc": "2.0", "id": "probe-1", "method": "server/discover",
+            "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}},
+        }) + "\n"
+        init = json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "opencode", "version": "1.0"}},
+        }) + "\n"
+        out, err = p.communicate(probe + init, timeout=15)
+        self.assertEqual(p.returncode, 0, err)
+        lines = [json.loads(line) for line in out.strip().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 2)
+        self.assertIn("error", lines[0])
+        self.assertEqual(lines[1].get("id"), 2)
+        self.assertEqual(lines[1]["result"]["serverInfo"]["name"], "opendl")
 
 
 if __name__ == "__main__":

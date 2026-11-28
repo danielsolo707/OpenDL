@@ -157,4 +157,4 @@ Honest residual gaps (NOT claimed "perfect"):
 
 - Added `opendl/tui_modals.py` (`FormField`, `ModalState`, `handle_modal_key`, `render_modal_rich`) and upgraded `opendl/tui.py` into a 5-tab Control Center (`DOWNLOADS`, `QUEUES`, `SCHEDULES`, `EVENTS`, `SETTINGS`) with Action Menu (`m`/`F2`), Add/Batch/Sequential (`s`) modal, Edit Job modal, Delete Keep/Purge confirm modal, Job Detail + Checksum Verify (`v`), Queue & Schedule creation/editing/toggle/delete inside TUI, multi-select (`v`/`A`), scrollable viewport (`PgUp/PgDn/Home/End`), ANSI SGR mouse click/wheel, and in-Settings Local Web Dashboard toggle.
 - Added SQLite-persisted `settings` table (`opendl/store.py`, `opendl/core.py` `get_config`/`update_config`/`update_job`/`remove_queue`/`toggle_schedule`/`verify_job_checksum`/`set_domain_limit`/`set_domain_auth`/`purge_completed`), `parse_bytes` (`opendl/net.py`), CLI `add --wait --sequential` and `fetch --batch` (`opendl/cli.py`), plus matching `daemon.py` and `remote.py` API parity.
-- **Verified:** **136 tests OK** (1 skipped on Windows symlink creation).
+- **Verified:** **138 tests OK** (1 skipped on Windows symlink creation).

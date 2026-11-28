@@ -790,6 +790,23 @@ class TestTuiControlCenter(_TempMixin, unittest.TestCase):
         self.assertEqual(state.modal.kind, "detail")
         self.assertIn("Computed Hash", dict(state.modal.payload["rows"]))
 
+    def test_real_stdio_handles_rich_file_proxy(self):
+        import types
+        from unittest import mock
+        from opendl import tui
+
+        fake_proxy = types.SimpleNamespace(isatty=lambda: False)
+        real_tty = types.SimpleNamespace(isatty=lambda: True)
+        with mock.patch.object(tui.sys, "stdin", fake_proxy), \
+             mock.patch.object(tui.sys, "stdout", fake_proxy), \
+             mock.patch.object(tui.sys, "__stdin__", real_tty), \
+             mock.patch.object(tui.sys, "__stdout__", real_tty):
+            sin, sout = tui._real_stdio()
+            raw = tui._RawStdin(mouse=True)
+        self.assertIs(sin, real_tty)
+        self.assertIs(sout, real_tty)
+        self.assertTrue(raw._mouse)
+
 
 if __name__ == "__main__":
     unittest.main()

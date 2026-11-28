@@ -11,7 +11,7 @@ import threading
 from typing import Optional
 
 from . import __version__
-from .core import DownloadManager, aria2c_available, ytdlp_available
+from .core import DownloadManager, aria2c_available, default_db_path, default_state_dir, ytdlp_available
 from .model import Queue, Schedule, Status
 from .net import format_bytes, format_eta, parse_bytes
 
@@ -19,8 +19,17 @@ OUTPUT_SCHEMA_VERSION = 1
 BACKENDS = ["auto", "http", "native", "aria2", "ytdlp", "yt-dlp", "qbittorrent", "qb"]
 
 
+def _explicit_dir(args) -> Optional[str]:
+    return getattr(args, "output", None) or getattr(args, "download_dir", None) or None
+
+
 def _resolve_dir(args) -> str:
-    return getattr(args, "output", None) or getattr(args, "download_dir", None) or "."
+    return _explicit_dir(args) or "."
+
+
+def _token_lookup_dir(args) -> str:
+    explicit = _explicit_dir(args)
+    return os.path.abspath(os.path.expanduser(explicit)) if explicit else default_state_dir()
 
 
 def _mgr(args) -> DownloadManager:
@@ -31,9 +40,13 @@ def _mgr(args) -> DownloadManager:
     speed_lim = parse_bytes(raw_lim) if raw_lim is not None else None
     no_cat = getattr(args, "no_categorize", None)
     auto_cat = (not no_cat) if no_cat else None
+    explicit_dir = _explicit_dir(args)
+    explicit_db = getattr(args, "db", None) or None
+    # Centralize state inside the project folder when launched without explicit -o/--db.
+    db_path = explicit_db or (None if explicit_dir else default_db_path())
     mgr = DownloadManager(
-        download_dir=_resolve_dir(args),
-        db_path=getattr(args, "db", None) or None,
+        download_dir=explicit_dir,
+        db_path=db_path,
         max_concurrent=max_conc,
         default_connections=conns,
         backend=backend,
@@ -393,7 +406,7 @@ def main(argv: Optional[list] = None) -> int:
 
     # Utility commands that do NOT need to touch/create opendl.db.
     if cmd == "token":
-        tok_path = os.path.join(os.path.abspath(_resolve_dir(args)), "opendl.token")
+        tok_path = os.path.join(_token_lookup_dir(args), "opendl.token")
         if not getattr(args, "new", False) and os.path.exists(tok_path):
             with open(tok_path, encoding="utf-8") as f:
                 val = f.read().strip()
@@ -434,7 +447,7 @@ def main(argv: Optional[list] = None) -> int:
         from .tui import run_tui
         tok = args.token
         if not tok:
-            tok_path = os.path.join(os.path.abspath(_resolve_dir(args)), "opendl.token")
+            tok_path = os.path.join(_token_lookup_dir(args), "opendl.token")
             if os.path.exists(tok_path):
                 with open(tok_path, encoding="utf-8") as f:
                     tok = f.read().strip() or None
@@ -445,7 +458,7 @@ def main(argv: Optional[list] = None) -> int:
         from .remote import RemoteMgr
         tok = args.token
         if not tok:
-            tok_path = os.path.join(os.path.abspath(_resolve_dir(args)), "opendl.token")
+            tok_path = os.path.join(_token_lookup_dir(args), "opendl.token")
             if os.path.exists(tok_path):
                 with open(tok_path, encoding="utf-8") as f:
                     tok = f.read().strip() or None

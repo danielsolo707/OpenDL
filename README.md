@@ -1,6 +1,6 @@
 # OpenDL — unified terminal download manager (humans + AI agents)
 
-**OpenDL** (`opendl` 0.1.0) is a real, working **download manager for terminal users AND AI agents**. Pure-Python 3.10+ core (stdlib-only, no required third-party deps); **full interactive Live TUI Control Center**; full **CLI**; headless **daemon + interactive web dashboard**; **MCP** server; queues; scheduling; hooks; optional `aria2c` / `yt-dlp` / `qBittorrent`. **136 tests.**
+**OpenDL** (`opendl` 0.1.0) is a real, working **download manager for terminal users AND AI agents**. Pure-Python 3.10+ core (stdlib-only, no required third-party deps); **full interactive Live TUI Control Center**; full **CLI**; headless **daemon + interactive web dashboard**; **MCP** server; queues; scheduling; hooks; optional `aria2c` / `yt-dlp` / `qBittorrent`. **138 tests.**
 
 > **Precise sharing model:** MCP/web/server/CLI/TUI use the **same `DownloadManager` core** + **same `opendl.db`** (SQLite; persistent jobs/queues/schedules/events) **if `-o`/`--db` is the same**. But separate **processes** have separate in-memory runtime (`_active`, pause/stop flags, scheduler, workers, rate-limiters). **`opendl tui` is local by default; `opendl tui --host … --token …` connects the TUI to a running `opendl web`/`opendl server` daemon** (`opendl.remote.RemoteMgr`, `/api`, token) so TUI + web share **one live backend process**.
 
@@ -105,7 +105,7 @@ opendl-mcp --http --port 8000 --token "$OPENDL_MCP_TOKEN" --allowed-roots Downlo
 opendl/  model net ratelimit probe categorize store hooks scheduler core cli daemon tui tui_modals
          webui colab mcp_server mcp_safety extras extra2
          engine/http engine/aria2 engine/ytdlp engine/qbittorrent
-tests/   test_core test_mcp test_extras test_extra2 test_remote test_regressions test_tui_full rangeserver (136 tests)
+tests/   test_core test_mcp test_extras test_extra2 test_remote test_regressions test_tui_full rangeserver (138 tests)
 scripts/ colab_test.py run_colab_tests.sh
 PROJECT_PLAN.md MCP_PLAN.md FEATURES_PLAN.md HANDOFF.md CONTRIBUTING.md
 pyproject.toml LICENSE .gitignore

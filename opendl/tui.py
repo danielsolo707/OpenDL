@@ -1996,10 +1996,25 @@ def _nt_wait_kbhit(timeout: float = 0.004) -> bool:
     return False
 
 
+def _real_stdio():
+    sin = sys.stdin
+    if not (sin and getattr(sin, "isatty", lambda: False)()):
+        real_in = getattr(sys, "__stdin__", None)
+        if real_in and getattr(real_in, "isatty", lambda: False)():
+            sin = real_in
+    sout = sys.stdout
+    if not (sout and getattr(sout, "isatty", lambda: False)()):
+        real_out = getattr(sys, "__stdout__", None)
+        if real_out and getattr(real_out, "isatty", lambda: False)():
+            sout = real_out
+    return sin, sout
+
+
 def _read_key():
+    sin, _ = _real_stdio()
     try:
         if os.name == "nt":
-            if sys.stdin.isatty():
+            if sin and sin.isatty():
                 ev = _win_read_event()
                 if ev is not _UNSET_CONSOLE:
                     return ev
@@ -2064,13 +2079,15 @@ class _RawStdin:
         self._nt_out = None
         self._nt_old_in = None
         self._nt_old_out = None
-        self._mouse = mouse and sys.stdout.isatty()
+        _, sout = _real_stdio()
+        self._mouse = mouse and bool(sout and sout.isatty())
 
     def __enter__(self):
         global _WIN_MOUSE_PREV_BTN
         _WIN_MOUSE_PREV_BTN = 0
+        sin, sout = _real_stdio()
         if os.name == "nt":
-            if sys.stdin.isatty() and sys.stdout.isatty():
+            if sin and sout and sin.isatty() and sout.isatty():
                 try:
                     import ctypes
                     k32 = ctypes.windll.kernel32
@@ -2091,28 +2108,29 @@ class _RawStdin:
                         k32.SetConsoleMode(h_out, out_mode.value | 0x0004)
                 except Exception:
                     pass
-        elif sys.stdin.isatty():
+        elif sin and sin.isatty():
             try:
                 import termios
                 import tty
-                self._fd = sys.stdin.fileno()
+                self._fd = sin.fileno()
                 self._old = termios.tcgetattr(self._fd)
                 tty.setcbreak(self._fd)
             except Exception:
                 self._old = None
-        if self._mouse:
+        if self._mouse and sout:
             try:
-                sys.stdout.write("\x1b[?1000h\x1b[?1006h")
-                sys.stdout.flush()
+                sout.write("\x1b[?1000h\x1b[?1006h")
+                sout.flush()
             except Exception:
                 pass
         return self
 
     def __exit__(self, *args):
-        if self._mouse:
+        _, sout = _real_stdio()
+        if self._mouse and sout:
             try:
-                sys.stdout.write("\x1b[?1006l\x1b[?1000l")
-                sys.stdout.flush()
+                sout.write("\x1b[?1006l\x1b[?1000l")
+                sout.flush()
             except Exception:
                 pass
         if os.name == "nt":
@@ -2135,11 +2153,12 @@ class _RawStdin:
 
 def run_tui(mgr, interval: float = 1.0):
     state = _TuiState(interval=interval)
+    _, sout = _real_stdio()
 
-    if _HAS_RICH and sys.stdout.isatty():
+    if _HAS_RICH and sout and sout.isatty():
         console = Console()
         try:
-            with Live(console=console, screen=True, auto_refresh=False) as live:
+            with Live(console=console, screen=True, auto_refresh=False, redirect_stdout=False, redirect_stderr=False) as live:
                 with _RawStdin(mouse=True):
                     while True:
                         try:
