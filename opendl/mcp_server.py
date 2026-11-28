@@ -1,4 +1,4 @@
-﻿"""OpenDL MCP server (FastMCP). Download manager for humans AND AI agents.
+"""OpenDL MCP server (FastMCP). Download manager for humans AND AI agents.
 
 stdio (default) or streamable-http. Reuses DownloadManager. Safe for untrusted agents.
 """
@@ -11,18 +11,16 @@ import secrets
 from typing import Optional
 
 from . import __version__
-from .core import DownloadManager
+from .core import DownloadManager, aria2c_available, ytdlp_available
 from .engine.http import file_checksum
 from .mcp_safety import (
     UnsafePath,
     UnsafeUrl,
     assert_inside_root,
-    redact,
-    safe_output_path,
+    is_inside_root,
     validate_url,
 )
-from .model import Schedule, Status
-from .probe import sanitize_filename
+from .model import Queue, Schedule, Status
 
 try:
     from fastmcp import FastMCP
@@ -63,6 +61,28 @@ def _make_verifier(token: Optional[str]):
     return _StaticTokenVerifier(token)
 
 
+def _ensure_mcp_http_token(root_dir: str, token: Optional[str]) -> str:
+    if token:
+        return token
+    path = os.path.join(root_dir, "opendl-mcp.token")
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                existing = f.read().strip()
+            if existing:
+                return existing
+        except OSError:
+            pass
+    tok = secrets.token_hex(18)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(tok)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return tok
+
+
 def build_mcp(mgr: DownloadManager, token: Optional[str] = None, allowed_roots: Optional[list] = None,
               allow_private: bool = False, allow_torrent: bool = False):
     if not _HAS_MCP:
@@ -88,23 +108,42 @@ def build_mcp(mgr: DownloadManager, token: Optional[str] = None, allowed_roots: 
 
     mgr.redirect_guard = _redirect_guard  # re-validate redirects (SSRF-via-redirect)
 
-    def _confined_output(output: Optional[str]) -> str:
+    def _confined_output(output: Optional[str]) -> Optional[str]:
         if not output:
-            return root
-        # agent output must stay inside an allowed root
+            return None
         candidate = output if os.path.isabs(output) else os.path.join(root, output)
         cand_abs = os.path.abspath(candidate)
         for r in roots:
-            if cand_abs == r or cand_abs.startswith(r + os.sep):
+            if is_inside_root(r, cand_abs):
                 os.makedirs(cand_abs, exist_ok=True)
                 return cand_abs
         raise UnsafePath(f"output outside allowed roots: {output}")
+
+    def _safe_config() -> dict:
+        return {
+            "ok": True,
+            "version": __version__,
+            "download_dir": mgr.download_dir,
+            "db": mgr.db_path,
+            "max_concurrent": mgr.max_concurrent,
+            "default_connections": mgr.default_connections,
+            "backend": mgr.backend,
+            "speed_limit": mgr.speed_limit,
+            "auto_categorize": mgr.auto_categorize,
+            "allowed_roots": roots,
+            "allow_private": allow_private,
+            "allow_torrent": allow_torrent,
+            "aria2c_available": aria2c_available(),
+            "ytdlp_available": ytdlp_available(),
+            "schema": "opendl.mcp.v1",
+        }
 
     # ---------------- tools ----------------
     @mcp.tool
     def opendl_add(
         url: str,
         output: Optional[str] = None,
+        filename: Optional[str] = None,
         queue: str = "default",
         priority: int = 0,
         connections: int = 4,
@@ -119,9 +158,12 @@ def build_mcp(mgr: DownloadManager, token: Optional[str] = None, allowed_roots: 
         try:
             u = check_url(url)
             out_dir = _confined_output(output)
-            job = mgr.add(u, dest_dir=out_dir, queue=queue, priority=priority, connections=connections,
-                          speed_limit=max(0, int(speed_limit)), checksum=checksum, checksum_type=checksum_type,
-                          backend=backend, retries=max(0, int(retries)), schedule_id=schedule_id)
+            job = mgr.add(
+                u, filename=filename, dest_dir=out_dir, queue=queue, priority=priority,
+                connections=max(1, int(connections)), speed_limit=max(0, int(speed_limit)),
+                checksum=checksum, checksum_type=checksum_type, backend=backend,
+                retries=max(0, int(retries)), schedule_id=schedule_id,
+            )
             return {"ok": True, "id": job.id, "status": job.status.value, "filename": job.filename,
                     "queue": job.queue, "total": job.total, "protocol": job.protocol}
         except (UnsafeUrl, UnsafePath, ValueError) as e:
@@ -136,19 +178,31 @@ def build_mcp(mgr: DownloadManager, token: Optional[str] = None, allowed_roots: 
         checksum: Optional[str] = None,
         checksum_type: str = "sha256",
         backend: str = "auto",
+        retries: int = 3,
     ) -> dict:
-        """One-shot download (no persistent queue entry kept for scheduling). Returns dest + sha256 + size + verified. Safe."""
+        """One-shot download; the job record is kept for status/history (no schedule is created). Returns dest + sha256 + size + verified. Safe."""
         try:
             u = check_url(url)
             out_dir = _confined_output(output)
             dest = await asyncio.to_thread(
                 mgr.fetch, u, dest_dir=out_dir, connections=max(1, int(connections)),
-                speed_limit=max(0, int(speed_limit)), checksum=checksum, checksum_type=checksum_type, backend=backend)
+                speed_limit=max(0, int(speed_limit)), checksum=checksum,
+                checksum_type=checksum_type, backend=backend, retries=max(0, int(retries)),
+            )
             size = os.path.getsize(dest)
             sha = file_checksum(dest, "sha256")
-            verified = bool(checksum) is False or sha.lower() == (checksum or "").lower()
+            verified = None
+            if checksum:
+                verified = file_checksum(dest, checksum_type).lower() == checksum.lower()
+            actual_backend = backend
+            if backend == "auto":
+                for j in reversed(mgr.list()):
+                    if j.dest and os.path.abspath(j.dest) == os.path.abspath(dest):
+                        actual_backend = mgr._pick_engine(j).name
+                        break
             return {"ok": True, "dest": dest, "filename": os.path.basename(dest), "size": size,
-                    "sha256": sha, "checksum_verified": (not checksum) or verified, "backend": backend}
+                    "sha256": sha, "checksum_type": checksum_type if checksum else None,
+                    "checksum_verified": verified, "backend": actual_backend}
         except (UnsafeUrl, UnsafePath, ValueError) as e:
             return {"ok": False, "error": str(e)}
         except Exception as e:  # noqa
@@ -193,7 +247,17 @@ def build_mcp(mgr: DownloadManager, token: Optional[str] = None, allowed_roots: 
 
     @mcp.tool
     def opendl_rm(id: str, purge: bool = False) -> dict:
-        """Remove a download record. `purge=true` also deletes the downloaded file. `purge` requires explicit true."""
+        """Remove a download record. `purge=true` also deletes the downloaded file inside allowed roots."""
+        job = mgr.get(id)
+        if not job:
+            return {"ok": False, "error": "not found"}
+        if purge and job.dest:
+            try:
+                target = os.path.realpath(os.path.abspath(job.dest))
+            except OSError:
+                target = os.path.abspath(job.dest)
+            if not any(is_inside_root(r, target) for r in roots):
+                return {"ok": False, "error": "refusing to purge a file outside allowed roots"}
         return {"ok": mgr.remove(id, purge=bool(purge))}
 
     @mcp.tool
@@ -210,9 +274,13 @@ def build_mcp(mgr: DownloadManager, token: Optional[str] = None, allowed_roots: 
     @mcp.tool
     def opendl_queue_add(name: str, concurrency: int = 4, speed_limit: int = 0) -> dict:
         """Create/update a named queue."""
-        from .model import Queue
-        mgr.add_queue(Queue(name=name, concurrency=max(1, int(concurrency)), speed_limit=max(0, int(speed_limit))))
-        return {"ok": True, "queue": name}
+        try:
+            if not name or not name.strip():
+                return {"ok": False, "error": "queue name required"}
+            mgr.add_queue(Queue(name=name.strip(), concurrency=max(1, int(concurrency)), speed_limit=max(0, int(speed_limit))))
+            return {"ok": True, "queue": name.strip()}
+        except (ValueError, TypeError) as e:
+            return {"ok": False, "error": str(e)}
 
     @mcp.tool
     def opendl_queue_ls() -> dict:
@@ -226,13 +294,18 @@ def build_mcp(mgr: DownloadManager, token: Optional[str] = None, allowed_roots: 
         days: Optional[list] = None, tz: str = "UTC",
     ) -> dict:
         """Add schedule. kind: at|daily|weekly|interval. `url` (if any) is checked safe. `at`: ISO or HH:MM."""
-        u = None
-        if url:
-            u = check_url(url)
-        s = Schedule(target=target, kind=kind, at=at, interval_seconds=max(0, int(interval_seconds)),
-                     days=days or [], start=start, stop=stop, tz=tz, queue=queue, url=u)
-        mgr.add_schedule(s)
-        return {"ok": True, "id": s.id}
+        try:
+            if kind not in ("at", "daily", "weekly", "interval"):
+                return {"ok": False, "error": f"invalid schedule kind: {kind!r}"}
+            u = check_url(url) if url else None
+            s = Schedule(
+                target=target, kind=kind, at=at, interval_seconds=max(0, int(interval_seconds)),
+                days=days or [], start=start, stop=stop, tz=tz, queue=queue, url=u,
+            )
+            mgr.add_schedule(s)
+            return {"ok": True, "id": s.id}
+        except (UnsafeUrl, ValueError, TypeError) as e:
+            return {"ok": False, "error": str(e)}
 
     @mcp.tool
     def opendl_schedule_ls() -> dict:
@@ -242,7 +315,8 @@ def build_mcp(mgr: DownloadManager, token: Optional[str] = None, allowed_roots: 
     @mcp.tool
     def opendl_schedule_rm(id: str) -> dict:
         """Remove a schedule."""
-        mgr.remove_schedule(id); return {"ok": True}
+        mgr.remove_schedule(id)
+        return {"ok": True}
 
     @mcp.tool
     def opendl_events(limit: int = 50) -> dict:
@@ -252,23 +326,16 @@ def build_mcp(mgr: DownloadManager, token: Optional[str] = None, allowed_roots: 
     @mcp.tool
     def opendl_config() -> dict:
         """Effective config (no secrets)."""
-        from .core import aria2c_available, ytdlp_available
-        return {"ok": True, "version": __version__, "download_dir": mgr.download_dir, "db": mgr.db_path,
-                "max_concurrent": mgr.max_concurrent, "default_connections": mgr.default_connections,
-                "backend": mgr.backend, "speed_limit": mgr.speed_limit, "auto_categorize": mgr.auto_categorize,
-                "allowed_roots": roots, "allow_private": allow_private, "allow_torrent": allow_torrent,
-                "aria2c_available": aria2c_available(), "ytdlp_available": ytdlp_available(),
-                "schema": "opendl.mcp.v1"}
+        return _safe_config()
 
     @mcp.tool
     def opendl_checksum(path: str, checksum_type: str = "sha256") -> dict:
         """Compute checksum of a completed file inside allowed roots. No arbitrary local read."""
         try:
-            # resolve against roots; confine
             cand = path if os.path.isabs(path) else os.path.join(root, path)
             cand_abs = os.path.abspath(cand)
             for r in roots:
-                if cand_abs == r or cand_abs.startswith(r + os.sep):
+                if is_inside_root(r, cand_abs):
                     target = assert_inside_root(r, cand_abs)
                     if not os.path.isfile(target):
                         return {"ok": False, "error": "not a file"}
@@ -294,7 +361,7 @@ def build_mcp(mgr: DownloadManager, token: Optional[str] = None, allowed_roots: 
 
     @mcp.resource("opendl://config")
     def res_config() -> str:
-        return json.dumps(redact(mgr.__dict__, keys=("token", "secret", "password", "key")) , default=str)
+        return json.dumps(_safe_config(), ensure_ascii=False)
 
     @mcp.resource("opendl://jobs")
     def res_jobs() -> str:
@@ -320,13 +387,13 @@ def build_mcp(mgr: DownloadManager, token: Optional[str] = None, allowed_roots: 
     @mcp.resource("opendl://jobs/{id}/file")
     def res_job_file(id: str) -> str:
         j = mgr.get(id)
-        if not j or not j.dest or not os.path.isfile(j.dest):
+        if not j or j.status != Status.COMPLETED or not j.dest or not os.path.isfile(j.dest):
             return json.dumps({"error": "no completed file"})
         dest_abs = os.path.abspath(j.dest)
         for r in roots:
-            if dest_abs == r or dest_abs.startswith(r + os.sep):
+            if is_inside_root(r, dest_abs):
                 with open(dest_abs, "rb") as f:
-                    data = f.read()
+                    data = f.read(2 * 1024 * 1024)  # resource payload cap
                 return data.decode("utf-8", errors="replace")
         return json.dumps({"error": "file outside allowed roots"})
 
@@ -354,11 +421,6 @@ def build_mcp(mgr: DownloadManager, token: Optional[str] = None, allowed_roots: 
     return mcp
 
 
-def _scheme_ok(url: str) -> bool:
-    from urllib.parse import urlparse
-    return urlparse(url).scheme.lower() in ("http", "https", "magnet")
-
-
 def main(argv: Optional[list] = None) -> int:
     import argparse
     p = argparse.ArgumentParser(prog="opendl-mcp", description="OpenDL MCP server (stdio default; --http for streamable-http)")
@@ -380,24 +442,36 @@ def main(argv: Optional[list] = None) -> int:
         return 1
 
     os.makedirs(args.root, exist_ok=True)
-    mgr = DownloadManager(download_dir=args.root, db_path=args.db,
-                          max_concurrent=args.max_concurrent, default_connections=args.connections)
+    http_token = args.token
+    if args.http:
+        loopback = ("127.0.0.1", "localhost", "::1")
+        if args.host not in loopback and not http_token:
+            print("ERROR: refusing to bind non-loopback HTTP without --token", flush=True)
+            return 2
+        if not http_token:
+            http_token = _ensure_mcp_http_token(args.root, None)
+            print(f"MCP HTTP token file: {os.path.join(os.path.abspath(args.root), 'opendl-mcp.token')}", flush=True)
+
+    mgr = DownloadManager(
+        download_dir=args.root, db_path=args.db,
+        max_concurrent=args.max_concurrent, default_connections=args.connections,
+    )
     mgr.start()
-    mcp = build_mcp(mgr, token=args.token if args.http else None,
-                    allowed_roots=args.allowed_roots or [args.root],
-                    allow_private=args.allow_private, allow_torrent=args.allow_torrent)
+    mcp = build_mcp(
+        mgr, token=http_token if args.http else None,
+        allowed_roots=args.allowed_roots or [args.root],
+        allow_private=args.allow_private, allow_torrent=args.allow_torrent,
+    )
     try:
         if args.http:
-            if args.host not in ("127.0.0.1", "localhost", "::1") and not args.token:
-                print("WARNING: binding non-loopback http without --token", flush=True)
             mcp.run(transport="http", host=args.host, port=args.port)
         else:
             mcp.run()  # stdio
     finally:
         mgr.stop()
+        mgr.store.close()
     return 0
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

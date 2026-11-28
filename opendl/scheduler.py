@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import datetime
 import threading
-from typing import Callable
+from typing import Callable, Optional
 
 from .model import Schedule
+from .net import in_time_window, parse_hm
 
 
 def _now(tzname: str = "UTC") -> datetime.datetime:
+    if not tzname or tzname.lower() in ("local", "system"):
+        return datetime.datetime.now().astimezone()
     try:
         import zoneinfo
         tz = zoneinfo.ZoneInfo(tzname)
@@ -17,27 +20,9 @@ def _now(tzname: str = "UTC") -> datetime.datetime:
     return datetime.datetime.now(tz)
 
 
-def _parse_hm(s: str):
-    h, m = s.split(":")
-    return int(h), int(m)
-
-
 def in_window(sched: Schedule, now: datetime.datetime) -> bool:
     """Whether `now` is within start..stop window (if any)."""
-    if not sched.start or not sched.stop:
-        return True
-    try:
-        sh, sm = _parse_hm(sched.start)
-        eh, em = _parse_hm(sched.stop)
-    except Exception:
-        return True
-    start_min = sh * 60 + sm
-    end_min = eh * 60 + em
-    cur = now.hour * 60 + now.minute
-    if start_min <= end_min:
-        return start_min <= cur <= end_min
-    # overnight window
-    return cur >= start_min or cur <= end_min
+    return in_time_window(sched.start, sched.stop, now)
 
 
 def should_fire(sched: Schedule, now: datetime.datetime, last_fired: float) -> bool:
@@ -46,19 +31,29 @@ def should_fire(sched: Schedule, now: datetime.datetime, last_fired: float) -> b
     if not in_window(sched, now):
         return False
     if sched.kind == "at":
-        if sched.at:
-            try:
-                target = datetime.datetime.fromisoformat(sched.at)
-                if target.tzinfo is None:
-                    target = target.replace(tzinfo=now.tzinfo)
-                return now >= target and last_fired < target.timestamp()
-            except Exception:
-                return False
-        return False
+        if not sched.at:
+            return False
+        try:
+            target = datetime.datetime.fromisoformat(sched.at)
+            if target.tzinfo is None:
+                target = target.replace(tzinfo=now.tzinfo)
+            return now >= target and last_fired < target.timestamp()
+        except ValueError:
+            pass
+        try:
+            h, m = parse_hm(sched.at)
+        except Exception:
+            return False
+        target = now.replace(hour=h, minute=m, second=0, microsecond=0)
+        if now < target:
+            return False
+        if now - target > datetime.timedelta(hours=12):
+            return False
+        return last_fired <= 0
     if sched.kind == "daily":
         if sched.at:
             try:
-                h, m = _parse_hm(sched.at)
+                h, m = parse_hm(sched.at)
             except Exception:
                 h, m = 0, 0
         else:
@@ -71,7 +66,7 @@ def should_fire(sched: Schedule, now: datetime.datetime, last_fired: float) -> b
             return False
         if sched.at:
             try:
-                h, m = _parse_hm(sched.at)
+                h, m = parse_hm(sched.at)
             except Exception:
                 h, m = 0, 0
         else:
@@ -85,13 +80,16 @@ def should_fire(sched: Schedule, now: datetime.datetime, last_fired: float) -> b
 
 class Scheduler(threading.Thread):
     def __init__(self, get_schedules: Callable[[], list], on_fire: Callable[[Schedule], None],
-                 tick: float = 5.0):
+                 tick: float = 5.0, get_last_fired: Optional[Callable[[str], float]] = None,
+                 set_last_fired: Optional[Callable[[str, float], None]] = None):
         super().__init__(daemon=True)
         self.get_schedules = get_schedules
         self.on_fire = on_fire
         self.tick = tick
         self.stop_event = threading.Event()
         self.last_fired: dict = {}
+        self.get_last_fired = get_last_fired
+        self.set_last_fired = set_last_fired
 
     def stop(self):
         self.stop_event.set()
@@ -99,11 +97,22 @@ class Scheduler(threading.Thread):
     def run(self):
         while not self.stop_event.is_set():
             try:
-                now = _now()
                 for sched in self.get_schedules():
-                    last = self.last_fired.get(sched.id, 0.0)
+                    now = _now(sched.tz or "UTC")
+                    if sched.id in self.last_fired:
+                        last = self.last_fired[sched.id]
+                    elif self.get_last_fired is not None:
+                        last = self.get_last_fired(sched.id)
+                        self.last_fired[sched.id] = last
+                    else:
+                        last = 0.0
                     if should_fire(sched, now, last):
                         self.last_fired[sched.id] = now.timestamp()
+                        if self.set_last_fired is not None:
+                            try:
+                                self.set_last_fired(sched.id, now.timestamp())
+                            except Exception:
+                                pass
                         try:
                             self.on_fire(sched)
                         except Exception:

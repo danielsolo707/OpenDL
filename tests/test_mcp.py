@@ -41,10 +41,17 @@ class TestSafety(unittest.TestCase):
         self.assertTrue(host_is_blocked("metadata.google.internal"))
         self.assertTrue(host_is_blocked("[::1]"))
         self.assertTrue(host_is_blocked("nonexistent.invalid"))
-        self.assertFalse(host_is_blocked("example.com"))
+        # Do not depend on the runner's DNS: pin the resolved address.
+        from unittest import mock
+        fake = [(2, 1, 6, "", ("93.184.216.34", 0))]
+        with mock.patch("opendl.mcp_safety.socket.getaddrinfo", return_value=fake):
+            self.assertFalse(host_is_blocked("example.com"))
 
     def test_validate_url(self):
-        self.assertEqual(validate_url("https://example.com/f"), "https://example.com/f")
+        from unittest import mock
+        fake = [(2, 1, 6, "", ("93.184.216.34", 0))]
+        with mock.patch("opendl.mcp_safety.socket.getaddrinfo", return_value=fake):
+            self.assertEqual(validate_url("https://example.com/f"), "https://example.com/f")
         for bad in ("http://127.0.0.1/x", "http://localhost/x", "http://169.254.169.254/latest", "http://10.0.0.1",
                     "http://[::1]", "http://0.0.0.0", "file:///etc/passwd", "ftp://example.com/x",
                     "http://user:pass@example.com/x", "gopher://x", "", "magnet:?xt=urn:btih:abc"):
@@ -225,6 +232,18 @@ class TestMCP(unittest.TestCase):
                 return content[0].text, ver[0].text
         jobs, ver = asyncio.run(run())
         self.assertIn("[", jobs); self.assertIn("opendl", ver)
+
+    def test_schedule_ssrf_and_config_resource_safety(self):
+        async def run():
+            from fastmcp import Client
+            async with Client(self._mcp(allow_private=False)) as c:
+                bad_sch = await c.call_tool("opendl_schedule_add", {"kind": "daily", "at": "01:00", "url": "http://169.254.169.254/"})
+                cfg_res = await c.read_resource("opendl://config")
+                return bad_sch.data, cfg_res[0].text
+        bad_sch, cfg_text = asyncio.run(run())
+        self.assertFalse(bad_sch["ok"])
+        self.assertNotIn("worker_id", cfg_text)
+        self.assertNotIn("_lock", cfg_text)
 
 
 @unittest.skipUnless(mcp_available(), "fastmcp not installed")

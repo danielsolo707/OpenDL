@@ -53,6 +53,8 @@ class Job:
     finished: Optional[float] = None
     error: Optional[str] = None
     meta: dict = field(default_factory=dict)
+    worker: Optional[str] = None
+    heartbeat: float = 0.0
 
     @property
     def progress(self) -> float:
@@ -92,6 +94,7 @@ class Schedule:
     enabled: bool = True
     queue: str = "default"
     url: Optional[str] = None  # if scheduling a fresh download
+    last_fired: float = 0.0  # persisted across restarts
 
     def to_dict(self) -> dict:
         return asdict(self)

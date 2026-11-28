@@ -1,4 +1,4 @@
-﻿"""OpenDL test suite (stdlib unittest; runs on Colab and local)."""
+"""OpenDL test suite (stdlib unittest; runs on Colab and local)."""
 from __future__ import annotations
 
 import hashlib
@@ -275,14 +275,15 @@ class TestDaemon(_ServerMixin):
         port = httpd.server_address[1]
         t = threading.Thread(target=httpd.serve_forever, daemon=True); t.start()
         self.addCleanup(m.stop); self.addCleanup(httpd.server_close); self.addCleanup(httpd.shutdown)
+        from opendl.net import urlopen_safe
         base = f"http://127.0.0.1:{port}"
         # unauthorized
         with self.assertRaises(urllib.error.HTTPError):
-            urllib.request.urlopen(base + "/api/ls").read()
+            urlopen_safe(base + "/api/ls").read()
         def req(path, data=None, token="secret-token"):
             r = urllib.request.Request(base + path, data=json.dumps(data).encode() if data is not None else None,
                                        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
-            return json.loads(urllib.request.urlopen(r, timeout=10).read())
+            return json.loads(urlopen_safe(r, timeout=10).read())
         self.assertTrue(req("/api/version")["ok"])
         add = req("/api/add", {"url": self.url("z.bin")})
         jid = add["data"][0]["id"]

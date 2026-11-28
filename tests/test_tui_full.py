@@ -1,0 +1,795 @@
+"""Comprehensive tests for Phase 1-3 TUI Control Center, persisted settings, CLI batch/seq, and APIs."""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import shutil
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stdout
+from http.server import ThreadingHTTPServer
+
+from opendl import cli
+from opendl.core import DownloadManager
+from opendl.daemon import _make_handler
+from opendl.model import Queue, Schedule, Status
+from opendl.net import parse_bytes, urlopen_safe
+from opendl.remote import RemoteMgr
+from opendl.tui import (
+    _TuiState,
+    _parse_ansi_csi,
+    _settings_rows,
+    build_rich_renderable,
+    handle_key,
+)
+from opendl.tui_modals import FormField, ModalState, handle_modal_key, render_modal_rich
+from tests.rangeserver import start_server
+
+
+def _type_str(mgr, state, text: str) -> None:
+    for ch in text:
+        handle_key(mgr, ch, state)
+
+
+def _render_text(renderable, width: int = 90, height: int = 24) -> str:
+    from rich.console import Console
+
+    buf = io.StringIO()
+    con = Console(file=buf, width=width, height=height, force_terminal=False, color_system=None)
+    con.print(renderable)
+    return buf.getvalue()
+
+
+def _close_mgr(mgr: DownloadManager) -> None:
+    try:
+        mgr.stop()
+    finally:
+        try:
+            mgr.store.close()
+        except Exception:
+            pass
+
+
+class _TempMixin:
+    def mktempdir(self) -> str:
+        td = tempfile.mkdtemp(prefix="opendl-tui-test-")
+        self.addCleanup(shutil.rmtree, td, ignore_errors=True)
+        return td
+
+
+class TestPhase1CoreAndApi(_TempMixin, unittest.TestCase):
+    def test_parse_bytes_variants(self):
+        self.assertEqual(parse_bytes(0), 0)
+        self.assertEqual(parse_bytes("0"), 0)
+        self.assertEqual(parse_bytes(""), 0)
+        self.assertEqual(parse_bytes("unlimited"), 0)
+        self.assertEqual(parse_bytes("1024"), 1024)
+        self.assertEqual(parse_bytes("500K"), 512000)
+        self.assertEqual(parse_bytes("2.5M"), int(2.5 * 1024 * 1024))
+        self.assertEqual(parse_bytes("1G"), 1024 ** 3)
+        with self.assertRaises(ValueError):
+            parse_bytes(-5)
+        with self.assertRaises(ValueError):
+            parse_bytes("not-a-size")
+
+    def test_settings_persistence_across_restart(self):
+        td = self.mktempdir()
+        db = os.path.join(td, "opendl.db")
+        dl = os.path.join(td, "dl")
+        os.makedirs(dl, exist_ok=True)
+
+        m1 = DownloadManager(download_dir=dl, db_path=db)
+        self.addCleanup(_close_mgr, m1)
+        cfg = m1.update_config(
+            max_concurrent=1,
+            default_connections=6,
+            backend="urllib",
+            speed_limit=parse_bytes("500K"),
+            auto_categorize=False,
+            tui_theme="cyan",
+        )
+        self.assertEqual(cfg["max_concurrent"], 1)
+        self.assertEqual(cfg["default_connections"], 6)
+        self.assertEqual(cfg["backend"], "urllib")
+        self.assertEqual(cfg["speed_limit"], 512000)
+        self.assertFalse(cfg["auto_categorize"])
+        self.assertEqual(cfg["tui_theme"], "cyan")
+
+        m1.set_domain_limit("example.com", parse_bytes("250K"))
+        m1.set_domain_auth("priv.example", username="alice", password="secret", cookie="sid=1", insecure_tls=True)
+        _close_mgr(m1)
+
+        # Re-open with None defaults so persisted SQLite settings are loaded
+        m2 = DownloadManager(download_dir=dl, db_path=db)
+        self.addCleanup(_close_mgr, m2)
+        cfg2 = m2.get_config()
+        self.assertEqual(cfg2["max_concurrent"], 1)
+        self.assertEqual(cfg2["default_connections"], 6)
+        self.assertEqual(cfg2["backend"], "urllib")
+        self.assertEqual(cfg2["speed_limit"], 512000)
+        self.assertFalse(cfg2["auto_categorize"])
+        self.assertEqual(cfg2["tui_theme"], "cyan")
+        self.assertEqual(cfg2["domain_limits"].get("example.com"), 256000)
+        self.assertEqual(cfg2["domain_auth"]["priv.example"]["username"], "alice")
+        self.assertTrue(cfg2["domain_auth"]["priv.example"]["insecure_tls"])
+
+        m2.set_domain_limit("example.com", 0)
+        m2.set_domain_auth("priv.example", remove=True)
+        cfg3 = m2.get_config()
+        self.assertNotIn("example.com", cfg3["domain_limits"])
+        self.assertNotIn("priv.example", cfg3["domain_auth"])
+
+    def test_update_job_remove_queue_toggle_schedule_purge_and_checksum(self):
+        td = self.mktempdir()
+        srv_root = os.path.join(td, "srv")
+        dl = os.path.join(td, "dl")
+        os.makedirs(srv_root, exist_ok=True)
+        os.makedirs(dl, exist_ok=True)
+        payload = b"opendl-checksum-payload-" * 64
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        with open(os.path.join(srv_root, "sample.bin"), "wb") as fp:
+            fp.write(payload)
+        httpd, port = start_server(srv_root)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        mgr = DownloadManager(download_dir=dl, db_path=os.path.join(td, "opendl.db"))
+        self.addCleanup(_close_mgr, mgr)
+        mgr.start()
+        mgr.add_queue(Queue("custom", concurrency=1, priority=2, speed_limit=100000))
+        j = mgr.add(
+            f"http://127.0.0.1:{port}/sample.bin",
+            queue="custom",
+            checksum=expected_sha,
+            checksum_type="sha256",
+        )
+        mgr.wait([j.id], timeout=15)
+        j = mgr.get(j.id)
+        self.assertEqual(j.status, Status.COMPLETED)
+
+        res = mgr.verify_job_checksum(j.id)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["matched"])
+        self.assertEqual(res["checksum"], expected_sha)
+
+        j2 = mgr.add(f"http://127.0.0.1:{port}/sample.bin", queue="custom")
+        mgr.pause(j2.id)
+        self.assertTrue(mgr.update_job(j2.id, priority=9, connections=8, speed_limit=65536, category="archives"))
+        j2_after = mgr.get(j2.id)
+        self.assertEqual(j2_after.priority, 9)
+        self.assertEqual(j2_after.connections, 8)
+        self.assertEqual(j2_after.speed_limit, 65536)
+        self.assertEqual(j2_after.category, "archives")
+
+        self.assertFalse(mgr.remove_queue("default"))
+        self.assertTrue(mgr.remove_queue("custom"))
+        self.assertEqual(mgr.get(j2.id).queue, "default")
+
+        sid = mgr.add_schedule(Schedule(kind="daily", at="02:30", url=f"http://127.0.0.1:{port}/sample.bin")).id
+        self.assertFalse(mgr.toggle_schedule(sid))
+        self.assertTrue(mgr.toggle_schedule(sid))
+
+        # Purge completed records only (keep file)
+        removed = mgr.purge_completed(remove_files=False)
+        self.assertEqual(removed, 1)
+        self.assertIsNone(mgr.get(j.id))
+        self.assertTrue(os.path.exists(j.dest))
+
+    def test_daemon_and_remote_new_endpoints(self):
+        td = self.mktempdir()
+        dl = os.path.join(td, "dl")
+        os.makedirs(dl, exist_ok=True)
+        mgr = DownloadManager(download_dir=dl, db_path=os.path.join(td, "opendl.db"))
+        self.addCleanup(_close_mgr, mgr)
+        ds = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(mgr, "tok123"))
+        t = threading.Thread(target=ds.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(ds.server_close)
+        self.addCleanup(ds.shutdown)
+
+        rm = RemoteMgr(f"http://127.0.0.1:{ds.server_address[1]}", token="tok123")
+        cfg = rm.update_config(max_concurrent=2, default_connections=6, speed_limit=204800, tui_theme="emerald")
+        self.assertEqual(cfg["max_concurrent"], 2)
+        self.assertEqual(cfg["speed_limit"], 204800)
+        self.assertEqual(cfg["tui_theme"], "emerald")
+
+        rm.add_queue(Queue("nightly", concurrency=1, priority=5, speed_limit=51200))
+        qnames = [q["name"] for q in rm.list_queues()]
+        self.assertIn("nightly", qnames)
+
+        j = rm.add("https://example.com/file.iso", queue="nightly")
+        self.assertTrue(rm.update_job(j.id, priority=11, speed_limit=32768))
+        self.assertEqual(rm.get(j.id).priority, 11)
+        self.assertEqual(rm.get(j.id).speed_limit, 32768)
+
+        self.assertTrue(rm.remove_queue("nightly"))
+        self.assertEqual(rm.get(j.id).queue, "default")
+
+        sched = Schedule(kind="daily", at="04:00", target="default")
+        rm.add_schedule(sched)
+        sid = rm.list_schedules()[0]["id"]
+        self.assertFalse(rm.toggle_schedule(sid, False))
+        self.assertTrue(rm.toggle_schedule(sid, True))
+
+        dl_res = rm.set_domain_limit("cdn.example", 131072)
+        self.assertEqual(dl_res.get("cdn.example"), 131072)
+        da_res = rm.set_domain_auth("cdn.example", username="u1", password="p1")
+        self.assertEqual(da_res["cdn.example"]["username"], "u1")
+
+        rm.cancel(j.id)
+        self.assertEqual(rm.purge_completed(remove_files=False), 1)
+        self.assertIsNone(rm.get(j.id))
+
+    def test_cli_sequential_batch_and_human_limits(self):
+        td = self.mktempdir()
+        srv_root = os.path.join(td, "srv")
+        dl = os.path.join(td, "dl")
+        dl2 = os.path.join(td, "dl2")
+        os.makedirs(srv_root, exist_ok=True)
+        os.makedirs(dl, exist_ok=True)
+        os.makedirs(dl2, exist_ok=True)
+        with open(os.path.join(srv_root, "f1.bin"), "wb") as fp:
+            fp.write(b"alpha" * 512)
+        with open(os.path.join(srv_root, "f2.bin"), "wb") as fp:
+            fp.write(b"bravo" * 512)
+        httpd, port = start_server(srv_root)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        batch_txt = os.path.join(td, "batch.txt")
+        with open(batch_txt, "w", encoding="utf-8") as fp:
+            fp.write("# comment line\n")
+            fp.write(f"http://127.0.0.1:{port}/f1.bin\n")
+            fp.write(f"http://127.0.0.1:{port}/f2.bin\n")
+
+        db = os.path.join(td, "cli.db")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli.main(["--db", db, "-o", dl, "add", "--batch", batch_txt, "--sequential", "--wait"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(os.path.exists(os.path.join(dl, "other", "f1.bin")) or os.path.exists(os.path.join(dl, "f1.bin")))
+
+        mgr = DownloadManager(download_dir=dl, db_path=db)
+        self.addCleanup(_close_mgr, mgr)
+        jobs = mgr.list()
+        self.assertEqual(len(jobs), 2)
+        self.assertTrue(all(j.status == Status.COMPLETED for j in jobs))
+        self.assertEqual(mgr.max_concurrent, 1)
+        _close_mgr(mgr)
+
+        # Human limit via CLI
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = cli.main(["--db", db, "limit", jobs[0].id, "500K"])
+        self.assertEqual(rc2, 0)
+
+        # fetch --batch
+        db2 = os.path.join(td, "cli2.db")
+        buf3 = io.StringIO()
+        with redirect_stdout(buf3):
+            rc3 = cli.main(["--db", db2, "-o", dl2, "--no-categorize", "fetch", "--batch", batch_txt])
+        self.assertEqual(rc3, 0)
+        self.assertTrue(os.path.exists(os.path.join(dl2, "f1.bin")))
+        self.assertTrue(os.path.exists(os.path.join(dl2, "f2.bin")))
+
+
+class TestTuiControlCenter(_TempMixin, unittest.TestCase):
+    def _mk_mgr(self):
+        td = self.mktempdir()
+        dl = os.path.join(td, "dl")
+        os.makedirs(dl, exist_ok=True)
+        mgr = DownloadManager(download_dir=dl, db_path=os.path.join(td, "opendl.db"))
+        self.addCleanup(_close_mgr, mgr)
+        return td, dl, mgr
+
+    def test_action_menu_and_sequential_toggle(self):
+        _, _, mgr = self._mk_mgr()
+        state = _TuiState()
+        handle_key(mgr, "m", state)
+        self.assertIsNotNone(state.modal)
+        self.assertEqual(state.modal.kind, "menu")
+        # Quick number '2' selects "Sequential Mode (1-by-1)"
+        handle_key(mgr, "2", state)
+        self.assertIsNone(state.modal)
+        self.assertEqual(mgr.max_concurrent, 1)
+
+        # F2 opens menu again, Esc closes cleanly
+        handle_key(mgr, "F2", state)
+        self.assertEqual(state.modal.kind, "menu")
+        handle_key(mgr, "\x1b", state)
+        self.assertIsNone(state.modal)
+
+        # F1 toggles help overlay
+        handle_key(mgr, "F1", state)
+        self.assertTrue(state.show_help)
+        handle_key(mgr, "?", state)
+        self.assertFalse(state.show_help)
+
+    def test_add_modal_urls_batch_and_sequential(self):
+        td, _, mgr = self._mk_mgr()
+        state = _TuiState()
+        handle_key(mgr, "a", state)
+        self.assertEqual(state.modal.action_id, "submit_add")
+
+        # Type two URLs into field 0, move to field 2 (sequential toggle), press Space, submit
+        _type_str(mgr, state, "https://example.com/a.zip https://example.com/b.zip")
+        handle_key(mgr, "DOWN", state)  # batch_file
+        handle_key(mgr, "DOWN", state)  # sequential
+        handle_key(mgr, " ", state)     # toggle ON
+        handle_key(mgr, "\r", state)    # submit
+        self.assertIsNone(state.modal)
+        self.assertEqual(len(mgr.list()), 2)
+        self.assertEqual(mgr.max_concurrent, 1)
+
+        # Batch file inside Add modal
+        bf = os.path.join(td, "urls.txt")
+        with open(bf, "w", encoding="utf-8") as fp:
+            fp.write("https://example.com/c.zip\nhttps://example.com/d.zip\n")
+        handle_key(mgr, "a", state)
+        handle_key(mgr, "DOWN", state)  # batch_file field
+        _type_str(mgr, state, bf)
+        handle_key(mgr, "\r", state)
+        self.assertEqual(len(mgr.list()), 4)
+
+    def test_edit_job_detail_checksum_and_delete_modals(self):
+        td, dl, mgr = self._mk_mgr()
+        fpath = os.path.join(dl, "doc.bin")
+        with open(fpath, "wb") as fp:
+            fp.write(b"verify-me")
+        j = mgr.add("https://example.com/doc.bin")
+        j.dest = fpath
+        j.status = Status.COMPLETED
+        mgr.store.upsert_job(j)
+
+        state = _TuiState()
+        # Edit modal ('e')
+        handle_key(mgr, "e", state)
+        self.assertEqual(state.modal.action_id, "submit_edit_job")
+        handle_key(mgr, "DOWN", state)  # queue
+        handle_key(mgr, "DOWN", state)  # priority
+        handle_key(mgr, "\x15", state)  # Ctrl+U clear
+        _type_str(mgr, state, "7")
+        handle_key(mgr, "DOWN", state)  # connections
+        handle_key(mgr, "DOWN", state)  # speed_limit
+        handle_key(mgr, "\x15", state)
+        _type_str(mgr, state, "256K")
+        handle_key(mgr, "\r", state)
+        self.assertEqual(mgr.get(j.id).priority, 7)
+        self.assertEqual(mgr.get(j.id).speed_limit, 262144)
+
+        # Detail modal (Enter) + Verify Hash ('v')
+        handle_key(mgr, "\r", state)
+        self.assertEqual(state.modal.kind, "detail")
+        handle_key(mgr, "v", state)
+        self.assertEqual(state.modal.kind, "detail")
+        rows_dict = dict(state.modal.payload["rows"])
+        self.assertIn("Computed Hash", rows_dict)
+        handle_key(mgr, "\x1b", state)
+        self.assertIsNone(state.modal)
+
+        # Delete Keep File(s) ('d' -> Enter)
+        handle_key(mgr, "d", state)
+        self.assertEqual(state.modal.action_id, "confirm_delete")
+        handle_key(mgr, "\r", state)  # Keep File(s)
+        self.assertIsNone(mgr.get(j.id))
+        self.assertTrue(os.path.exists(fpath))
+
+        # Delete Purge File(s) ('d' -> DOWN -> Enter)
+        fpath2 = os.path.join(dl, "doc2.bin")
+        with open(fpath2, "wb") as fp:
+            fp.write(b"erase-me")
+        j2 = mgr.add("https://example.com/doc2.bin")
+        j2.dest = fpath2
+        mgr.store.upsert_job(j2)
+        state.selected_idx = 0
+        handle_key(mgr, "d", state)
+        handle_key(mgr, "DOWN", state)  # Purge File(s)
+        handle_key(mgr, "\r", state)
+        self.assertIsNone(mgr.get(j2.id))
+        self.assertFalse(os.path.exists(fpath2))
+
+    def test_multiselect_sort_filter_and_viewport_scroll(self):
+        _, _, mgr = self._mk_mgr()
+        for i in range(25):
+            mgr.add(f"https://example.com/file_{i:02d}.bin")
+
+        state = _TuiState()
+        ren_top = build_rich_renderable(mgr, state, term_width=90, term_height=18)
+        txt_top = _render_text(ren_top, width=90, height=18)
+        self.assertEqual(state.scroll_offset, 0)
+        self.assertIn("file_", txt_top)
+
+        handle_key(mgr, "END", state)
+        build_rich_renderable(mgr, state, term_width=90, term_height=18)
+        self.assertGreater(state.scroll_offset, 0)
+
+        handle_key(mgr, "HOME", state)
+        handle_key(mgr, "PGDN", state)
+        self.assertEqual(state.selected_idx, 10)
+        handle_key(mgr, "PGUP", state)
+        self.assertEqual(state.selected_idx, 0)
+
+        # Multi-select 'v' and 'A'
+        handle_key(mgr, "v", state)
+        self.assertEqual(len(state.marked), 1)
+        handle_key(mgr, "A", state)
+        self.assertEqual(len(state.marked), 25)
+        handle_key(mgr, "A", state)
+        self.assertEqual(len(state.marked), 0)
+
+        # Sort & Filter
+        handle_key(mgr, "o", state)
+        self.assertEqual(state.sort_by, "created_asc")
+        handle_key(mgr, "3", state)
+        self.assertEqual(state.status_filter, "queued")
+        handle_key(mgr, "1", state)
+        self.assertEqual(state.status_filter, "all")
+
+    def test_queues_schedules_events_and_settings_tabs(self):
+        _, _, mgr = self._mk_mgr()
+        state = _TuiState()
+
+        # Switch to Queues tab
+        handle_key(mgr, "\t", state)
+        self.assertEqual(state.view, "queues")
+        handle_key(mgr, "n", state)
+        self.assertEqual(state.modal.action_id, "submit_queue")
+        _type_str(mgr, state, "nightly")
+        handle_key(mgr, "\r", state)
+        self.assertIn("nightly", [q.name for q in mgr.list_queues()])
+
+        # Select 'nightly' and toggle concurrency ('s'), then delete it
+        state.selected_idx = next(i for i, q in enumerate(mgr.list_queues()) if q.name == "nightly")
+        handle_key(mgr, "s", state)
+        c1 = next(q.concurrency for q in mgr.list_queues() if q.name == "nightly")
+        self.assertEqual(c1, 4)  # default when creating from _open_queue_modal was 1, s flipped 1 -> 4
+        handle_key(mgr, "d", state)
+        self.assertEqual(state.modal.action_id, "confirm_del_q")
+        handle_key(mgr, "\r", state)
+        self.assertNotIn("nightly", [q.name for q in mgr.list_queues()])
+
+        # Switch to Schedules tab
+        handle_key(mgr, "\t", state)
+        self.assertEqual(state.view, "schedules")
+        handle_key(mgr, "n", state)
+        self.assertEqual(state.modal.action_id, "submit_schedule")
+        handle_key(mgr, "DOWN", state)  # at
+        _type_str(mgr, state, "03:15")
+        handle_key(mgr, "\r", state)
+        ss = mgr.list_schedules()
+        self.assertEqual(len(ss), 1)
+        handle_key(mgr, " ", state)
+        self.assertFalse(mgr.list_schedules()[0].enabled)
+        handle_key(mgr, "d", state)
+        handle_key(mgr, "\r", state)
+        self.assertEqual(len(mgr.list_schedules()), 0)
+
+        # Switch to Events tab
+        handle_key(mgr, "\t", state)
+        self.assertEqual(state.view, "events")
+        handle_key(mgr, "f", state)
+        self.assertNotEqual(state.event_filter, "all")
+        if mgr.store.list_events(10):
+            handle_key(mgr, "f", state)  # reset/cycle
+            state.event_filter = "all"
+            handle_key(mgr, "\r", state)
+            self.assertEqual(state.modal.kind, "detail")
+            handle_key(mgr, "\x1b", state)
+
+        # Switch to Settings tab
+        handle_key(mgr, "\t", state)
+        self.assertEqual(state.view, "settings")
+        rows = _settings_rows(mgr, state, mgr.get_config())
+        key_to_idx = {r["key"]: i for i, r in enumerate(rows)}
+
+        state.selected_idx = key_to_idx["sequential"]
+        handle_key(mgr, "RIGHT", state)
+        self.assertEqual(mgr.max_concurrent, 1)
+
+        state.selected_idx = key_to_idx["tui_theme"]
+        handle_key(mgr, "RIGHT", state)
+        self.assertEqual(mgr.get_config()["tui_theme"], "cyber")
+
+        state.selected_idx = key_to_idx["speed_limit"]
+        handle_key(mgr, "\r", state)
+        handle_key(mgr, "\x15", state)
+        _type_str(mgr, state, "750K")
+        handle_key(mgr, "\r", state)
+        self.assertEqual(mgr.get_config()["speed_limit"], parse_bytes("750K"))
+
+        state.selected_idx = key_to_idx["domain_limit"]
+        handle_key(mgr, "\r", state)
+        _type_str(mgr, state, "cdn.test")
+        handle_key(mgr, "DOWN", state)
+        handle_key(mgr, "\x15", state)
+        _type_str(mgr, state, "1M")
+        handle_key(mgr, "\r", state)
+        self.assertEqual(mgr.get_config()["domain_limits"].get("cdn.test"), 1024 * 1024)
+
+        # Local Web Dashboard toggle inside Settings
+        state.selected_idx = key_to_idx["web_server"]
+        handle_key(mgr, "\r", state)
+        self.assertIsNotNone(state.web_server)
+        self.addCleanup(lambda: state.web_server and (state.web_server.shutdown(), state.web_server.server_close()))
+        tok = state.web_url.split("token=")[-1]
+        base_port = state.web_server.server_address[1]
+        with urlopen_safe(f"http://127.0.0.1:{base_port}/api/status?token={tok}", timeout=3) as resp:
+            stats = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(stats.get("ok"))
+        self.assertIn("total", stats.get("data", {}))
+        handle_key(mgr, "\r", state)
+        self.assertIsNone(state.web_server)
+
+    def test_mouse_sgr_parsing_and_layout_widths(self):
+        self.assertEqual(_parse_ansi_csi("<0;16;3M"), ("MOUSE", 0, 16, 3))
+        self.assertEqual(_parse_ansi_csi("<65;10;10M"), ("MOUSE", 65, 10, 10))
+        self.assertIsNone(_parse_ansi_csi("<0;16;3m"))
+
+        _, _, mgr = self._mk_mgr()
+        for i in range(5):
+            mgr.add(f"https://example.com/asset_{i}.zip")
+        state = _TuiState()
+
+        # Click "Queues" pill then "Settings" pill
+        handle_key(mgr, ("MOUSE", 0, 18, 3), state)
+        self.assertEqual(state.view, "queues")
+        handle_key(mgr, ("MOUSE", 0, 50, 3), state)
+        self.assertEqual(state.view, "settings")
+        handle_key(mgr, ("MOUSE", 65, 10, 10), state)
+        self.assertEqual(state.selected_idx, 1)
+
+        # Render all key screens at 80x24 and 110x30 cleanly
+        for w, h in ((80, 24), (110, 30)):
+            state.view = "downloads"
+            out_dl = _render_text(build_rich_renderable(mgr, state, term_width=w, term_height=h), width=w, height=h)
+            self.assertIn("DOWNLOADS", out_dl)
+
+            state.view = "settings"
+            out_set = _render_text(build_rich_renderable(mgr, state, term_width=w, term_height=h), width=w, height=h)
+            self.assertIn("Sequential Mode", out_set)
+
+            handle_key(mgr, "m", state)
+            out_menu = _render_text(build_rich_renderable(mgr, state, term_width=w, term_height=h), width=w, height=h)
+            self.assertIn("OpenDL Action Menu", out_menu)
+            handle_key(mgr, "\x1b", state)
+
+            handle_key(mgr, "a", state)
+            out_add = _render_text(build_rich_renderable(mgr, state, term_width=w, term_height=h), width=w, height=h)
+            self.assertIn("Add Download", out_add)
+            handle_key(mgr, "\x1b", state)
+
+        # Direct render_modal_rich sanity
+        m = ModalState(kind="form", action_id="x", title="Test Modal", fields=[FormField("a", "Field", "text", "val")])
+        handle_modal_key(m, "RIGHT")
+        self.assertIsNotNone(render_modal_rich(m, width=80))
+
+    def test_clickable_buttons_tabs_modals_and_settings(self):
+        _, dl, mgr = self._mk_mgr()
+        fpath = os.path.join(dl, "click_target.bin")
+        with open(fpath, "wb") as fp:
+            fp.write(b"click-data")
+        j1 = mgr.add("https://example.com/click_target.bin")
+        j1.dest = fpath
+        j1.status = Status.COMPLETED
+        mgr.store.upsert_job(j1)
+        j2 = mgr.add("https://example.com/second_item.bin")
+
+        state = _TuiState()
+
+        def click_hit(predicate):
+            build_rich_renderable(mgr, state, term_width=110, term_height=28)
+            for row, x0, x1, hit in state.hitboxes:
+                if predicate(hit):
+                    col = (x0 + x1) // 2
+                    handle_key(mgr, ("MOUSE", 0, col, row), state)
+                    return hit
+            self.fail(f"no hitbox matched predicate in {state.hitboxes}")
+
+        # 1. Click [m] Menu button -> opens Action Menu, then click item index 1 (Toggle Sequential 1-by-1)
+        click_hit(lambda h: h == ("key", "m"))
+        self.assertIsNotNone(state.modal)
+        self.assertEqual(state.modal.kind, "menu")
+        click_hit(lambda h: h == ("modal_menu", 1))
+        self.assertIsNone(state.modal)
+        self.assertEqual(mgr.max_concurrent, 1)
+
+        # 2. Click [SEQ] header badge to toggle back to parallel
+        click_hit(lambda h: h == ("key", "s"))
+        self.assertEqual(mgr.max_concurrent, 4)
+
+        # 3. Click [a] Add button -> click sequential toggle field -> click [Cancel] button
+        click_hit(lambda h: h == ("key", "a"))
+        self.assertEqual(state.modal.action_id, "submit_add")
+        click_hit(lambda h: h == ("modal_field", 2))
+        self.assertTrue(state.modal.fields[2].value)
+        click_hit(lambda h: h == ("modal_cancel", True))
+        self.assertIsNone(state.modal)
+
+        # 4. Click mark_row checkbox on row 0, then click row 1 twice (select -> open Detail)
+        click_hit(lambda h: h == ("mark_row", 0))
+        self.assertEqual(len(state.marked), 1)
+        state.marked.clear()
+        state.selected_idx = 0
+        # Rows are sorted created_desc, so row 0 is j2, row 1 is j1 (completed with file)
+        click_hit(lambda h: h == ("row", 1))
+        self.assertEqual(state.selected_idx, 1)
+        click_hit(lambda h: h == ("row", 1))
+        self.assertIsNotNone(state.modal)
+        self.assertEqual(state.modal.kind, "detail")
+
+        # Click Verify Hash button inside Detail modal, then Esc Close button
+        click_hit(lambda h: h == ("modal_detail_btn", "verify_checksum"))
+        self.assertEqual(state.modal.kind, "detail")
+        self.assertIn("Computed Hash", dict(state.modal.payload["rows"]))
+        click_hit(lambda h: h == ("modal_cancel", True))
+        self.assertIsNone(state.modal)
+
+        # 5. Click [d] Del button -> click Cancel button, then [d] Del -> click Keep File(s)
+        click_hit(lambda h: h == ("key", "d"))
+        self.assertEqual(state.modal.action_id, "confirm_delete")
+        click_hit(lambda h: h == ("modal_btn", 2))  # Cancel
+        self.assertIsNone(state.modal)
+        self.assertIsNotNone(mgr.get(j1.id))
+        click_hit(lambda h: h == ("key", "d"))
+        click_hit(lambda h: h == ("modal_btn", 0))  # Keep File(s)
+        self.assertIsNone(mgr.get(j1.id))
+        self.assertTrue(os.path.exists(fpath))
+        _ = j2
+
+        # 6. Click SCHEDULES tab -> click [n] New Sched button -> type 'at' -> click Submit -> click [YES] toggle pill
+        click_hit(lambda h: h == ("tab", "schedules"))
+        self.assertEqual(state.view, "schedules")
+        click_hit(lambda h: h == ("key", "n"))
+        self.assertEqual(state.modal.action_id, "submit_schedule")
+        handle_key(mgr, "DOWN", state)
+        _type_str(mgr, state, "05:45")
+        click_hit(lambda h: h == ("modal_submit", True))
+        self.assertIsNone(state.modal)
+        self.assertEqual(len(mgr.list_schedules()), 1)
+        click_hit(lambda h: h == ("sched_toggle", 0))
+        self.assertFalse(mgr.list_schedules()[0].enabled)
+
+        # 7. Click SETTINGS tab -> click Toggle on sequential (row 1) -> click [▶] on theme
+        click_hit(lambda h: h == ("tab", "settings"))
+        self.assertEqual(state.view, "settings")
+        rows = _settings_rows(mgr, state, mgr.get_config())
+        k2i = {r["key"]: i for i, r in enumerate(rows)}
+        click_hit(lambda h: h == ("setting_act", k2i["sequential"]))
+        self.assertEqual(mgr.max_concurrent, 1)
+        click_hit(lambda h: h == ("setting_delta", k2i["tui_theme"], 1))
+        self.assertEqual(mgr.get_config()["tui_theme"], "cyber")
+
+    def test_windows_vt_mouse_read_key(self):
+        import types
+        from unittest import mock
+        from opendl import tui
+
+        seq = [bytes([b]) for b in b"\x1b[<0;14;5M"]
+        fake_msvcrt = types.SimpleNamespace(
+            kbhit=lambda: bool(seq),
+            getch=lambda: seq.pop(0),
+        )
+        with mock.patch.object(tui.os, "name", "nt"), mock.patch.dict("sys.modules", {"msvcrt": fake_msvcrt}):
+            got = tui._read_key()
+        self.assertEqual(got, ("MOUSE", 0, 14, 5))
+
+    def test_windows_win32_mouse_and_key_records(self):
+        import ctypes
+        import types
+        from unittest import mock
+        from opendl import tui
+
+        _INPUT_RECORD, _CSBI = tui._win_console_types()
+        tui._WIN_MOUSE_PREV_BTN = 0
+
+        # Build queue: hover (ignored), left press at (9, 2), left release, wheel up, key UP
+        r_hover = _INPUT_RECORD()
+        r_hover.EventType = 0x0002
+        r_hover.Event.MouseEvent.dwMousePosition.X = 1
+        r_hover.Event.MouseEvent.dwMousePosition.Y = 1
+        r_hover.Event.MouseEvent.dwEventFlags = 0x0001  # MOUSE_MOVED
+
+        r_click = _INPUT_RECORD()
+        r_click.EventType = 0x0002
+        r_click.Event.MouseEvent.dwMousePosition.X = 9
+        r_click.Event.MouseEvent.dwMousePosition.Y = 2
+        r_click.Event.MouseEvent.dwButtonState = 0x0001  # FROM_LEFT_1ST_BUTTON_PRESSED
+        r_click.Event.MouseEvent.dwEventFlags = 0
+
+        r_rel = _INPUT_RECORD()
+        r_rel.EventType = 0x0002
+        r_rel.Event.MouseEvent.dwMousePosition.X = 9
+        r_rel.Event.MouseEvent.dwMousePosition.Y = 2
+        r_rel.Event.MouseEvent.dwButtonState = 0
+        r_rel.Event.MouseEvent.dwEventFlags = 0
+
+        r_wheel = _INPUT_RECORD()
+        r_wheel.EventType = 0x0002
+        r_wheel.Event.MouseEvent.dwMousePosition.X = 5
+        r_wheel.Event.MouseEvent.dwMousePosition.Y = 6
+        r_wheel.Event.MouseEvent.dwButtonState = (120 << 16)
+        r_wheel.Event.MouseEvent.dwEventFlags = 0x0004  # MOUSE_WHEELED
+
+        r_key = _INPUT_RECORD()
+        r_key.EventType = 0x0001
+        r_key.Event.KeyEvent.bKeyDown = 1
+        r_key.Event.KeyEvent.wVirtualKeyCode = 0x26  # VK_UP
+
+        queue = [r_hover, r_click, r_rel, r_wheel, r_key]
+
+        class FakeK32:
+            def GetStdHandle(self, n):
+                return 100 if n == -10 else 101
+
+            def GetConsoleMode(self, h, ptr):
+                ctypes.cast(ptr, ctypes.POINTER(ctypes.c_uint32))[0] = 0x0047
+                return 1
+
+            def GetConsoleScreenBufferInfo(self, h, ptr):
+                csbi = _CSBI()
+                csbi.srWindow.Left = 0
+                csbi.srWindow.Top = 0
+                ctypes.memmove(ptr, ctypes.byref(csbi), ctypes.sizeof(_CSBI))
+                return 1
+
+            def GetNumberOfConsoleInputEvents(self, h, ptr):
+                ctypes.cast(ptr, ctypes.POINTER(ctypes.c_uint32))[0] = len(queue)
+                return 1
+
+            def ReadConsoleInputW(self, h, ptr, n, read_ptr):
+                if not queue:
+                    ctypes.cast(read_ptr, ctypes.POINTER(ctypes.c_uint32))[0] = 0
+                    return 1
+                item = queue.pop(0)
+                ctypes.memmove(ptr, ctypes.byref(item), ctypes.sizeof(_INPUT_RECORD))
+                ctypes.cast(read_ptr, ctypes.POINTER(ctypes.c_uint32))[0] = 1
+                return 1
+
+        fake_windll = types.SimpleNamespace(kernel32=FakeK32())
+        with mock.patch.object(tui.os, "name", "nt"), \
+             mock.patch.object(tui.sys.stdin, "isatty", return_value=True), \
+             mock.patch.object(ctypes, "windll", fake_windll, create=True):
+            ev1 = tui._read_key()  # skips hover, returns click
+            ev2 = tui._read_key()  # skips release, returns wheel up
+            ev3 = tui._read_key()  # returns VK_UP
+        self.assertEqual(ev1, ("MOUSE", 0, 10, 3))
+        self.assertEqual(ev2, ("MOUSE", 64, 6, 7))
+        self.assertEqual(ev3, "UP")
+
+    def test_full_viewport_layout_and_inspector_click(self):
+        _, dl, mgr = self._mk_mgr()
+        fpath = os.path.join(dl, "big_release.iso")
+        with open(fpath, "wb") as fp:
+            fp.write(b"full-viewport-test")
+        j = mgr.add("https://example.com/big_release.iso")
+        j.dest = fpath
+        j.status = Status.COMPLETED
+        mgr.store.upsert_job(j)
+
+        state = _TuiState()
+        # Full viewport height expansion (24 rows at 80x24, 32 rows at 120x32)
+        for w, h in ((80, 24), (120, 32)):
+            ren = build_rich_renderable(mgr, state, term_width=w, term_height=h)
+            txt = _render_text(ren, width=w, height=h)
+            self.assertEqual(len(txt.splitlines()), h)
+            self.assertIn("Quit [q]", txt)
+            self.assertIn("big_release", txt)
+            if w >= 106:
+                self.assertIn("Inspector", txt)
+
+        # Click [✓ Hash] inside the Live Inspector panel at 120x32
+        build_rich_renderable(mgr, state, term_width=120, term_height=32)
+        hit_hash = next((h for h in state.hitboxes if h[3] == ("inspector_cmd", "verify_checksum")), None)
+        self.assertIsNotNone(hit_hash)
+        r, x0, x1, _ = hit_hash
+        handle_key(mgr, ("MOUSE", 0, (x0 + x1) // 2, r), state)
+        self.assertIsNotNone(state.modal)
+        self.assertEqual(state.modal.kind, "detail")
+        self.assertIn("Computed Hash", dict(state.modal.payload["rows"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -19,26 +19,43 @@ class RateLimiter:
             self.capacity = float(self.rate)
             self.allowance = min(self.allowance, self.capacity)
 
-    def acquire(self, n: int) -> None:
+    def acquire(self, n: int, *, stop_event=None, pause_event=None) -> bool:
+        """Consume `n` bytes from the bucket. Returns False if canceled."""
+        if stop_event is not None and stop_event.is_set():
+            return False
         if self.rate <= 0 or n <= 0:
-            return
-        # If n exceeds capacity, process in slices so we never wait for an impossible amount.
+            return True
         while n > 0:
-            take = min(n, int(self.capacity) or 1)
-            self._acquire_once(take)
-            n -= take
-
-    def _acquire_once(self, n: int) -> None:
-        while True:
+            if stop_event is not None and stop_event.is_set():
+                return False
             with self.lock:
+                cap = int(self.capacity) or 1
+                rate = self.rate
+            if rate <= 0:
+                return True
+            take = min(n, cap)
+            if not self._acquire_once(take, stop_event=stop_event, pause_event=pause_event):
+                return False
+            n -= take
+        return True
+
+    def _acquire_once(self, n: int, *, stop_event=None, pause_event=None) -> bool:
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                return False
+            if pause_event is not None and pause_event.is_set():
+                time.sleep(0.05)
+                continue
+            with self.lock:
+                if self.rate <= 0:
+                    return True
                 now = time.monotonic()
                 elapsed = now - self.last
                 self.last = now
                 self.allowance = min(self.capacity, self.allowance + elapsed * self.rate)
                 if self.allowance >= n:
                     self.allowance -= n
-                    return
+                    return True
                 need = n - self.allowance
                 wait = need / self.rate
-                # keep accumulated tokens; do NOT reset; next loop adds elapsed*rate
-            time.sleep(min(max(wait, 0.0), 0.5))
+            time.sleep(min(max(wait, 0.0), 0.1))

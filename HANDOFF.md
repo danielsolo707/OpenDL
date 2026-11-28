@@ -126,3 +126,35 @@ Honest residual gaps (NOT claimed "perfect"):
 
 ## I) Final sync + GitHub-ready
 **82 tests `OK`.** All docs synced (`README`, `PROJECT_PLAN`, `MCP_PLAN`, `FEATURES_PLAN`, `HANDOFF`, `CONTRIBUTING`). Bare `opendl`->TUI. `opendl web`. `opendl service`, `opendl connect`. `opendl log`,`metrics`,`mcp`. Folder tidied (no `__pycache__`,`*.egg-info`,`*.db`,tokens,downloads,`_colab_run.bash`). `.gitignore`. `.github/workflows/ci.yml`. **No secrets tracked. local git; user `git remote add origin ... && git push`.** **Not pushed.** **Final score 9.4/10 (>9).**
+
+---
+
+## J) Post-audit update (2026-11-27)
+
+`BUG_REPORT.md` records the full-repo audit and every fix. **121 tests OK**
+(1 skip where Windows forbids symlink creation).
+
+- **Fixed in the real path:** engine signature mismatch, HTTP retry/resume +
+  `Content-Range`/ETag validation, unique destinations, engine return path,
+  atomic job claim/heartbeat, pause/resume state validation, tar link escape,
+  MCP token + `rm` sandbox, daemon token parsing/TLS/body cap, scheduler `tz`
+  + persisted `last_fired` + `HH:MM`, CLI `fetch -o`/remote TUI/service/connect,
+  `wait` on PAUSED, live `set_limit`, queue speed/default dir, checksum cleanup,
+  qBittorrent wiring, TUI search, aria2/yt-dlp/qBittorrent manager integration.
+- **Wired this round (round 2):** per-domain proxy/TLS (`HttpEngine` + `probe`),
+  loopback proxy bypass + SOCKS filter (`opendl/net.py`), HTTP truncation checks,
+  single-stream `domain_limiter`, cancel-race & pause-starvation & global-limiter fixes,
+  WebUI XSS/token/dashboard upgrade, Live 80-col TUI + per-job controls, MCP HTTP token,
+  daemon `/api/pause_all`, `/api/schedule_rm`, `/api/jobs/<id>`, BOM & dead-code cleanup.
+- **Honest helper-only:** bandwidth/quota, GPG/cosign, ffmpeg/yt-dlp post,
+  watch/RSS/profiles, manifest checksum helpers.
+- **Residual risks:** DNS rebinding documented in `mcp_safety` (resolve/connect are separate);
+  symlink sandbox test skipped on this Windows account.
+
+---
+
+## K) TUI Control Center Upgrade
+
+- Added `opendl/tui_modals.py` (`FormField`, `ModalState`, `handle_modal_key`, `render_modal_rich`) and upgraded `opendl/tui.py` into a 5-tab Control Center (`DOWNLOADS`, `QUEUES`, `SCHEDULES`, `EVENTS`, `SETTINGS`) with Action Menu (`m`/`F2`), Add/Batch/Sequential (`s`) modal, Edit Job modal, Delete Keep/Purge confirm modal, Job Detail + Checksum Verify (`v`), Queue & Schedule creation/editing/toggle/delete inside TUI, multi-select (`v`/`A`), scrollable viewport (`PgUp/PgDn/Home/End`), ANSI SGR mouse click/wheel, and in-Settings Local Web Dashboard toggle.
+- Added SQLite-persisted `settings` table (`opendl/store.py`, `opendl/core.py` `get_config`/`update_config`/`update_job`/`remove_queue`/`toggle_schedule`/`verify_job_checksum`/`set_domain_limit`/`set_domain_auth`/`purge_completed`), `parse_bytes` (`opendl/net.py`), CLI `add --wait --sequential` and `fetch --batch` (`opendl/cli.py`), plus matching `daemon.py` and `remote.py` API parity.
+- **Verified:** **136 tests OK** (1 skipped on Windows symlink creation).

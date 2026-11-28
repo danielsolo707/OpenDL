@@ -1,7 +1,7 @@
 # Contributing
 
 1. `pip install -e ".[mcp,dev]"`. 
-2. `python -m unittest discover -v` (**82 tests**; add tests for new features). 
+2. `python -m unittest discover -v` (**121 tests**; add tests for new features). 
 3. Keep core **pure-stdlib**; optional extras behind `[tui]/[mcp]/[ytdlp]/[all]`. 
 4. **No secrets** in code/tests/git; `.gitignore`. token 0600. 
 5. **Nothing half-done**: nothing claimed unless tested. Update docs + `FEATURES_PLAN.md` + `HANDOFF.md`. 

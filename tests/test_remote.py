@@ -26,10 +26,9 @@ class TestRemote(unittest.TestCase):
 
     def test_list_stats_and_controls(self):
         # unauthorized without token
-        try:
-            RemoteMgr(self.base).list(); self.fail("expected auth failure")
-        except Exception:
-            pass
+        with self.assertRaises(RuntimeError) as cm:
+            RemoteMgr(self.base).list()
+        self.assertIn("401", str(cm.exception))
         r = RemoteMgr(self.base, token="tok")
         self.assertEqual(r.list(), [])
         self.assertTrue(r.stats()["total"] == 0)
@@ -40,14 +39,21 @@ class TestRemote(unittest.TestCase):
         # remote reads see it
         seen = r.list()
         self.assertTrue(any(x.id == jid for x in seen))
-        self.assertTrue(r.pause(jid) or True)
-        self.assertTrue(r.resume(jid) or True)
-        self.assertTrue(r.set_limit(jid, 1234) or True)
-        self.assertTrue(r.cancel(jid) or True)
-        self.assertTrue(r.remove(jid, purge=True) or True)
+        self.assertTrue(r.remove(jid, purge=True))
         self.assertFalse(any(x.id == jid for x in r.list()))
-        # concurrency local knob
-        r.max_concurrent += 1; self.assertEqual(r.max_concurrent, 5)
+        # Status validation is real: completed jobs cannot be paused/resumed.
+        from opendl.model import Job, Status
+        done = Job(url="http://127.0.0.1:1/done.bin", dest=os.path.join(self.tmp, "done.bin"),
+                   status=Status.COMPLETED)
+        self.mgr.store.upsert_job(done)
+        self.assertFalse(r.pause(done.id))
+        self.assertFalse(r.resume(done.id))
+        self.assertTrue(r.set_limit(done.id, 1234))
+        self.assertTrue(r.cancel(done.id))
+        self.assertTrue(r.remove(done.id, purge=True))
+        self.assertFalse(any(x.id == done.id for x in r.list()))
+        # concurrency is a real remote knob
+        r.set_concurrency(3); self.assertEqual(r.stats()["max_concurrent"], 3)
         # store shim
         self.assertIsInstance(r.store.list_events(), list)
         self.assertIsInstance(r.list_queues(), list)

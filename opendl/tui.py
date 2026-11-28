@@ -1,22 +1,47 @@
-﻿"""Attractive terminal UI. `rich` if available; plain fallback. No-TTY safe.
+"""Interactive TUI Control Center (`rich` Live screen when available; plain fallback; no-TTY safe).
 
-Keys (real TTY): q quit, p pause-all, r resume-all, x cancel-all, a add, +/- concurrency, ? help.
+Full-featured control from inside the panel (local DownloadManager or RemoteMgr):
+  [m/F2] Action Menu   [a] Add / Batch   [s] Sequential 1-by-1   [e] Edit
+  [Space] Pause/Resume [c] Cancel   [d] Delete/Purge   [R] Retry [Enter] Details
+  [v] Multi-select     [/] Search   [o] Sort   [1..6] Filter     [Tab] Switch Tab
 """
 from __future__ import annotations
 
+import io
+import json
 import os
+import shutil
 import sys
+import threading
 import time
+from typing import Optional
 
-from .model import Status
+from .model import Queue, Schedule, Status
+from .net import format_bytes, format_eta, parse_bytes
+from .tui_modals import (
+    FormField,
+    ModalState,
+    handle_modal_key,
+    hit_style,
+    pill,
+    render_modal_rich,
+    submit_modal_form,
+)
 
 try:
+    from rich import box
+    from rich.align import Align
     from rich.console import Console, Group
+    from rich.layout import Layout
+    from rich.live import Live
     from rich.panel import Panel
     from rich.table import Table
     from rich.text import Text
     _HAS_RICH = True
 except Exception:  # noqa
+    box = None
+    Align = None
+    Layout = None
     _HAS_RICH = False
 
 _STATUS_STYLE = {
@@ -26,90 +51,768 @@ _STATUS_STYLE = {
 _STATUS_ICON = {
     "queued": "…", "active": "↓", "paused": "⏸", "completed": "✓", "failed": "✗", "canceled": "⊘",
 }
+_THEMES = {
+    "magenta": ("magenta", "cyan"),
+    "cyber": ("bright_magenta", "bright_cyan"),
+    "nord": ("steel_blue1", "cyan"),
+    "emerald": ("green", "bright_green"),
+    "amber": ("yellow", "bright_yellow"),
+}
+_THEME_LIST = list(_THEMES.keys())
+_BACKENDS = ["auto", "http", "aria2", "ytdlp", "qbittorrent"]
+_CSUM_TYPES = ["sha256", "sha1", "md5", "sha512"]
+_FILTERS = ("all", "active", "queued", "paused", "failed", "completed")
+_SORTS = ("created_desc", "created_asc", "priority", "progress", "speed", "size", "status", "name")
+_VIEWS = ("downloads", "queues", "schedules", "events", "settings")
 
 
 def _human(n: float) -> str:
-    n = float(n)
-    for u in ("B", "K", "M", "G", "T"):
-        if n < 1024:
-            return f"{n:.1f}{u}"
-        n /= 1024
-    return f"{n:.1f}P"
+    return format_bytes(n)
 
 
-def _bar(pct: float, width: int = 18, color: str = "green") -> "Text | str":
+def _bar(pct: float, width: int = 12, color: str = "green") -> "Text | str":
     pct = max(0.0, min(100.0, pct))
     filled = int(round(width * pct / 100))
     bar = "█" * filled + "░" * (width - filled)
+    label = f"{bar} {pct:>5.1f}%"
     if _HAS_RICH:
-        return Text(f"{bar} {pct:>5.1f}%", style=color)
-    return f"{bar} {pct:>5.1f}%"
+        return Text(label, style=color)
+    return label
+
+
+def _eta_of(j) -> str:
+    if j.status != Status.ACTIVE or not j.total or not j.speed or j.speed <= 0:
+        return "-"
+    return format_eta((j.total - j.downloaded) / j.speed)
+
+
+class _TuiState:
+    def __init__(self, interval: float = 1.0):
+        self.selected_idx: int = 0
+        self.scroll_offset: int = 0
+        self.marked: set[str] = set()
+        self.status_filter: str = "all"
+        self.sort_by: str = "created_desc"
+        self.event_filter: str = "all"
+        self.search_query: str = ""
+        self.search_mode: bool = False
+        self.show_help: bool = False
+        self.show_detail: bool = False
+        self.view: str = "downloads"
+        self.modal: Optional[ModalState] = None
+        self.prev_conc: int = 4
+        self.interval: float = max(0.2, float(interval))
+        self.theme_override: Optional[str] = None
+        self.web_server = None
+        self.web_url: Optional[str] = None
+        self.toast: str = ""
+        self.toast_until: float = 0.0
+        self.hitboxes: list = []  # (row_1based, x0_1based, x1_1based, hit_tuple)
+
+    def notify(self, msg: str, ttl: float = 4.5) -> None:
+        self.toast = msg
+        self.toast_until = time.time() + ttl
+
+
+def _mgr_config(mgr) -> dict:
+    if hasattr(mgr, "get_config"):
+        try:
+            return mgr.get_config()
+        except Exception:
+            pass
+    return {
+        "download_dir": getattr(mgr, "download_dir", "."),
+        "max_concurrent": getattr(mgr, "max_concurrent", 4),
+        "default_connections": getattr(mgr, "default_connections", 4),
+        "backend": getattr(mgr, "backend", "auto"),
+        "speed_limit": getattr(mgr, "speed_limit", 0),
+        "auto_categorize": getattr(mgr, "auto_categorize", True),
+        "tui_theme": getattr(mgr, "tui_theme", os.environ.get("OPENDL_THEME", "magenta")),
+        "domain_limits": {},
+        "domain_auth": {},
+    }
+
+
+def _sorted_jobs(jobs: list, sort_by: str) -> list:
+    if sort_by == "created_asc":
+        return sorted(jobs, key=lambda j: getattr(j, "created", 0) or 0)
+    if sort_by == "priority":
+        return sorted(jobs, key=lambda j: (-(getattr(j, "priority", 0) or 0), getattr(j, "created", 0) or 0))
+    if sort_by == "progress":
+        return sorted(jobs, key=lambda j: -(getattr(j, "progress", 0.0) or 0.0))
+    if sort_by == "speed":
+        return sorted(jobs, key=lambda j: -(getattr(j, "speed", 0.0) or 0.0))
+    if sort_by == "size":
+        return sorted(jobs, key=lambda j: -(getattr(j, "total", 0) or 0))
+    if sort_by == "status":
+        return sorted(jobs, key=lambda j: j.status.value)
+    if sort_by == "name":
+        return sorted(jobs, key=lambda j: (j.filename or j.url or "").lower())
+    return sorted(jobs, key=lambda j: -(getattr(j, "created", 0) or 0))
+
+
+def _filtered_jobs(mgr, state: Optional[_TuiState] = None) -> list:
+    jobs = mgr.list()
+    if state is None:
+        return jobs
+    if state.status_filter != "all":
+        jobs = [j for j in jobs if j.status.value == state.status_filter]
+    if state.search_query:
+        q = state.search_query.lower()
+        jobs = [
+            j for j in jobs
+            if q in (j.filename or "").lower() or q in (j.url or "").lower() or q in j.id.lower()
+        ]
+    return _sorted_jobs(jobs, state.sort_by)
+
+
+def _settings_rows(mgr, state: _TuiState, cfg: dict) -> list[dict]:
+    dom_lim = cfg.get("domain_limits") or {}
+    dom_auth = cfg.get("domain_auth") or {}
+    seq_on = (mgr.max_concurrent == 1)
+    rows = [
+        {"key": "max_concurrent", "label": "Max Concurrent", "val": str(mgr.max_concurrent), "kind": "num"},
+        {"key": "sequential", "label": "Sequential Mode (1-by-1)", "val": "ON (conc=1)" if seq_on else "OFF", "kind": "toggle"},
+        {"key": "speed_limit", "label": "Global Speed Limit", "val": _human(cfg.get("speed_limit", 0)) + "/s" if cfg.get("speed_limit") else "unlimited", "kind": "form"},
+        {"key": "default_connections", "label": "Default Connections", "val": str(cfg.get("default_connections", 4)), "kind": "num"},
+        {"key": "backend", "label": "Default Backend", "val": str(cfg.get("backend", "auto")), "kind": "cycle"},
+        {"key": "download_dir", "label": "Download Directory", "val": str(cfg.get("download_dir", ".")), "kind": "form"},
+        {"key": "auto_categorize", "label": "Auto Categorize", "val": "ON" if cfg.get("auto_categorize", True) else "OFF", "kind": "toggle"},
+        {"key": "tui_theme", "label": "TUI Theme", "val": str(state.theme_override or cfg.get("tui_theme", "magenta")), "kind": "cycle"},
+        {"key": "interval", "label": "Refresh Interval", "val": f"{state.interval:.2f}s", "kind": "cycle"},
+        {"key": "domain_limit", "label": "Per-Domain Speed Limit", "val": ", ".join(f"{k}={_human(v)}/s" for k, v in dom_lim.items()) or "(none)", "kind": "form"},
+        {"key": "domain_auth", "label": "Per-Domain Auth / TLS", "val": ", ".join(dom_auth.keys()) or "(none)", "kind": "form"},
+        {"key": "purge_done", "label": "Clear Finished Jobs", "val": "Run action…", "kind": "action"},
+    ]
+    if hasattr(mgr, "worker_id"):  # local DownloadManager
+        rows.append({
+            "key": "web_server",
+            "label": "Local Web Dashboard",
+            "val": f"RUNNING at {state.web_url}" if state.web_server else "STOPPED (Enter to start)",
+            "kind": "action",
+        })
+    return rows
 
 
 def render_once(mgr) -> str:
     jobs = mgr.list()
     stats = mgr.stats()
-    header = (f"OpenDL  total={stats['total']} active={stats['active']} queued={stats['queued']} "
-              f"done={stats['completed']} failed={stats['failed']} speed={_human(stats['downloading_bytes_per_sec'])}/s "
-              f"concurrency={mgr.max_concurrent}")
-    lines = [header, "-" * 100, f"{'ID':<18}{'FILE':<30}{'STATUS':<11}{'PROG':>7}{'SPEED':>12}{'SIZE':>12}"]
+    header = (
+        f"OpenDL  total={stats['total']} active={stats['active']} queued={stats['queued']} "
+        f"paused={stats.get('paused', 0)} done={stats['completed']} failed={stats['failed']} "
+        f"speed={_human(stats['downloading_bytes_per_sec'])}/s concurrency={mgr.max_concurrent}"
+    )
+    lines = [header, "-" * 100, f"{'ID':<18}{'FILE':<28}{'STATUS':<11}{'PROG':>7}{'SPEED':>11}{'SIZE':>10} {'ETA':>7}"]
     for j in jobs:
-        fn = (j.filename or "")[:28]
+        fn = (j.filename or j.url or "")[:26]
         speed = f"{_human(j.speed)}/s" if j.speed else "-"
         size = _human(j.total) if j.total else "-"
-        lines.append(f"{j.id:<18}{fn:<30}{j.status.value:<11}{j.progress:>6}%{speed:>12}{size:>12}")
+        lines.append(f"{j.id:<18}{fn:<28}{j.status.value:<11}{j.progress:>6}%{speed:>11}{size:>10} {_eta_of(j):>7}")
     return "\n".join(lines)
+
+
+def _clamp_scroll(state: _TuiState, total_items: int, visible_rows: int) -> None:
+    if total_items <= 0:
+        state.selected_idx = 0
+        state.scroll_offset = 0
+        return
+    state.selected_idx = max(0, min(state.selected_idx, total_items - 1))
+    if state.selected_idx < state.scroll_offset:
+        state.scroll_offset = state.selected_idx
+    elif state.selected_idx >= state.scroll_offset + visible_rows:
+        state.scroll_offset = state.selected_idx - visible_rows + 1
+    state.scroll_offset = max(0, min(state.scroll_offset, max(0, total_items - visible_rows)))
+
+
+def _update_hitboxes(renderable, state: _TuiState, width: int, height: int) -> None:
+    try:
+        from rich.cells import cell_len
+        con = Console(file=io.StringIO(), width=width, height=height, force_terminal=True, color_system=None)
+        lines = con.render_lines(renderable, con.options.update(width=width, height=height), pad=True)
+        boxes: list = []
+        for r_idx, segs in enumerate(lines, 1):
+            x = 1
+            for seg in segs:
+                w = cell_len(seg.text)
+                if w > 0 and seg.style and seg.style.meta and "hit" in seg.style.meta:
+                    hit = seg.style.meta["hit"]
+                    if boxes and boxes[-1][0] == r_idx and boxes[-1][2] + 1 == x and boxes[-1][3] == hit:
+                        r0, x0, _, h0 = boxes[-1]
+                        boxes[-1] = (r0, x0, x + w - 1, h0)
+                    else:
+                        boxes.append((r_idx, x, x + w - 1, hit))
+                x += w
+        state.hitboxes = boxes
+    except Exception:
+        pass
+
+
+def _find_hitbox(state: _TuiState, col: int, row: int):
+    for r, x0, x1, hit in state.hitboxes:
+        if r == row and x0 <= col <= x1:
+            return hit
+    return None
+
+
+def _build_footer_bar(state: _TuiState, mgr, accent2: str, width: int) -> tuple["Text", int]:
+    seq_on = (getattr(mgr, "max_concurrent", 4) == 1)
+    seq_style = "bold black on yellow" if seq_on else "white on grey23"
+    if state.view == "queues":
+        btns = [
+            (" + New Queue [n] ", ("key", "n"), "bold black on green"),
+            (" ≡ Menu [m] ", ("key", "m"), f"bold black on {accent2}"),
+            (" ✎ Edit [e] ", ("key", "e"), "white on grey23"),
+            (" ⇄ Seq [s] ", ("key", "s"), seq_style),
+            (" ⏯ Pause/Res [Space] ", ("key", " "), "white on grey23"),
+            (" ✕ Delete [d] ", ("key", "d"), "bold white on red"),
+            (" ⚙ Settings ", ("tab", "settings"), "white on grey23"),
+            (" ? Help ", ("key", "?"), "white on grey23"),
+            (" ⏻ Quit [q] ", ("key", "q"), "white on grey23"),
+        ]
+    elif state.view == "schedules":
+        btns = [
+            (" + New Sched [n] ", ("key", "n"), "bold black on green"),
+            (" ≡ Menu [m] ", ("key", "m"), f"bold black on {accent2}"),
+            (" ✎ Edit [e] ", ("key", "e"), "white on grey23"),
+            (" ✓ On/Off [Space] ", ("key", " "), "white on grey23"),
+            (" ✕ Delete [d] ", ("key", "d"), "bold white on red"),
+            (" ⚙ Settings ", ("tab", "settings"), "white on grey23"),
+            (" ? Help ", ("key", "?"), "white on grey23"),
+            (" ⏻ Quit [q] ", ("key", "q"), "white on grey23"),
+        ]
+    elif state.view == "events":
+        btns = [
+            (" ≡ Menu [m] ", ("key", "m"), f"bold black on {accent2}"),
+            (" Filter [f] ", ("key", "f"), "white on grey23"),
+            (" ℹ Inspect JSON [Enter] ", ("key", "\r"), "white on grey23"),
+            (" ⚙ Settings ", ("tab", "settings"), "white on grey23"),
+            (" ? Help ", ("key", "?"), "white on grey23"),
+            (" ⏻ Quit [q] ", ("key", "q"), "white on grey23"),
+        ]
+    elif state.view == "settings":
+        btns = [
+            (" ≡ Menu [m] ", ("key", "m"), f"bold black on {accent2}"),
+            (" ✎ Edit/Run [Enter] ", ("key", "\r"), "bold black on green"),
+            (" ◀ Prev ", ("key", "LEFT"), "white on grey23"),
+            (" ▶ Next ", ("key", "RIGHT"), "white on grey23"),
+            (" ← Downloads ", ("tab", "downloads"), "white on grey23"),
+            (" ? Help ", ("key", "?"), "white on grey23"),
+            (" ⏻ Quit [q] ", ("key", "q"), "white on grey23"),
+        ]
+    else:
+        btns = [
+            (" + Add [a] ", ("key", "a"), "bold black on green"),
+            (" ≡ Menu [m] ", ("key", "m"), f"bold black on {accent2}"),
+            (" ⇄ Seq [s] ", ("key", "s"), seq_style),
+            (" ⏯ Play [Space] ", ("key", " "), "white on grey23"),
+            (" ✎ Edit [e] ", ("key", "e"), "white on grey23"),
+            (" ℹ Info [Enter] ", ("key", "\r"), "white on grey23"),
+            (" ✓ Mark [v] ", ("key", "v"), "white on grey23"),
+            (" ↻ Retry [R] ", ("key", "R"), "white on grey23"),
+            (" ✕ Cancel [c] ", ("key", "c"), "white on grey23"),
+            (" ✕ Del [d] ", ("key", "d"), "bold white on red"),
+            (" ⏸ All [p] ", ("key", "p"), "white on grey23"),
+            (" ▶ All [r] ", ("key", "r"), "white on grey23"),
+            (" ⚙ Config ", ("tab", "settings"), "white on grey23"),
+            (" ? Help ", ("key", "?"), "white on grey23"),
+            (" ⏻ Quit [q] ", ("key", "q"), "white on grey23"),
+        ]
+    bar = Text()
+    gap = 1 if width < 100 else 2
+    max_w = max(36, width - 4)
+    cur_w = 0
+    lines = 1
+    for lbl, hit, st in btns:
+        need = len(lbl) + (gap if cur_w > 0 else 0)
+        if cur_w > 0 and cur_w + need > max_w:
+            bar.append("\n")
+            cur_w = 0
+            lines += 1
+        elif cur_w > 0:
+            bar.append(" " * gap)
+            cur_w += gap
+        bar.append_text(pill(lbl, hit, style=st))
+        cur_w += len(lbl)
+    return bar, lines
+
+
+def _build_header_panel(mgr, state: _TuiState, stats: dict, theme: str, accent2: str, width: int) -> "Panel":
+    top_grid = Table.grid(expand=True)
+    top_grid.add_column(justify="left", ratio=1)
+    top_grid.add_column(justify="right", no_wrap=True)
+    mode_pill = (
+        pill("  SEQ 1-BY-1  ", ("key", "s"), style="bold black on yellow")
+        if mgr.max_concurrent == 1
+        else pill(f" conc={mgr.max_concurrent} ", ("key", "s"), style=f"bold {accent2} on grey23")
+    )
+    brand = Text.assemble(
+        ("◆ OpenDL", f"bold {theme}"),
+        ("  Control Center  ", "dim") if width >= 92 else ("  ", ""),
+    ) + mode_pill
+
+    summary = Text.assemble(
+        (" ● ", accent2), (f"{stats['active']} active" if width >= 100 else f"{stats['active']}", f"bold {accent2}"),
+        ("  … ", "yellow"), (f"{stats['queued']} queued" if width >= 100 else f"{stats['queued']}", "bold yellow"),
+        ("  ⏸ ", "magenta"), (f"{stats.get('paused', 0)}", "bold magenta"),
+        ("  ✓ ", "green"), (f"{stats['completed']}", "bold green"),
+        ("  ✗ ", "red"), (f"{stats['failed']}", "bold red"),
+        ("  ↓ ", accent2), (f"{_human(stats['downloading_bytes_per_sec'])}/s", "bold"),
+    )
+    top_grid.add_row(brand, summary)
+
+    nav_grid = Table.grid(expand=True)
+    nav_grid.add_column(justify="left", ratio=1)
+    nav_grid.add_column(justify="right", no_wrap=True)
+    tabs = Text()
+    for idx, v in enumerate(_VIEWS):
+        lbl = f"  {v.upper()}  " if width >= 102 else f" {v.upper()} "
+        st = f"bold black on {theme}" if v == state.view else "white on grey19"
+        tabs.append_text(pill(lbl, ("tab", v), style=st))
+        if idx < len(_VIEWS) - 1:
+            tabs.append(" ")
+    quick_r = Text()
+    if width >= 98:
+        quick_r = Text.assemble(
+            pill(" ≡ Menu [m] ", ("key", "m"), style=f"bold black on {accent2}"),
+            (" ", ""),
+            pill(" ? Help ", ("key", "?"), style="white on grey23"),
+            (" ", ""),
+            pill(" ⏻ Quit ", ("key", "q"), style="white on grey23"),
+        )
+    nav_grid.add_row(tabs, quick_r)
+    return Panel(Group(top_grid, nav_grid), border_style=theme, box=box.ROUNDED, padding=(0, 1))
+
+
+def _build_inspector_panel(mgr, state: _TuiState, theme: str, accent2: str, width: int) -> "Panel":
+    if state.view == "queues":
+        qs = mgr.list_queues() if hasattr(mgr, "list_queues") else []
+        if not qs:
+            return Panel(Text("No queues.", style="dim"), title=f"[bold {accent2}]Queue Inspector[/]", border_style=accent2, box=box.ROUNDED, padding=(1, 2))
+        idx = max(0, min(state.selected_idx, len(qs) - 1))
+        q = qs[idx]
+        qd = q if isinstance(q, dict) else q.__dict__
+        qn = str(qd.get("name", "default"))
+        conc = int(qd.get("concurrency", 4))
+        sl = int(qd.get("speed_limit", 0))
+        qjobs = [j for j in mgr.list() if j.queue == qn]
+        kv = Table.grid(padding=(0, 1), expand=True)
+        kv.add_column(width=14, style="dim")
+        kv.add_column(ratio=1)
+        kv.add_row("Queue", Text(qn, style=f"bold {accent2}"))
+        kv.add_row("Concurrency", Text(f"{conc} {'(Sequential 1-by-1)' if conc == 1 else '(Parallel)'}", style="yellow" if conc == 1 else "white"))
+        kv.add_row("Priority", str(qd.get("priority", 0)))
+        kv.add_row("Speed Limit", _human(sl) + "/s" if sl else "unlimited")
+        kv.add_row("Default Dir", str(qd.get("default_dir") or "-"))
+        kv.add_row("Jobs in Queue", f"{len(qjobs)} total ({sum(1 for j in qjobs if j.status == Status.ACTIVE)} active, {sum(1 for j in qjobs if j.status == Status.QUEUED)} queued)")
+        kv.add_row("On Success", str(qd.get("on_success") or "-"))
+        kv.add_row("On Stop", str(qd.get("on_stop") or "-"))
+        acts = Text.assemble(
+            pill(" ✎ Edit Queue ", ("key", "e"), style="white on grey23"), ("  ", ""),
+            pill(" 🔄 Toggle Seq ", ("key", "s"), style="bold black on yellow" if conc == 1 else "white on grey23"), ("\n\n", ""),
+            pill(" ⏯ Pause/Res Jobs ", ("key", " "), style="white on grey23"), ("  ", ""),
+            pill(" 🗑 Delete Queue ", ("key", "d"), style="bold white on red"),
+        )
+        return Panel(Group(kv, Text(""), acts), title=f"[bold {accent2}]Queue · {qn}[/]", border_style=accent2, box=box.ROUNDED, padding=(1, 2))
+
+    if state.view == "schedules":
+        ss = mgr.list_schedules() if hasattr(mgr, "list_schedules") else []
+        if not ss:
+            return Panel(
+                Group(Text("No schedule selected.\n", style="dim"), pill("  + Create Schedule [n]  ", ("key", "n"), style="bold black on green")),
+                title=f"[bold {accent2}]Schedule Inspector[/]", border_style=accent2, box=box.ROUNDED, padding=(1, 2),
+            )
+        idx = max(0, min(state.selected_idx, len(ss) - 1))
+        sd = ss[idx] if isinstance(ss[idx], dict) else ss[idx].to_dict()
+        en = bool(sd.get("enabled", True))
+        kv = Table.grid(padding=(0, 1), expand=True)
+        kv.add_column(width=14, style="dim")
+        kv.add_column(ratio=1)
+        kv.add_row("ID", str(sd.get("id", ""))[:12])
+        kv.add_row("Kind", str(sd.get("kind", "")))
+        kv.add_row("Enabled", Text("YES (Active)" if en else "NO (Disabled)", style="bold green" if en else "bold red"))
+        kv.add_row("Time / Int", str(sd.get("at") or f"{sd.get('interval_seconds', 0)}s"))
+        kv.add_row("Window", f"{sd.get('start') or '-'} → {sd.get('stop') or '-'}")
+        kv.add_row("Timezone", str(sd.get("tz") or "local"))
+        kv.add_row("Target / URL", str(sd.get("url") or sd.get("target") or "-"))
+        acts = Text.assemble(
+            pill(" ⚡ Enable/Disable ", ("key", " "), style="bold black on green" if not en else "bold white on red"), ("  ", ""),
+            pill(" ✎ Edit ", ("key", "e"), style="white on grey23"), ("  ", ""),
+            pill(" 🗑 Delete ", ("key", "d"), style="bold white on red"),
+        )
+        return Panel(Group(kv, Text(""), acts), title=f"[bold {accent2}]Schedule Inspector[/]", border_style=accent2, box=box.ROUNDED, padding=(1, 2))
+
+    if state.view == "events":
+        evs = mgr.store.list_events(100) if hasattr(mgr, "store") else []
+        if state.event_filter != "all":
+            evs = [e for e in evs if state.event_filter in str(e.get("type", "")).lower()]
+        if not evs:
+            return Panel(Text("No events matching filter.", style="dim"), title=f"[bold {accent2}]Event Inspector[/]", border_style=accent2, box=box.ROUNDED, padding=(1, 2))
+        idx = max(0, min(state.selected_idx, len(evs) - 1))
+        ev = evs[idx]
+        kv = Table.grid(padding=(0, 1), expand=True)
+        kv.add_column(width=12, style="dim")
+        kv.add_column(ratio=1)
+        for k2, v2 in ev.items():
+            kv.add_row(str(k2), json.dumps(v2, ensure_ascii=False) if isinstance(v2, (dict, list)) else str(v2))
+        return Panel(
+            Group(kv, Text(""), pill("  ℹ Open Full JSON Modal [Enter]  ", ("key", "\r"), style=f"bold black on {accent2}")),
+            title=f"[bold {accent2}]Event Inspector[/]", border_style=accent2, box=box.ROUNDED, padding=(1, 2),
+        )
+
+    # Downloads Live Inspector
+    jobs = _filtered_jobs(mgr, state)
+    if not jobs:
+        return Panel(
+            Group(
+                Text("No download selected.\n\nClick '+ Add' below or press [a] to add URLs or a batch file.", style="dim"),
+                Text(""),
+                pill("  + Add Download(s)  ", ("key", "a"), style="bold black on green"),
+            ),
+            title=f"[bold {accent2}]Live Inspector[/]", border_style=accent2, box=box.ROUNDED, padding=(1, 2),
+        )
+    idx = max(0, min(state.selected_idx, len(jobs) - 1))
+    sj = jobs[idx]
+    st = sj.status.value
+    st_col = _STATUS_STYLE.get(st, "white")
+    bar_w = max(14, min(26, width // 6))
+    sl_val = getattr(sj, "speed_limit", 0)
+    kv = Table.grid(padding=(0, 1), expand=True)
+    kv.add_column(width=12, style="dim")
+    kv.add_column(ratio=1)
+    kv.add_row("File", Text(sj.filename or "-", style="bold white"))
+    kv.add_row("Status", Text(f"{_STATUS_ICON.get(st, '')} {st.upper()}", style=f"bold {st_col}"))
+    kv.add_row("Progress", Text.assemble(_bar(sj.progress, width=bar_w, color=st_col), ("  ", ""), f"{_human(sj.downloaded)} / {_human(sj.total) if sj.total else '?'}"))
+    kv.add_row("Speed / ETA", f"{_human(sj.speed)}/s · ETA {_eta_of(sj)}" if sj.speed else "-")
+    kv.add_row("Limit", _human(sl_val) + "/s" if sl_val else "unlimited")
+    kv.add_row("Queue/Prio", f"{sj.queue} (prio {getattr(sj, 'priority', 0)})")
+    kv.add_row("Engine", f"{sj.backend} ({sj.protocol}, {getattr(sj, 'connections', 4)} conns)")
+    kv.add_row("Category", str(sj.category or "-"))
+    kv.add_row("Checksum", f"{getattr(sj, 'checksum_type', 'sha256')}: {getattr(sj, 'checksum', None) or '-'}")
+    kv.add_row("URL", Text(sj.url, style=accent2))
+    kv.add_row("Dest", Text(str(sj.dest or "-"), style="dim"))
+    if sj.error:
+        kv.add_row("Error", Text(sj.error, style="bold red"))
+
+    acts = Text.assemble(
+        pill(" ⏯ Pause/Res ", ("key", " "), style="white on grey23"), ("  ", ""),
+        pill(" ✎ Edit ", ("key", "e"), style="white on grey23"), ("  ", ""),
+        pill(" ✓ Hash ", ("inspector_cmd", "verify_checksum"), style=f"bold black on {accent2}"), ("\n\n", ""),
+        pill(" ℹ Full Info ", ("key", "\r"), style="white on grey23"), ("  ", ""),
+        pill(" ↻ Retry ", ("key", "R"), style="white on grey23"), ("  ", ""),
+        pill(" ✕ Delete ", ("key", "d"), style="bold white on red"),
+    )
+    return Panel(Group(kv, Text(""), acts), title=f"[bold {accent2}]Inspector · {sj.id[:8]}[/]", border_style=accent2, box=box.ROUNDED, padding=(1, 1))
+
+
+def build_rich_renderable(
+    mgr,
+    state: Optional[_TuiState] = None,
+    term_width: Optional[int] = None,
+    term_height: Optional[int] = None,
+):
+    state = state or _TuiState()
+    sz = shutil.get_terminal_size((110, 30))
+    width = term_width or sz.columns
+    height = term_height or sz.lines
+    cfg = _mgr_config(mgr)
+    theme_name = (state.theme_override or cfg.get("tui_theme") or os.environ.get("OPENDL_THEME", "magenta")).lower()
+    theme, accent2 = _THEMES.get(theme_name, (theme_name, "cyan"))
+    stats = mgr.stats()
+
+    header_panel = _build_header_panel(mgr, state, stats, theme, accent2, width)
+    footer_bar, footer_lines = _build_footer_bar(state, mgr, accent2, width)
+    deck_size = max(3, footer_lines + 2)
+    hide_deck = (state.modal is not None and height <= 26)
+    actual_deck = 0 if hide_deck else deck_size
+
+    header_size = 4
+    wide_split = width >= 106 and state.modal is None and not state.show_help and state.view != "settings"
+    pane_width = max(54, (width * 2) // 3) if wide_split else width
+    visible_rows = max(4, height - header_size - actual_deck - (9 if width >= 106 else 10))
+
+    if state.modal is not None:
+        modal_w = min(width - 2, max(76, int(width * 0.84))) if width >= 92 else width
+        modal_panel = render_modal_rich(
+            state.modal, theme=theme, accent2=accent2, width=modal_w,
+            max_height=max(12, height - header_size - actual_deck),
+        )
+        middle_renderable = Align.center(modal_panel, vertical="middle") if Align is not None else modal_panel
+    elif state.show_help:
+        help_tbl = Table(expand=True, border_style=theme, show_header=False, box=box.SIMPLE, padding=(0, 2))
+        help_tbl.add_column("Key / Input", style=f"bold {accent2}", width=20)
+        help_tbl.add_column("Action Description")
+        for k, desc in [
+            ("m / F2", "Open interactive Action Menu (all commands)"),
+            ("Mouse Click / Wheel", "Click tabs, filters, rows, inspector buttons, settings controls & modal buttons"),
+            ("↑/↓ or j/k", "Navigate rows (PgUp / PgDn / Home / End / Wheel scroll)"),
+            ("Space / Enter", "Pause/Resume or Toggle  |  Open Job Details + Checksum Verify"),
+            ("a / e / d / c / R", "Add (URLs / Batch / Sequential) / Edit / Delete (Keep or Purge) / Cancel / Retry"),
+            ("v / A", "Toggle multi-select checkmark / Select or clear all filtered jobs"),
+            ("s / +/-", "Toggle Sequential (1-by-1) mode / Adjust global max concurrent"),
+            ("p / r / x", "Pause all / Resume all / Cancel all"),
+            ("/ / o / 1..6", "Live search / Cycle sort order / Filter by status"),
+            ("Tab / [ / ]", "Switch tabs: Downloads · Queues · Schedules · Events · Settings"),
+            ("q / Esc", "Quit OpenDL / Close active modal or overlay"),
+        ]:
+            help_tbl.add_row(k, desc)
+        middle_renderable = Panel(
+            Group(help_tbl, Text(""), Align.center(pill("  ✕ Close Help  ", ("key", "?"), style=f"bold black on {accent2}"))),
+            title=f"[bold {accent2}]Keyboard & Mouse Control Guide[/]",
+            border_style=accent2, box=box.ROUNDED, padding=(1, 2),
+        )
+    elif state.view == "queues":
+        qs = mgr.list_queues() if hasattr(mgr, "list_queues") else []
+        _clamp_scroll(state, len(qs), visible_rows)
+        tbar = Text.assemble(
+            pill(" + New Queue [n] ", ("key", "n"), style="bold black on green"), ("  ", ""),
+            pill(" ✎ Edit [e] ", ("key", "e"), style="white on grey23"), ("  ", ""),
+            pill(" 🔄 Toggle Seq [s] ", ("key", "s"), style="white on grey23"),
+        )
+        qt = Table(expand=True, header_style=f"bold {theme}", box=box.SIMPLE, padding=(0, 1), collapse_padding=True)
+        qt.add_column("", width=2, no_wrap=True)
+        qt.add_column("Queue", min_width=12)
+        qt.add_column("Conc", justify="right", width=11)
+        qt.add_column("Priority", justify="right", width=8)
+        qt.add_column("Speed Limit", justify="right", width=12)
+        qt.add_column("Default Dir")
+        for idx, q in enumerate(qs[state.scroll_offset:state.scroll_offset + visible_rows], start=state.scroll_offset):
+            sel = idx == state.selected_idx
+            qd = q if isinstance(q, dict) else q.__dict__
+            conc = int(qd.get("concurrency", 4))
+            sl = int(qd.get("speed_limit", 0))
+            hit_q = ("row", idx)
+            qt.add_row(
+                Text("▶" if sel else " ", style=hit_style(f"bold {accent2}", hit_q)),
+                Text(str(qd.get("name", "")), style=hit_style("bold" if sel else "", hit_q)),
+                Text(f"{conc}{' [SEQ]' if conc == 1 else ''}", style=hit_style("yellow" if conc == 1 else "white", ("queue_conc_toggle", idx))),
+                Text(str(qd.get("priority", 0)), style=hit_style("", hit_q)),
+                Text(_human(sl) + "/s" if sl else "unlimited", style=hit_style("", hit_q)),
+                Text(str(qd.get("default_dir") or "-"), style=hit_style("", hit_q)),
+                style="on grey19" if sel else "",
+            )
+        middle_renderable = Panel(Group(tbar, qt), title=f"[bold {theme}]Queues & Concurrency ({len(qs)})[/]", border_style=theme, box=box.ROUNDED, padding=(0, 1))
+    elif state.view == "schedules":
+        ss = mgr.list_schedules() if hasattr(mgr, "list_schedules") else []
+        _clamp_scroll(state, len(ss), visible_rows)
+        tbar = Text.assemble(
+            pill(" + New Schedule [n] ", ("key", "n"), style="bold black on green"), ("  ", ""),
+            pill(" ✎ Edit [e] ", ("key", "e"), style="white on grey23"), ("  ", ""),
+            pill(" ⚡ On/Off [Space] ", ("key", " "), style="white on grey23"),
+        )
+        st_tbl = Table(expand=True, header_style=f"bold {theme}", box=box.SIMPLE, padding=(0, 1), collapse_padding=True)
+        st_tbl.add_column("", width=2, no_wrap=True)
+        st_tbl.add_column("ID", width=9, no_wrap=True)
+        st_tbl.add_column("Kind", width=9)
+        st_tbl.add_column("At / Int", width=13)
+        st_tbl.add_column("Window", width=11)
+        st_tbl.add_column("Target / URL", min_width=14)
+        st_tbl.add_column("TZ", width=8)
+        st_tbl.add_column("On", width=7)
+        for idx, s in enumerate(ss[state.scroll_offset:state.scroll_offset + visible_rows], start=state.scroll_offset):
+            sel = idx == state.selected_idx
+            sd = s if isinstance(s, dict) else s.to_dict()
+            at_v = sd.get("at") or (f"{sd.get('interval_seconds')}s" if sd.get("interval_seconds") else "-")
+            win = f"{sd['start']}-{sd['stop']}" if (sd.get("start") and sd.get("stop")) else "-"
+            en = bool(sd.get("enabled", True))
+            hit_s = ("row", idx)
+            st_tbl.add_row(
+                Text("▶" if sel else " ", style=hit_style(f"bold {accent2}", hit_s)),
+                Text(str(sd.get("id", ""))[:8], style=hit_style("", hit_s)),
+                Text(str(sd.get("kind", "")), style=hit_style("", hit_s)),
+                Text(str(at_v), style=hit_style("", hit_s)),
+                Text(win, style=hit_style("", hit_s)),
+                Text(str(sd.get("url") or sd.get("target") or "-"), style=hit_style("", hit_s)),
+                Text(str(sd.get("tz", "UTC")), style=hit_style("", hit_s)),
+                pill(" YES " if en else "  NO ", ("sched_toggle", idx), style="bold black on green" if en else "bold white on red"),
+                style="on grey19" if sel else "",
+            )
+        if not ss:
+            st_tbl.add_row("", "—", "", "", "", pill("no schedules — click [n] New Schedule", ("key", "n"), style="dim"), "", "")
+        middle_renderable = Panel(Group(tbar, st_tbl), title=f"[bold {theme}]Automated Schedules ({len(ss)})[/]", border_style=theme, box=box.ROUNDED, padding=(0, 1))
+    elif state.view == "events":
+        evs = mgr.store.list_events(100) if hasattr(mgr, "store") else []
+        if state.event_filter != "all":
+            evs = [e for e in evs if state.event_filter in str(e.get("type", "")).lower()]
+        _clamp_scroll(state, len(evs), visible_rows)
+        tbar = Text.assemble(
+            pill(f" Filter: {state.event_filter} [f] ", ("key", "f"), style=f"bold black on {accent2}"), ("  ", ""),
+            pill(" ℹ Inspect JSON [Enter] ", ("key", "\r"), style="white on grey23"),
+        )
+        et = Table(expand=True, header_style=f"bold {theme}", box=box.SIMPLE, padding=(0, 1), collapse_padding=True)
+        et.add_column("", width=2, no_wrap=True)
+        et.add_column("Time", width=19, no_wrap=True)
+        et.add_column("Event", width=18, no_wrap=True)
+        et.add_column("Job", width=10, no_wrap=True)
+        et.add_column("Queue", width=10)
+        et.add_column("Detail")
+        for idx, ev in enumerate(evs[state.scroll_offset:state.scroll_offset + visible_rows], start=state.scroll_offset):
+            sel = idx == state.selected_idx
+            ts = ev.get("time")
+            ts_s = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if isinstance(ts, (int, float)) else str(ts or "")
+            raw_d = str(ev.get("data") or "")
+            hit_e = ("row", idx)
+            et.add_row(
+                Text("▶" if sel else " ", style=hit_style(f"bold {accent2}", hit_e)),
+                Text(ts_s, style=hit_style("", hit_e)),
+                Text(str(ev.get("type", "")), style=hit_style("", hit_e)),
+                Text(str(ev.get("job_id") or "-")[:8], style=hit_style("", hit_e)),
+                Text(str(ev.get("queue") or "-"), style=hit_style("", hit_e)),
+                Text(raw_d[:36], style=hit_style("", hit_e)),
+                style="on grey19" if sel else "",
+            )
+        middle_renderable = Panel(Group(tbar, et), title=f"[bold {theme}]Activity Log ({len(evs)})[/]", border_style=theme, box=box.ROUNDED, padding=(0, 1))
+    elif state.view == "settings":
+        srows = _settings_rows(mgr, state, cfg)
+        _clamp_scroll(state, len(srows), visible_rows)
+        stbl = Table(expand=True, header_style=f"bold {theme}", box=box.SIMPLE, padding=(0, 1), collapse_padding=True)
+        stbl.add_column("", width=2, no_wrap=True)
+        stbl.add_column("Setting", width=28, style="bold")
+        stbl.add_column("Value", ratio=1)
+        stbl.add_column("Controls", width=18, justify="right", no_wrap=True)
+        for idx, r in enumerate(srows):
+            sel = idx == state.selected_idx
+            hit_r = ("row", idx)
+            if r["kind"] in ("num", "cycle"):
+                ctrl = Text.assemble(
+                    pill(" ◀ ", ("setting_delta", idx, -1), style="bold white on grey23"),
+                    (" ", ""),
+                    pill(" ▶ ", ("setting_delta", idx, 1), style="bold white on grey23"),
+                )
+            elif r["kind"] == "toggle":
+                ctrl = pill(" Toggle ", ("setting_act", idx), style=f"bold black on {accent2}" if sel else "bold white on grey23")
+            elif r["key"] == "web_server":
+                lbl_b = " Stop Web " if state.web_server else " Start Web "
+                ctrl = pill(lbl_b, ("setting_act", idx), style="bold black on red" if state.web_server else "bold black on green")
+            elif r["kind"] == "action":
+                ctrl = pill(" Run ", ("setting_act", idx), style="bold white on grey23")
+            else:
+                ctrl = pill(" Edit ", ("setting_act", idx), style="bold white on grey23")
+            stbl.add_row(
+                Text("▶" if sel else " ", style=hit_style(f"bold {accent2}", hit_r)),
+                Text(r["label"], style=hit_style("bold" if sel else "", hit_r)),
+                Text(r["val"], style=hit_style(f"bold {accent2}" if sel else "white", hit_r)),
+                ctrl,
+                style="on grey19" if sel else "",
+            )
+        engines = Text(
+            f"SQLite settings auto-save  ·  aria2c={'yes' if cfg.get('aria2c_available') else 'no'}  ·  yt-dlp={'yes' if cfg.get('ytdlp_available') else 'no'}",
+            style="dim",
+        )
+        middle_renderable = Panel(Group(stbl, engines), title=f"[bold {theme}]Control Center Settings[/]", border_style=theme, box=box.ROUNDED, padding=(0, 2))
+    else:
+        # Filter + Sort + Search Bar inside Downloads Panel
+        fbar = Text()
+        for i, f in enumerate(_FILTERS, 1):
+            st_f = f"bold black on {accent2}" if state.status_filter == f else "dim on grey15"
+            fbar.append_text(pill(f" {i}:{f} ", ("filter", f), style=st_f))
+            fbar.append(" ")
+        if pane_width < 88:
+            fbar.append("\n")
+        fbar.append_text(pill(f" ⇅ Sort: {state.sort_by} ", ("key", "o"), style="white on grey19"))
+        fbar.append(" ")
+        if state.search_query or state.search_mode:
+            cursor = "▌" if state.search_mode else ""
+            fbar.append_text(pill(f" /{state.search_query}{cursor} ", ("key", "/"), style="bold black on yellow"))
+        else:
+            fbar.append_text(pill(" Search [/] ", ("key", "/"), style="dim on grey15"))
+
+        compact = pane_width < 84
+        bar_w = 7 if compact else (8 if wide_split and width < 130 else 11)
+        prog_col_w = bar_w + 7
+        table = Table(
+            expand=True, header_style=f"bold {theme}", box=box.SIMPLE,
+            padding=(0, 1), collapse_padding=True, pad_edge=False, show_lines=False,
+        )
+        table.add_column("", width=2, no_wrap=True)
+        table.add_column("ID", style="dim", width=8, no_wrap=True)
+        table.add_column("File", ratio=1, min_width=18, overflow="ellipsis", no_wrap=True)
+        table.add_column("Status", width=11, no_wrap=True)
+        table.add_column("Progress", width=prog_col_w, no_wrap=True)
+        table.add_column("Speed", width=8, justify="right", no_wrap=True)
+        table.add_column("Size", width=7, justify="right", no_wrap=True)
+        show_eta = (width >= 132) or (not wide_split and pane_width >= 88)
+        if show_eta:
+            table.add_column("ETA", width=7, justify="right", no_wrap=True)
+
+        jobs = _filtered_jobs(mgr, state)
+        _clamp_scroll(state, len(jobs), visible_rows)
+        if not jobs:
+            table.add_row("", "—", pill("no matching downloads — click [+] Add or [≡] Menu", ("key", "a"), style="dim"),
+                          "", "", "", "", *([""] if show_eta else []))
+        else:
+            window = jobs[state.scroll_offset:state.scroll_offset + visible_rows]
+            for offset_i, j in enumerate(window):
+                idx = state.scroll_offset + offset_i
+                sel = idx == state.selected_idx
+                marked = j.id in state.marked
+                mark_glyph = ("✓" if marked else ("▶" if sel else " "))
+                st = j.status.value
+                style = _STATUS_STYLE.get(st, "white")
+                icon = _STATUS_ICON.get(st, "")
+                fn = j.filename or j.url or ""
+                speed = f"{_human(j.speed)}/s" if j.speed else "-"
+                size = _human(j.total) if j.total else "-"
+                barcolor = {"failed": "red", "completed": "green", "paused": "magenta", "canceled": "grey50"}.get(st, accent2)
+                row_style = "on grey19" if sel else ("on grey11" if marked else "")
+                hit_row = ("row", idx)
+                cells = [
+                    Text(mark_glyph, style=hit_style("bold green" if marked else (f"bold {accent2}" if sel else ""), ("mark_row", idx))),
+                    Text(j.id[:8], style=hit_style("dim", hit_row)),
+                    Text(fn, style=hit_style("bold" if sel else "", hit_row)),
+                    Text(f"{icon} {st}", style=hit_style(style, hit_row)),
+                    _bar(j.progress, width=bar_w, color=barcolor),
+                    Text(speed, style=hit_style("", hit_row)),
+                    Text(size, style=hit_style("", hit_row)),
+                ]
+                if show_eta:
+                    cells.append(Text(_eta_of(j), style=hit_style("", hit_row)))
+                table.add_row(*cells, style=row_style)
+
+        dl_items = [fbar, table]
+        if jobs and not wide_split:
+            sj = jobs[state.selected_idx]
+            range_lbl = f" [{state.scroll_offset + 1}-{min(len(jobs), state.scroll_offset + visible_rows)}/{len(jobs)}]" if len(jobs) > visible_rows else ""
+            mark_lbl = f" · marked={len(state.marked)}" if state.marked else ""
+            dl_items.append(Text.assemble(
+                (f"[{sj.id[:8]}] ", "bold dim"), (f"q={sj.queue} bk={sj.backend}", "dim"),
+                (range_lbl + mark_lbl + "  ", f"bold {accent2}"),
+                (sj.url[:max(20, pane_width - 42)], accent2),
+            ))
+        range_title = f" ({state.scroll_offset + 1}-{min(len(jobs), state.scroll_offset + visible_rows)}/{len(jobs)})" if jobs else ""
+        middle_renderable = Panel(
+            Group(*dl_items),
+            title=f"[bold {theme}]Downloads{range_title}[/]",
+            border_style=theme, box=box.ROUNDED, padding=(0, 1),
+        )
+
+    root = Layout()
+    sections = [Layout(header_panel, name="header", size=header_size)]
+    if wide_split:
+        mid = Layout(name="workspace", ratio=1)
+        mid.split_row(
+            Layout(middle_renderable, name="main", ratio=2),
+            Layout(_build_inspector_panel(mgr, state, theme, accent2, width), name="inspector", ratio=1, minimum_size=36),
+        )
+        sections.append(mid)
+    else:
+        sections.append(Layout(middle_renderable, name="workspace", ratio=1))
+
+    if not hide_deck:
+        deck_title = f"[bold {accent2}]▸ {state.toast}[/]" if (state.toast and time.time() < state.toast_until) else "[dim]Actions (Click any button or press shortcut)[/]"
+        deck_panel = Panel(footer_bar, title=deck_title, border_style=theme, box=box.ROUNDED, padding=(0, 1))
+        sections.append(Layout(deck_panel, name="footer", size=deck_size))
+
+    root.split_column(*sections)
+    _update_hitboxes(root, state, width=width, height=height)
+    return root
 
 
 def render_rich(mgr):
     if not _HAS_RICH:
-        print(render_once(mgr)); return
+        print(render_once(mgr))
+        return
     console = Console()
-    stats = mgr.stats()
-    theme = os.environ.get("OPENDL_THEME", "magenta")
-
-    header = Table.grid(expand=True)
-    header.add_column(justify="left"); header.add_column(justify="right")
-    title = Text("OpenDL", style=f"bold {theme}") + Text("  unified download manager · humans + agents", style="dim")
-    summary = Text.assemble(
-        ("● active ", "cyan"), (str(stats["active"]), "bold cyan"), "  ",
-        ("⏳ queued ", "yellow"), (str(stats["queued"]), "bold yellow"), "  ",
-        ("✓ done ", "green"), (str(stats["completed"]), "bold green"), "  ",
-        ("✗ failed ", "red"), (str(stats["failed"]), "bold red"), "  ",
-        ("↓ ", "cyan"), (f"{_human(stats['downloading_bytes_per_sec'])}/s", "bold"), "  ",
-        ("⇶ ", "dim"), (f"conc={mgr.max_concurrent}", "dim"),
-    )
-    header.add_row(title, summary)
-
-    table = Table(expand=True, header_style=f"bold {theme}", border_style=theme, pad_edge=True, show_lines=False)
-    table.add_column("ID", style="dim", width=14, no_wrap=True)
-    table.add_column("File", ratio=3, no_wrap=True)
-    table.add_column("Status", width=12, no_wrap=True)
-    table.add_column("Progress", width=26, no_wrap=True)
-    table.add_column("Speed", width=11, justify="right", no_wrap=True)
-    table.add_column("Size", width=10, justify="right", no_wrap=True)
-
-    jobs = mgr.list()
-    if not jobs:
-        table.add_row("—", Text("no downloads yet — press 'a' or `opendl add`", style="dim"), "", "", "", "")
-    for j in jobs:
-        st = j.status.value
-        style = _STATUS_STYLE.get(st, "white")
-        icon = _STATUS_ICON.get(st, "")
-        fn = (j.filename or "")[:40]
-        speed = f"{_human(j.speed)}/s" if j.speed else "-"
-        size = _human(j.total) if j.total else "-"
-        barcolor = {"failed": "red", "completed": "green", "paused": "magenta", "canceled": "grey50"}.get(st, "cyan")
-        table.add_row(
-            j.id[:14], fn,
-            Text(f"{icon} {st}", style=style),
-            _bar(j.progress, color=barcolor),
-            speed, size,
-        )
-
-    footer = Text("[q]uit  [p]ause-all  [r]esume-all  [x]cancel-all  [a]dd  [+/-]concurrency  [?]help", style="dim")
-    panel = Panel(Group(header, table, footer), title=f"[bold {theme}]OpenDL[/]", border_style=theme, padding=(1, 2))
-    console.print(panel)
+    console.print(build_rich_renderable(mgr, term_width=console.width, term_height=console.height))
 
 
 def search_jobs(mgr, query: str) -> list:
@@ -119,83 +822,1388 @@ def search_jobs(mgr, query: str) -> list:
 
 def format_search(mgr, query: str) -> str:
     js = search_jobs(mgr, query)
-    return "\\n".join(f"{j.id}  {j.status.value:<10} {j.filename or j.url}" for j in js) or "(no matches)"
+    return "\n".join(f"{j.id}  {j.status.value:<10} {j.filename or j.url}" for j in js) or "(no matches)"
 
 
-def handle_key(mgr, key: str) -> bool:
-    """Process one key. Returns False to quit."""
-    if not key:
-        return True
-    k = key.lower()
-    if k == "q":
-        return False
-    if k == "p":
+def prompt_search(mgr) -> None:
+    try:
+        query = input("\nsearch: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return
+    if not query:
+        return
+    print(format_search(mgr, query))
+    print("\npress Enter to continue")
+    try:
+        input()
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
+# ---------------- modal builders & executors ----------------
+
+def _open_action_menu(mgr, state: _TuiState) -> ModalState:
+    items = [
+        {"cat": "Add", "label": "Add Download / Batch URLs", "cmd": "open_add", "hint": "a"},
+        {"cat": "Mode", "label": f"Toggle Sequential 1-by-1 (now conc={mgr.max_concurrent})", "cmd": "toggle_seq", "hint": "s"},
+        {"cat": "Job", "label": "Pause / Resume Selected", "cmd": "job_toggle", "hint": "Space"},
+        {"cat": "Job", "label": "Edit Selected Job (URL/Queue/Limit/Priority)", "cmd": "open_edit_job", "hint": "e"},
+        {"cat": "Job", "label": "Job Details & Verify Checksum", "cmd": "open_detail", "hint": "Enter"},
+        {"cat": "Job", "label": "Retry / Refresh Selected", "cmd": "job_retry", "hint": "R"},
+        {"cat": "Job", "label": "Delete Selected / Marked (Keep or Purge)", "cmd": "open_delete", "hint": "d"},
+        {"cat": "Batch", "label": "Pause All Active/Queued", "cmd": "pause_all", "hint": "p"},
+        {"cat": "Batch", "label": "Resume All Paused/Failed", "cmd": "resume_all", "hint": "r"},
+        {"cat": "Batch", "label": "Cancel All Active/Queued", "cmd": "cancel_all", "hint": "x"},
+        {"cat": "Batch", "label": "Clear Completed/Failed/Canceled Records", "cmd": "open_purge_done", "hint": ""},
+        {"cat": "Queue", "label": "New Queue (Custom Concurrency & Speed)", "cmd": "open_new_queue", "hint": "Tab→n"},
+        {"cat": "Sched", "label": "New Schedule (at/daily/weekly/interval)", "cmd": "open_new_sched", "hint": "Tab→n"},
+        {"cat": "Config", "label": "Open Settings Tab (Limits, Theme, Domains)", "cmd": "goto_settings", "hint": "Tab"},
+    ]
+    return ModalState(kind="menu", action_id="action_menu", title="OpenDL Action Menu", items=items)
+
+
+def _open_add_modal(mgr, state: _TuiState) -> ModalState:
+    cfg = _mgr_config(mgr)
+    qnames = [q["name"] if isinstance(q, dict) else q.name for q in mgr.list_queues()] or ["default"]
+    return ModalState(
+        kind="form", action_id="submit_add", title="Add Download(s) or Batch",
+        subtitle="Enter one or multiple space/comma-separated URLs, or a .txt batch file path.",
+        fields=[
+            FormField("urls", "URL(s)", "text", "", placeholder="https://... (space/comma separated)"),
+            FormField("batch_file", "Batch File (.txt)", "text", "", placeholder="optional path/to/urls.txt"),
+            FormField("sequential", "Sequential (1-by-1)", "toggle", mgr.max_concurrent == 1),
+            FormField("queue", "Queue", "cycle", "default", options=qnames),
+            FormField("output", "Output Dir", "text", "", placeholder="blank = default + auto-categorize"),
+            FormField("filename", "Filename (1 URL)", "text", "", placeholder="optional override"),
+            FormField("backend", "Backend", "cycle", cfg.get("backend", "auto"), options=_BACKENDS),
+            FormField("connections", "Connections", "text", str(cfg.get("default_connections", 4))),
+            FormField("speed_limit", "Speed Limit", "text", "0", placeholder="0, 500K, 2M"),
+            FormField("priority", "Priority", "text", "0"),
+            FormField("checksum", "Checksum", "text", "", placeholder="optional expected hash"),
+            FormField("checksum_type", "Checksum Type", "cycle", "sha256", options=_CSUM_TYPES),
+            FormField("extract", "Extract Archive", "toggle", False),
+        ],
+    )
+
+
+def _open_edit_job_modal(mgr, job) -> ModalState:
+    qnames = [q["name"] if isinstance(q, dict) else q.name for q in mgr.list_queues()] or ["default"]
+    if job.queue not in qnames:
+        qnames.append(job.queue)
+    return ModalState(
+        kind="form", action_id="submit_edit_job", title=f"Edit Job {job.id[:8]}",
+        payload={"job_id": job.id},
+        fields=[
+            FormField("url", "URL", "text", job.url),
+            FormField("queue", "Queue", "cycle", job.queue, options=qnames),
+            FormField("priority", "Priority", "text", str(getattr(job, "priority", 0))),
+            FormField("connections", "Connections", "text", str(getattr(job, "connections", 4))),
+            FormField("speed_limit", "Speed Limit", "text", _human(getattr(job, "speed_limit", 0)) if getattr(job, "speed_limit", 0) else "0"),
+            FormField("backend", "Backend", "cycle", getattr(job, "backend", "auto"), options=_BACKENDS),
+            FormField("category", "Category", "text", str(getattr(job, "category", "") or "")),
+        ],
+    )
+
+
+def _open_job_detail_modal(job, checksum_info: Optional[dict] = None) -> ModalState:
+    rows = [
+        ("ID", job.id),
+        ("Filename", job.filename or "-"),
+        ("Status", job.status.value),
+        ("URL", job.url),
+        ("Dest", job.dest or "-"),
+        ("Queue / Prio", f"{job.queue} / {getattr(job, 'priority', 0)}"),
+        ("Backend / Proto", f"{job.backend} / {job.protocol}"),
+        ("Category", job.category or "-"),
+        ("Progress", f"{_human(job.downloaded)} / {_human(job.total) if job.total else '?'} ({job.progress:.1f}%)"),
+        ("Speed / ETA", f"{_human(job.speed)}/s · ETA {_eta_of(job)}" if job.speed else "-"),
+        ("Speed Limit", _human(getattr(job, "speed_limit", 0)) + "/s" if getattr(job, "speed_limit", 0) else "unlimited"),
+        ("Checksum", f"{getattr(job, 'checksum_type', 'sha256')}: {getattr(job, 'checksum', None) or '-'}"),
+        ("Error", job.error or "-"),
+    ]
+    if checksum_info:
+        if checksum_info.get("ok"):
+            m = checksum_info.get("matched")
+            tag = "MATCH" if m is True else ("MISMATCH" if m is False else "computed")
+            rows.append(("Computed Hash", f"{checksum_info['checksum_type']}: {checksum_info['checksum']} ({tag})"))
+        else:
+            rows.append(("Computed Hash", f"error: {checksum_info.get('error')}"))
+    return ModalState(
+        kind="detail", action_id="job_detail", title=f"Job Details · {job.id[:8]}",
+        payload={"job_id": job.id, "rows": rows},
+        items=[
+            {"label": "Verify Hash", "hotkey": "v", "cmd": "verify_checksum"},
+            {"label": "Edit", "hotkey": "e", "cmd": "open_edit_job"},
+            {"label": "Pause/Res", "hotkey": " ", "cmd": "job_toggle"},
+            {"label": "Delete", "hotkey": "d", "cmd": "open_delete"},
+        ],
+    )
+
+
+def _open_queue_modal(q=None) -> ModalState:
+    qd = (q if isinstance(q, dict) else q.__dict__) if q else {}
+    is_edit = bool(qd.get("name"))
+    return ModalState(
+        kind="form", action_id="submit_queue",
+        title=f"Edit Queue: {qd['name']}" if is_edit else "New Queue",
+        fields=[
+            FormField("name", "Queue Name", "readonly" if is_edit else "text", qd.get("name", ""), placeholder="e.g. seq or nightly"),
+            FormField("concurrency", "Concurrency", "text", str(qd.get("concurrency", 1 if not is_edit else 4))),
+            FormField("priority", "Priority", "text", str(qd.get("priority", 0))),
+            FormField("speed_limit", "Speed Limit", "text", _human(qd["speed_limit"]) if qd.get("speed_limit") else "0", placeholder="0, 500K, 2M"),
+            FormField("default_dir", "Default Dir", "text", qd.get("default_dir") or "", placeholder="optional"),
+            FormField("on_success", "On Success Hook", "text", qd.get("on_success") or "", placeholder="optional shell command"),
+            FormField("on_stop", "On Stop Hook", "text", qd.get("on_stop") or "", placeholder="optional shell command"),
+        ],
+    )
+
+
+def _open_schedule_modal(mgr, s=None) -> ModalState:
+    sd = (s if isinstance(s, dict) else s.to_dict()) if s else {}
+    qnames = [q["name"] if isinstance(q, dict) else q.name for q in mgr.list_queues()] or ["default"]
+    return ModalState(
+        kind="form", action_id="submit_schedule",
+        title=f"Edit Schedule {sd.get('id', '')[:8]}" if sd.get("id") else "New Schedule",
+        payload={"schedule_id": sd.get("id")},
+        fields=[
+            FormField("kind", "Kind", "cycle", sd.get("kind", "daily"), options=["at", "daily", "weekly", "interval"]),
+            FormField("at", "At (HH:MM or ISO)", "text", sd.get("at") or "", placeholder="02:00 or 2026-12-01T02:00"),
+            FormField("interval_seconds", "Interval (sec)", "text", str(sd.get("interval_seconds", 0))),
+            FormField("days", "Days (0=Mon..6)", "text", ",".join(str(x) for x in (sd.get("days") or [])), placeholder="e.g. 0,2,4"),
+            FormField("start", "Window Start", "text", sd.get("start") or "", placeholder="HH:MM e.g. 22:00"),
+            FormField("stop", "Window Stop", "text", sd.get("stop") or "", placeholder="HH:MM e.g. 06:00"),
+            FormField("tz", "Timezone", "text", sd.get("tz") or "local"),
+            FormField("url", "URL (or blank)", "text", sd.get("url") or "", placeholder="blank resumes target"),
+            FormField("target", "Target Queue/ID", "text", sd.get("target") or "default"),
+            FormField("queue", "Queue", "cycle", sd.get("queue", "default") if sd.get("queue", "default") in qnames else qnames[0], options=qnames),
+            FormField("enabled", "Enabled", "toggle", bool(sd.get("enabled", True))),
+        ],
+    )
+
+
+def _toggle_seq_mode(mgr, state: _TuiState) -> None:
+    if mgr.max_concurrent > 1:
+        state.prev_conc = mgr.max_concurrent
+        if hasattr(mgr, "set_concurrency"):
+            mgr.set_concurrency(1)
+        else:
+            mgr.max_concurrent = 1
+        state.notify("Sequential mode ON (1-by-1, conc=1)")
+    else:
+        target = max(2, state.prev_conc or 4)
+        if hasattr(mgr, "set_concurrency"):
+            mgr.set_concurrency(target)
+        else:
+            mgr.max_concurrent = target
+        state.notify(f"Parallel mode ON (conc={mgr.max_concurrent})")
+
+
+def _start_stop_local_web(mgr, state: _TuiState) -> None:
+    if state.web_server is not None:
+        try:
+            state.web_server.shutdown()
+            state.web_server.server_close()
+        except Exception:
+            pass
+        state.web_server = None
+        state.web_url = None
+        state.notify("Web Dashboard stopped")
+        return
+    try:
+        from http.server import ThreadingHTTPServer
+        from .daemon import _make_handler, ensure_token
+        tok = ensure_token(mgr)
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(mgr, tok))
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        state.web_server = httpd
+        state.web_url = f"http://127.0.0.1:{port}/?token={tok}"
+        state.notify(f"Web Dashboard running: http://127.0.0.1:{port}/ (token in opendl.token)", ttl=8.0)
+    except Exception as e:
+        state.notify(f"Could not start Web Dashboard: {e}")
+
+
+def _execute_command(mgr, state: _TuiState, cmd: str, data: dict) -> None:
+    jobs = _filtered_jobs(mgr, state)
+    sel_job = jobs[state.selected_idx] if (jobs and 0 <= state.selected_idx < len(jobs)) else None
+
+    if cmd == "open_add":
+        state.modal = _open_add_modal(mgr, state)
+    elif cmd == "toggle_seq":
+        _toggle_seq_mode(mgr, state)
+    elif cmd == "job_toggle" and sel_job is not None:
+        if sel_job.status in (Status.ACTIVE, Status.QUEUED):
+            mgr.pause(sel_job.id)
+            state.notify(f"paused {sel_job.filename or sel_job.id}")
+        elif sel_job.status in (Status.PAUSED, Status.FAILED, Status.CANCELED):
+            mgr.resume(sel_job.id)
+            state.notify(f"resumed {sel_job.filename or sel_job.id}")
+    elif cmd == "open_edit_job":
+        target = mgr.get(data.get("job_id")) if data.get("job_id") else sel_job
+        if target is not None:
+            state.modal = _open_edit_job_modal(mgr, target)
+    elif cmd == "open_detail" and sel_job is not None:
+        state.modal = _open_job_detail_modal(sel_job)
+    elif cmd == "verify_checksum":
+        jid = data.get("job_id") or (sel_job.id if sel_job else None)
+        if jid and hasattr(mgr, "verify_job_checksum"):
+            res = mgr.verify_job_checksum(jid)
+            j = mgr.get(jid) or sel_job
+            if j:
+                state.modal = _open_job_detail_modal(j, checksum_info=res)
+    elif cmd == "job_retry" and sel_job is not None:
+        mgr.refresh(sel_job.id)
+        state.notify(f"requeued {sel_job.filename or sel_job.id}")
+    elif cmd == "open_delete":
+        ids = sorted(state.marked) if state.marked else ([data.get("job_id") or (sel_job.id if sel_job else "")] if (data.get("job_id") or sel_job) else [])
+        ids = [i for i in ids if i]
+        if ids:
+            state.modal = ModalState(
+                kind="confirm", action_id="confirm_delete", title="Delete Download(s)",
+                payload={"ids": ids, "message": f"Delete {len(ids)} job(s)? Choose whether to keep or erase files on disk."},
+                items=[
+                    {"label": "Keep File(s)", "cmd": "do_delete_keep", "color": "yellow"},
+                    {"label": "Purge File(s)", "cmd": "do_delete_purge", "color": "red"},
+                    {"label": "Cancel", "cmd": "noop", "color": "grey50"},
+                ],
+            )
+    elif cmd in ("do_delete_keep", "do_delete_purge"):
+        purge = cmd == "do_delete_purge"
+        for jid in data.get("ids", []):
+            mgr.remove(jid, purge=purge)
+            state.marked.discard(jid)
+        state.notify(f"removed {len(data.get('ids', []))} job(s){' + purged files' if purge else ''}")
+    elif cmd == "pause_all":
         for j in mgr.list():
             if j.status in (Status.ACTIVE, Status.QUEUED):
                 mgr.pause(j.id)
-    elif k == "r":
+        state.notify("paused all active/queued jobs")
+    elif cmd == "resume_all":
         for j in mgr.list():
             if j.status in (Status.PAUSED, Status.FAILED, Status.CANCELED):
                 mgr.resume(j.id)
-    elif k == "x":
+        state.notify("resumed jobs")
+    elif cmd == "cancel_all":
         for j in mgr.list():
             if j.status in (Status.ACTIVE, Status.QUEUED, Status.PAUSED):
                 mgr.cancel(j.id)
-    elif k == "+":
-        mgr.max_concurrent += 1
-    elif k == "-":
-        mgr.max_concurrent = max(1, mgr.max_concurrent - 1)
-    elif k == "a":
-        try:
-            url = input("\nadd URL: ").strip()
-            if url:
-                mgr.add(url)
-        except (EOFError, KeyboardInterrupt):
-            pass
-    elif k == "?":
-        print("\nkeys: q p r x a + - ?\n")
+        state.notify("canceled active/queued/paused jobs")
+    elif cmd == "open_purge_done":
+        state.modal = ModalState(
+            kind="confirm", action_id="confirm_purge_done", title="Clear Finished Jobs",
+            payload={"message": "Clear all completed, failed, and canceled entries from the list?"},
+            items=[
+                {"label": "Clear Records Only", "cmd": "do_purge_done_keep", "color": "yellow"},
+                {"label": "Clear + Delete Files", "cmd": "do_purge_done_files", "color": "red"},
+                {"label": "Cancel", "cmd": "noop", "color": "grey50"},
+            ],
+        )
+    elif cmd in ("do_purge_done_keep", "do_purge_done_files"):
+        cnt = mgr.purge_completed(remove_files=(cmd == "do_purge_done_files")) if hasattr(mgr, "purge_completed") else 0
+        state.notify(f"cleared {cnt} finished job(s)")
+    elif cmd == "open_new_queue":
+        state.modal = _open_queue_modal(None)
+    elif cmd == "open_new_sched":
+        state.modal = _open_schedule_modal(mgr, None)
+    elif cmd == "goto_settings":
+        state.view = "settings"
+        state.selected_idx = 0
+        state.scroll_offset = 0
+    elif cmd == "submit_add":
+        urls: list[str] = []
+        raw_urls = str(data.get("urls") or "").strip()
+        if raw_urls:
+            for token in raw_urls.replace(",", " ").replace(";", " ").split():
+                if token.strip():
+                    urls.append(token.strip())
+        bf = str(data.get("batch_file") or "").strip()
+        if bf:
+            try:
+                with open(bf, encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line and not line.startswith("#"):
+                            urls.append(line)
+            except OSError as e:
+                state.notify(f"batch file error: {e}")
+                return
+        if not urls:
+            state.notify("no URL provided")
+            return
+        if data.get("sequential"):
+            if hasattr(mgr, "set_concurrency"):
+                mgr.set_concurrency(1)
+            else:
+                mgr.max_concurrent = 1
+        sl = parse_bytes(data.get("speed_limit", 0))
+        conns = max(1, int(str(data.get("connections") or "4").strip() or "4"))
+        prio = int(str(data.get("priority") or "0").strip() or "0")
+        meta = {"post_process": {"extract": True}} if data.get("extract") else None
+        out_dir = str(data.get("output") or "").strip() or None
+        fname = str(data.get("filename") or "").strip() or None
+        csum = str(data.get("checksum") or "").strip() or None
+        added = 0
+        for u in urls:
+            kw = dict(
+                queue=data.get("queue") or "default",
+                dest_dir=out_dir,
+                filename=fname if len(urls) == 1 else None,
+                backend=data.get("backend") or "auto",
+                connections=conns,
+                speed_limit=sl,
+                priority=prio,
+                checksum=csum if len(urls) == 1 else None,
+                checksum_type=data.get("checksum_type") or "sha256",
+                meta=meta,
+            )
+            mgr.add(u, **kw)
+            added += 1
+        state.notify(f"queued {added} download(s){' [Sequential 1-by-1]' if data.get('sequential') else ''}")
+    elif cmd == "submit_edit_job":
+        jid = data.get("job_id")
+        if jid and hasattr(mgr, "update_job"):
+            mgr.update_job(
+                jid,
+                url=str(data.get("url") or "").strip() or None,
+                queue=data.get("queue"),
+                priority=int(str(data.get("priority") or "0").strip() or "0"),
+                connections=max(1, int(str(data.get("connections") or "4").strip() or "4")),
+                speed_limit=parse_bytes(data.get("speed_limit", 0)),
+                backend=data.get("backend"),
+                category=str(data.get("category") or ""),
+            )
+            state.notify(f"updated job {jid[:8]}")
+    elif cmd == "submit_queue":
+        name = str(data.get("name") or "").strip()
+        if name:
+            mgr.add_queue(Queue(
+                name=name,
+                concurrency=max(1, int(str(data.get("concurrency") or "4").strip() or "4")),
+                priority=int(str(data.get("priority") or "0").strip() or "0"),
+                speed_limit=parse_bytes(data.get("speed_limit", 0)),
+                default_dir=str(data.get("default_dir") or "").strip() or None,
+                on_success=str(data.get("on_success") or "").strip() or None,
+                on_stop=str(data.get("on_stop") or "").strip() or None,
+            ))
+            state.notify(f"saved queue '{name}'")
+    elif cmd == "do_delete_queue":
+        qname = data.get("name")
+        if qname and hasattr(mgr, "remove_queue"):
+            ok = mgr.remove_queue(qname)
+            state.notify(f"deleted queue '{qname}'" if ok else f"cannot delete '{qname}'")
+    elif cmd == "submit_schedule":
+        days = []
+        raw_d = str(data.get("days") or "").strip()
+        if raw_d:
+            days = [int(x.strip()) for x in raw_d.split(",") if x.strip().isdigit()]
+        sid = data.get("schedule_id")
+        kw = dict(
+            kind=data.get("kind") or "daily",
+            at=str(data.get("at") or "").strip() or None,
+            interval_seconds=max(0, int(str(data.get("interval_seconds") or "0").strip() or "0")),
+            days=days,
+            start=str(data.get("start") or "").strip() or None,
+            stop=str(data.get("stop") or "").strip() or None,
+            tz=str(data.get("tz") or "local").strip() or "local",
+            url=str(data.get("url") or "").strip() or None,
+            target=str(data.get("target") or "default").strip() or "default",
+            queue=data.get("queue") or "default",
+            enabled=bool(data.get("enabled", True)),
+        )
+        if sid:
+            kw["id"] = sid
+        mgr.add_schedule(Schedule(**kw))
+        state.notify("saved schedule")
+    elif cmd == "do_delete_schedule":
+        sid = data.get("id")
+        if sid and hasattr(mgr, "remove_schedule"):
+            mgr.remove_schedule(sid)
+            state.notify(f"removed schedule {sid[:8]}")
+    elif cmd == "submit_setting":
+        key = data.get("setting_key")
+        val = data.get("value")
+        if hasattr(mgr, "update_config"):
+            if key == "speed_limit":
+                mgr.update_config(speed_limit=parse_bytes(val))
+                state.notify(f"global speed limit = {val}")
+            elif key == "download_dir":
+                mgr.update_config(download_dir=str(val))
+                state.notify(f"download dir = {val}")
+    elif cmd == "submit_domain_limit":
+        dom = str(data.get("domain") or "").strip()
+        if dom and hasattr(mgr, "set_domain_limit"):
+            rate = parse_bytes(data.get("rate", 0))
+            mgr.set_domain_limit(dom, rate)
+            state.notify(f"domain limit {dom} = {_human(rate)}/s" if rate else f"removed limit for {dom}")
+    elif cmd == "submit_domain_auth":
+        dom = str(data.get("domain") or "").strip()
+        if dom and hasattr(mgr, "set_domain_auth"):
+            mgr.set_domain_auth(
+                dom,
+                username=str(data.get("username") or "").strip() or None,
+                password=str(data.get("password") or "") or None,
+                cookie=str(data.get("cookie") or "").strip() or None,
+                insecure_tls=bool(data.get("insecure_tls", False)),
+                remove=bool(data.get("remove", False)),
+            )
+            state.notify(f"updated domain auth for {dom}")
+
+
+def _handle_settings_key(mgr, state: _TuiState, key: str) -> bool:
+    cfg = _mgr_config(mgr)
+    rows = _settings_rows(mgr, state, cfg)
+    if not rows:
+        return True
+    state.selected_idx = max(0, min(state.selected_idx, len(rows) - 1))
+    r = rows[state.selected_idx]
+    sk = r["key"]
+
+    if key in ("UP", "k"):
+        state.selected_idx = max(0, state.selected_idx - 1)
+        return True
+    if key in ("DOWN", "j"):
+        state.selected_idx = min(len(rows) - 1, state.selected_idx + 1)
+        return True
+    if key in ("LEFT", "RIGHT", " ", "\r", "\n"):
+        delta = -1 if key == "LEFT" else 1
+        if sk == "max_concurrent":
+            nxt = max(1, mgr.max_concurrent + delta)
+            if hasattr(mgr, "set_concurrency"):
+                mgr.set_concurrency(nxt)
+            else:
+                mgr.max_concurrent = nxt
+            state.notify(f"max_concurrent = {mgr.max_concurrent}")
+        elif sk == "sequential":
+            _toggle_seq_mode(mgr, state)
+        elif sk == "default_connections":
+            nxt = max(1, min(32, int(cfg.get("default_connections", 4)) + delta))
+            if hasattr(mgr, "update_config"):
+                mgr.update_config(default_connections=nxt)
+            state.notify(f"default_connections = {nxt}")
+        elif sk == "backend":
+            cur = str(cfg.get("backend", "auto"))
+            idx = _BACKENDS.index(cur) if cur in _BACKENDS else 0
+            nxt = _BACKENDS[(idx + delta) % len(_BACKENDS)]
+            if hasattr(mgr, "update_config"):
+                mgr.update_config(backend=nxt)
+            state.notify(f"backend = {nxt}")
+        elif sk == "auto_categorize":
+            nxt = not bool(cfg.get("auto_categorize", True))
+            if hasattr(mgr, "update_config"):
+                mgr.update_config(auto_categorize=nxt)
+            state.notify(f"auto_categorize = {'ON' if nxt else 'OFF'}")
+        elif sk == "tui_theme":
+            cur = str(state.theme_override or cfg.get("tui_theme", "magenta"))
+            idx = _THEME_LIST.index(cur) if cur in _THEME_LIST else 0
+            nxt = _THEME_LIST[(idx + delta) % len(_THEME_LIST)]
+            state.theme_override = nxt
+            if hasattr(mgr, "update_config"):
+                mgr.update_config(tui_theme=nxt)
+            state.notify(f"theme = {nxt}")
+        elif sk == "interval":
+            opts = [0.25, 0.5, 1.0, 2.0, 5.0]
+            cur = min(opts, key=lambda x: abs(x - state.interval))
+            state.interval = opts[(opts.index(cur) + delta) % len(opts)]
+            state.notify(f"refresh interval = {state.interval:.2f}s")
+        elif sk == "speed_limit" and key in ("\r", "\n", " "):
+            cur_sl = int(cfg.get("speed_limit", 0))
+            state.modal = ModalState(
+                kind="form", action_id="submit_setting", title="Global Speed Limit",
+                payload={"setting_key": "speed_limit"},
+                fields=[FormField("value", "Bytes/sec", "text", _human(cur_sl) if cur_sl else "0", placeholder="0, 500K, 2M")],
+            )
+        elif sk == "download_dir" and key in ("\r", "\n", " "):
+            state.modal = ModalState(
+                kind="form", action_id="submit_setting", title="Default Download Directory",
+                payload={"setting_key": "download_dir"},
+                fields=[FormField("value", "Directory", "text", str(cfg.get("download_dir", ".")))],
+            )
+        elif sk == "domain_limit" and key in ("\r", "\n", " "):
+            state.modal = ModalState(
+                kind="form", action_id="submit_domain_limit", title="Per-Domain Speed Limit",
+                subtitle="Set rate=0 to remove a domain limit.",
+                fields=[
+                    FormField("domain", "Domain", "text", "", placeholder="example.com"),
+                    FormField("rate", "Speed Limit", "text", "500K", placeholder="500K, 2M, 0"),
+                ],
+            )
+        elif sk == "domain_auth" and key in ("\r", "\n", " "):
+            state.modal = ModalState(
+                kind="form", action_id="submit_domain_auth", title="Per-Domain Auth / TLS",
+                fields=[
+                    FormField("domain", "Domain", "text", "", placeholder="example.com"),
+                    FormField("username", "Basic User", "text", ""),
+                    FormField("password", "Basic Pass", "text", ""),
+                    FormField("cookie", "Cookie Header", "text", ""),
+                    FormField("insecure_tls", "Skip TLS Verify", "toggle", False),
+                    FormField("remove", "Remove Rule", "toggle", False),
+                ],
+            )
+        elif sk == "purge_done" and key in ("\r", "\n", " "):
+            _execute_command(mgr, state, "open_purge_done", {})
+        elif sk == "web_server" and key in ("\r", "\n", " "):
+            _start_stop_local_web(mgr, state)
     return True
+
+
+def _handle_mouse_click(mgr, state: Optional[_TuiState], btn: int, col: int, row: int) -> bool:
+    if state is None:
+        return True
+    if btn == 64:
+        return handle_key(mgr, "UP", state)
+    if btn == 65:
+        return handle_key(mgr, "DOWN", state)
+    if btn != 0:
+        return True
+
+    hit = _find_hitbox(state, col, row)
+
+    if state.modal is not None:
+        m = state.modal
+        if hit is None:
+            return True
+        kind = hit[0]
+        if kind == "modal_cancel":
+            state.modal = None
+        elif kind == "modal_submit":
+            data = submit_modal_form(m)
+            cmd = m.action_id
+            state.modal = None
+            try:
+                _execute_command(mgr, state, cmd, data)
+            except (ValueError, OSError) as e:
+                state.notify(f"error: {e}")
+        elif kind == "modal_menu":
+            idx = hit[1]
+            if 0 <= idx < len(m.items):
+                it = m.items[idx]
+                state.modal = None
+                _execute_command(mgr, state, it.get("cmd") or "", dict(it))
+        elif kind == "modal_btn":
+            idx = hit[1]
+            if 0 <= idx < len(m.items):
+                btn_it = m.items[idx]
+                data = dict(m.payload)
+                state.modal = None
+                _execute_command(mgr, state, btn_it.get("cmd") or "", data)
+        elif kind == "modal_detail_btn":
+            cmd = hit[1]
+            payload = dict(m.payload)
+            state.modal = None
+            if cmd != "close":
+                _execute_command(mgr, state, cmd, payload)
+        elif kind == "modal_field":
+            idx = hit[1]
+            if 0 <= idx < len(m.fields):
+                m.focus_idx = idx
+                f = m.fields[idx]
+                m.cursor_pos = len(str(f.value or "")) if f.kind == "text" else 0
+                if f.kind == "toggle":
+                    f.value = not bool(f.value)
+                elif f.kind == "cycle" and f.options:
+                    cur = f.options.index(f.value) if f.value in f.options else 0
+                    f.value = f.options[(cur + 1) % len(f.options)]
+        elif kind == "modal_field_delta":
+            idx, delta = hit[1], hit[2]
+            if 0 <= idx < len(m.fields):
+                m.focus_idx = idx
+                f = m.fields[idx]
+                if f.kind == "cycle" and f.options:
+                    cur = f.options.index(f.value) if f.value in f.options else 0
+                    f.value = f.options[(cur + delta) % len(f.options)]
+        return True
+
+    if hit is not None:
+        kind = hit[0]
+        if kind == "tab":
+            state.show_help = False
+            state.view = hit[1]
+            state.selected_idx = 0
+            state.scroll_offset = 0
+            return True
+        if kind == "filter":
+            state.show_help = False
+            state.view = "downloads"
+            state.status_filter = hit[1]
+            state.selected_idx = 0
+            state.scroll_offset = 0
+            return True
+        if kind == "key":
+            return handle_key(mgr, hit[1], state)
+        if kind == "inspector_cmd":
+            _execute_command(mgr, state, hit[1], {})
+            return True
+        if kind == "mark_row":
+            idx = hit[1]
+            jobs = _filtered_jobs(mgr, state)
+            if 0 <= idx < len(jobs):
+                state.selected_idx = idx
+                jid = jobs[idx].id
+                if jid in state.marked:
+                    state.marked.discard(jid)
+                else:
+                    state.marked.add(jid)
+            return True
+        if kind == "queue_conc_toggle":
+            state.selected_idx = hit[1]
+            return handle_key(mgr, "s", state)
+        if kind == "sched_toggle":
+            state.selected_idx = hit[1]
+            return handle_key(mgr, " ", state)
+        if kind == "setting_delta":
+            state.selected_idx = hit[1]
+            return _handle_settings_key(mgr, state, "LEFT" if hit[2] < 0 else "RIGHT")
+        if kind == "setting_act":
+            state.selected_idx = hit[1]
+            return _handle_settings_key(mgr, state, "\r")
+        if kind == "row":
+            idx = hit[1]
+            prev = state.selected_idx
+            state.selected_idx = max(0, idx)
+            if prev == idx:
+                if state.view in ("downloads", "events"):
+                    return handle_key(mgr, "\r", state)
+                if state.view == "queues":
+                    return handle_key(mgr, "e", state)
+                if state.view == "schedules":
+                    return handle_key(mgr, " ", state)
+                if state.view == "settings":
+                    return _handle_settings_key(mgr, state, "\r")
+            return True
+        return True
+
+    # Fallback coordinates when hitboxes have not yet been computed (e.g., headless tests)
+    if not state.hitboxes:
+        if row == 3:
+            spans = [(2, 13, "downloads"), (15, 23, "queues"), (25, 36, "schedules"), (38, 46, "events"), (48, 58, "settings")]
+            for x0, x1, v in spans:
+                if x0 <= col <= x1:
+                    state.view = v
+                    state.selected_idx = 0
+                    state.scroll_offset = 0
+                    return True
+        elif row >= 7:
+            state.selected_idx = max(0, state.scroll_offset + (row - 7))
+    return True
+
+
+def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_prompt=None) -> bool:
+    """Process one keypress or mouse tuple. Returns False to quit."""
+    if not key:
+        return True
+    if key == "RESIZE":
+        return True
+
+    # Mouse events (ANSI SGR: ("MOUSE", btn, col, row))
+    if isinstance(key, tuple) and key[0] == "MOUSE":
+        _, btn, col, row = key
+        return _handle_mouse_click(mgr, state, btn, col, row)
+
+    if state is not None and state.modal is not None:
+        keep, cmd, data = handle_modal_key(state.modal, key)
+        if not keep:
+            state.modal = None
+        if cmd:
+            try:
+                _execute_command(mgr, state, cmd, data or {})
+            except (ValueError, OSError) as e:
+                state.notify(f"error: {e}")
+        return True
+
+    if state is not None and state.search_mode:
+        if key in ("\r", "\n", "\x1b"):
+            state.search_mode = False
+            if key == "\x1b":
+                state.search_query = ""
+        elif key in ("\x7f", "\b"):
+            state.search_query = state.search_query[:-1]
+        elif len(key) == 1 and key.isprintable():
+            state.search_query += key
+            state.selected_idx = 0
+            state.scroll_offset = 0
+        return True
+
+    if state is not None and state.show_help and key in ("\x1b", "?", "q", " "):
+        if key == "q":
+            return False
+        state.show_help = False
+        return True
+
+    if key == "\x1b":
+        if state is not None and (state.search_query or state.marked):
+            state.search_query = ""
+            state.marked.clear()
+        return True
+
+    k = key.lower() if isinstance(key, str) else ""
+    if k == "q":
+        return False
+
+    if state is not None:
+        if key in ("m", "F2"):
+            state.modal = _open_action_menu(mgr, state)
+            return True
+        if key == "F1":
+            state.show_help = not state.show_help
+            return True
+        if key in ("\t", "]"):
+            idx = _VIEWS.index(state.view)
+            state.view = _VIEWS[(idx + 1) % len(_VIEWS)]
+            state.selected_idx = 0
+            state.scroll_offset = 0
+            return True
+        if key in ("BACKTAB", "["):
+            idx = _VIEWS.index(state.view)
+            state.view = _VIEWS[(idx - 1) % len(_VIEWS)]
+            state.selected_idx = 0
+            state.scroll_offset = 0
+            return True
+        if k == "s":
+            if state.view == "queues":
+                qs = mgr.list_queues()
+                if qs and 0 <= state.selected_idx < len(qs):
+                    q = qs[state.selected_idx]
+                    qd = q if isinstance(q, dict) else q.__dict__
+                    cur_c = int(qd.get("concurrency", 4))
+                    nxt_c = 1 if cur_c > 1 else 4
+                    mgr.add_queue(Queue(
+                        name=qd["name"], concurrency=nxt_c,
+                        priority=int(qd.get("priority", 0)),
+                        speed_limit=int(qd.get("speed_limit", 0)),
+                        default_dir=qd.get("default_dir"),
+                    ))
+                    state.notify(f"queue '{qd['name']}' concurrency = {nxt_c}")
+                return True
+            _toggle_seq_mode(mgr, state)
+            return True
+
+        # View-specific key handlers
+        if state.view == "settings":
+            if _handle_settings_key(mgr, state, key):
+                if key not in ("+", "-", "a", "p", "r", "x", "?"):
+                    return True
+
+        elif state.view == "queues":
+            qs = mgr.list_queues()
+            sel_q = qs[state.selected_idx] if (qs and 0 <= state.selected_idx < len(qs)) else None
+            if key in ("UP", "k"):
+                if qs:
+                    state.selected_idx = max(0, state.selected_idx - 1)
+                return True
+            if key in ("DOWN", "j"):
+                if qs:
+                    state.selected_idx = min(len(qs) - 1, state.selected_idx + 1)
+                return True
+            if k == "n":
+                state.modal = _open_queue_modal(None)
+                return True
+            if k == "e" and sel_q is not None:
+                state.modal = _open_queue_modal(sel_q)
+                return True
+            if k in ("d", "del") and sel_q is not None:
+                qn = sel_q["name"] if isinstance(sel_q, dict) else sel_q.name
+                if qn == "default":
+                    state.notify("cannot delete default queue")
+                else:
+                    state.modal = ModalState(
+                        kind="confirm", action_id="confirm_del_q", title="Delete Queue",
+                        payload={"name": qn, "message": f"Delete queue '{qn}'? Jobs will move to 'default'."},
+                        items=[{"label": "Delete Queue", "cmd": "do_delete_queue", "color": "red"},
+                               {"label": "Cancel", "cmd": "noop", "color": "grey50"}],
+                    )
+                return True
+            if key == " " and sel_q is not None:
+                qn = sel_q["name"] if isinstance(sel_q, dict) else sel_q.name
+                qjobs = [j for j in mgr.list() if j.queue == qn]
+                if any(j.status in (Status.ACTIVE, Status.QUEUED) for j in qjobs):
+                    for j in qjobs:
+                        if j.status in (Status.ACTIVE, Status.QUEUED):
+                            mgr.pause(j.id)
+                    state.notify(f"paused queue '{qn}'")
+                else:
+                    for j in qjobs:
+                        if j.status in (Status.PAUSED, Status.FAILED, Status.CANCELED):
+                            mgr.resume(j.id)
+                    state.notify(f"resumed queue '{qn}'")
+                return True
+
+        elif state.view == "schedules":
+            ss = mgr.list_schedules()
+            sel_s = ss[state.selected_idx] if (ss and 0 <= state.selected_idx < len(ss)) else None
+            if key in ("UP", "k"):
+                if ss:
+                    state.selected_idx = max(0, state.selected_idx - 1)
+                return True
+            if key in ("DOWN", "j"):
+                if ss:
+                    state.selected_idx = min(len(ss) - 1, state.selected_idx + 1)
+                return True
+            if k == "n":
+                state.modal = _open_schedule_modal(mgr, None)
+                return True
+            if k == "e" and sel_s is not None:
+                state.modal = _open_schedule_modal(mgr, sel_s)
+                return True
+            if key == " " and sel_s is not None and hasattr(mgr, "toggle_schedule"):
+                sid = sel_s["id"] if isinstance(sel_s, dict) else sel_s.id
+                en = mgr.toggle_schedule(sid)
+                state.notify(f"schedule {sid[:8]} {'enabled' if en else 'disabled'}")
+                return True
+            if k in ("d", "del") and sel_s is not None:
+                sid = sel_s["id"] if isinstance(sel_s, dict) else sel_s.id
+                state.modal = ModalState(
+                    kind="confirm", action_id="confirm_del_s", title="Delete Schedule",
+                    payload={"id": sid, "message": f"Delete schedule {sid[:8]}?"},
+                    items=[{"label": "Delete", "cmd": "do_delete_schedule", "color": "red"},
+                           {"label": "Cancel", "cmd": "noop", "color": "grey50"}],
+                )
+                return True
+
+        elif state.view == "events":
+            evs = mgr.store.list_events(100)
+            if state.event_filter != "all":
+                evs = [e for e in evs if state.event_filter in str(e.get("type", "")).lower()]
+            if key in ("UP", "k"):
+                if evs:
+                    state.selected_idx = max(0, state.selected_idx - 1)
+                return True
+            if key in ("DOWN", "j"):
+                if evs:
+                    state.selected_idx = min(len(evs) - 1, state.selected_idx + 1)
+                return True
+            if k == "f":
+                ef_opts = ("all", "completed", "failed", "paused", "canceled", "schedule")
+                state.event_filter = ef_opts[(ef_opts.index(state.event_filter) + 1) % len(ef_opts)]
+                state.selected_idx = 0
+                return True
+            if key in ("\r", "\n") and evs and 0 <= state.selected_idx < len(evs):
+                ev = evs[state.selected_idx]
+                rows = [(k2, json.dumps(v2) if isinstance(v2, (dict, list)) else str(v2)) for k2, v2 in ev.items()]
+                state.modal = ModalState(kind="detail", action_id="event_detail", title="Event Details", payload={"rows": rows})
+                return True
+
+        # Downloads view controls
+        if state.view == "downloads":
+            jobs = _filtered_jobs(mgr, state)
+            sel_job = jobs[state.selected_idx] if (jobs and 0 <= state.selected_idx < len(jobs)) else None
+
+            if key in ("UP", "k"):
+                if jobs:
+                    state.selected_idx = max(0, state.selected_idx - 1)
+                return True
+            if key in ("DOWN", "j"):
+                if jobs:
+                    state.selected_idx = min(len(jobs) - 1, state.selected_idx + 1)
+                return True
+            if key == "PGUP":
+                state.selected_idx = max(0, state.selected_idx - 10)
+                return True
+            if key == "PGDN" and jobs:
+                state.selected_idx = min(len(jobs) - 1, state.selected_idx + 10)
+                return True
+            if key == "HOME":
+                state.selected_idx = 0
+                return True
+            if key == "END" and jobs:
+                state.selected_idx = len(jobs) - 1
+                return True
+            if key in ("1", "2", "3", "4", "5", "6"):
+                state.status_filter = _FILTERS[int(key) - 1]
+                state.selected_idx = 0
+                state.scroll_offset = 0
+                return True
+            if k == "o":
+                state.sort_by = _SORTS[(_SORTS.index(state.sort_by) + 1) % len(_SORTS)]
+                state.notify(f"sort: {state.sort_by}")
+                return True
+            if k == "v" and sel_job is not None:
+                if sel_job.id in state.marked:
+                    state.marked.discard(sel_job.id)
+                else:
+                    state.marked.add(sel_job.id)
+                if state.selected_idx < len(jobs) - 1:
+                    state.selected_idx += 1
+                return True
+            if key == "A":
+                if len(state.marked) == len(jobs):
+                    state.marked.clear()
+                else:
+                    state.marked = {j.id for j in jobs}
+                return True
+            if key in ("\r", "\n") and sel_job is not None:
+                state.modal = _open_job_detail_modal(sel_job)
+                return True
+            if key == " " and sel_job is not None:
+                targets = [mgr.get(jid) for jid in state.marked] if state.marked else [sel_job]
+                for tj in [t for t in targets if t]:
+                    if tj.status in (Status.ACTIVE, Status.QUEUED):
+                        mgr.pause(tj.id)
+                    elif tj.status in (Status.PAUSED, Status.FAILED, Status.CANCELED):
+                        mgr.resume(tj.id)
+                state.notify("toggled pause/resume")
+                return True
+            if k == "e" and sel_job is not None:
+                state.modal = _open_edit_job_modal(mgr, sel_job)
+                return True
+            if k == "c" and sel_job is not None:
+                targets = list(state.marked) if state.marked else [sel_job.id]
+                for tid in targets:
+                    mgr.cancel(tid)
+                state.notify(f"canceled {len(targets)} job(s)")
+                return True
+            if k in ("d", "del") and (sel_job is not None or state.marked):
+                _execute_command(mgr, state, "open_delete", {})
+                return True
+            if key == "R" and sel_job is not None:
+                mgr.refresh(sel_job.id)
+                state.notify(f"requeued {sel_job.filename or sel_job.id}")
+                return True
+            if k == "l" and sel_job is not None:
+                state.modal = _open_edit_job_modal(mgr, sel_job)
+                return True
+
+    # Global shortcuts
+    if k == "p":
+        _execute_command(mgr, state, "pause_all", {}) if state else [
+            mgr.pause(j.id) for j in mgr.list() if j.status in (Status.ACTIVE, Status.QUEUED)
+        ]
+    elif k == "r":
+        _execute_command(mgr, state, "resume_all", {}) if state else [
+            mgr.resume(j.id) for j in mgr.list() if j.status in (Status.PAUSED, Status.FAILED, Status.CANCELED)
+        ]
+    elif k == "x":
+        _execute_command(mgr, state, "cancel_all", {}) if state else [
+            mgr.cancel(j.id) for j in mgr.list() if j.status in (Status.ACTIVE, Status.QUEUED, Status.PAUSED)
+        ]
+    elif k == "+":
+        if hasattr(mgr, "set_concurrency"):
+            mgr.set_concurrency(mgr.max_concurrent + 1)
+        else:
+            mgr.max_concurrent += 1
+        if state:
+            state.notify(f"concurrency = {mgr.max_concurrent}")
+    elif k == "-":
+        if hasattr(mgr, "set_concurrency"):
+            mgr.set_concurrency(max(1, mgr.max_concurrent - 1))
+        else:
+            mgr.max_concurrent = max(1, mgr.max_concurrent - 1)
+        if state:
+            state.notify(f"concurrency = {mgr.max_concurrent}")
+    elif k == "a":
+        if state is not None:
+            state.modal = _open_add_modal(mgr, state)
+        else:
+            try:
+                url = (interactive_prompt("Add URL: ") if interactive_prompt else input("\nadd URL: ")).strip()
+                if url:
+                    mgr.add(url)
+            except (EOFError, KeyboardInterrupt):
+                pass
+    elif k == "/":
+        if state is not None:
+            state.search_mode = True
+            state.view = "downloads"
+        else:
+            prompt_search(mgr)
+    elif k == "?":
+        if state is not None:
+            state.show_help = not state.show_help
+        else:
+            print("\nkeys: q p r x a / + - ?\n")
+    return True
+
+
+def _parse_ansi_csi(seq: str):
+    if seq.startswith("<") and (seq.endswith("M") or seq.endswith("m")):
+        parts = seq[1:-1].split(";")
+        if len(parts) == 3 and all(p.isdigit() for p in parts):
+            btn, col, row = int(parts[0]), int(parts[1]), int(parts[2])
+            if seq.endswith("M"):
+                return ("MOUSE", btn, col, row)
+            return None
+    mapping = {
+        "A": "UP", "B": "DOWN", "D": "LEFT", "C": "RIGHT",
+        "H": "HOME", "F": "END", "Z": "BACKTAB",
+        "1~": "HOME", "4~": "END", "3~": "DEL", "5~": "PGUP", "6~": "PGDN",
+    }
+    return mapping.get(seq)
+
+
+_WIN_MOUSE_PREV_BTN = 0
+
+
+def _win_console_types():
+    import ctypes
+
+    class _COORD(ctypes.Structure):
+        _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]
+
+    class _SMALL_RECT(ctypes.Structure):
+        _fields_ = [("Left", ctypes.c_short), ("Top", ctypes.c_short),
+                    ("Right", ctypes.c_short), ("Bottom", ctypes.c_short)]
+
+    class _CSBI(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", _COORD), ("dwCursorPosition", _COORD),
+            ("wAttributes", ctypes.c_uint16), ("srWindow", _SMALL_RECT),
+            ("dwMaximumWindowSize", _COORD),
+        ]
+
+    class _MOUSE_EVENT(ctypes.Structure):
+        _fields_ = [
+            ("dwMousePosition", _COORD), ("dwButtonState", ctypes.c_uint32),
+            ("dwControlKeyState", ctypes.c_uint32), ("dwEventFlags", ctypes.c_uint32),
+        ]
+
+    class _UCHAR(ctypes.Union):
+        _fields_ = [("UnicodeChar", ctypes.c_wchar), ("AsciiChar", ctypes.c_char)]
+
+    class _KEY_EVENT(ctypes.Structure):
+        _fields_ = [
+            ("bKeyDown", ctypes.c_int32), ("wRepeatCount", ctypes.c_uint16),
+            ("wVirtualKeyCode", ctypes.c_uint16), ("wVirtualScanCode", ctypes.c_uint16),
+            ("uChar", _UCHAR), ("dwControlKeyState", ctypes.c_uint32),
+        ]
+
+    class _WBS_EVENT(ctypes.Structure):
+        _fields_ = [("dwSize", _COORD)]
+
+    class _MENU_EVENT(ctypes.Structure):
+        _fields_ = [("dwCommandId", ctypes.c_uint32)]
+
+    class _FOCUS_EVENT(ctypes.Structure):
+        _fields_ = [("bSetFocus", ctypes.c_int32)]
+
+    class _EVENT_UNION(ctypes.Union):
+        _fields_ = [
+            ("KeyEvent", _KEY_EVENT), ("MouseEvent", _MOUSE_EVENT),
+            ("WindowBufferSizeEvent", _WBS_EVENT), ("MenuEvent", _MENU_EVENT),
+            ("FocusEvent", _FOCUS_EVENT),
+        ]
+
+    class _INPUT_RECORD(ctypes.Structure):
+        _fields_ = [("EventType", ctypes.c_uint16), ("Event", _EVENT_UNION)]
+
+    return _INPUT_RECORD, _CSBI
+
+
+def _win_read_event():
+    """Read one actionable keyboard or mouse event directly from Win32 Console Input Buffer."""
+    global _WIN_MOUSE_PREV_BTN
+    import ctypes
+    k32 = ctypes.windll.kernel32
+    h_in = k32.GetStdHandle(-10)
+    mode = ctypes.c_uint32()
+    if not k32.GetConsoleMode(h_in, ctypes.byref(mode)):
+        return _UNSET_CONSOLE
+    h_out = k32.GetStdHandle(-11)
+    _INPUT_RECORD, _CSBI = _win_console_types()
+    vk_map = {
+        0x26: "UP", 0x28: "DOWN", 0x25: "LEFT", 0x27: "RIGHT",
+        0x21: "PGUP", 0x22: "PGDN", 0x24: "HOME", 0x23: "END",
+        0x2E: "DEL", 0x70: "F1", 0x71: "F2",
+    }
+
+    cnt = ctypes.c_uint32()
+    read_cnt = ctypes.c_uint32()
+    rec = _INPUT_RECORD()
+    while k32.GetNumberOfConsoleInputEvents(h_in, ctypes.byref(cnt)) and cnt.value > 0:
+        if not k32.ReadConsoleInputW(h_in, ctypes.byref(rec), 1, ctypes.byref(read_cnt)) or read_cnt.value == 0:
+            break
+        etype = rec.EventType
+        if etype == 0x0002:  # MOUSE_EVENT
+            me = rec.Event.MouseEvent
+            csbi = _CSBI()
+            off_x, off_y = 0, 0
+            if k32.GetConsoleScreenBufferInfo(h_out, ctypes.byref(csbi)):
+                off_x = int(csbi.srWindow.Left)
+                off_y = int(csbi.srWindow.Top)
+            col = max(1, int(me.dwMousePosition.X) - off_x + 1)
+            row = max(1, int(me.dwMousePosition.Y) - off_y + 1)
+            flags = int(me.dwEventFlags)
+            btns = int(me.dwButtonState)
+            if flags == 0x0004:  # MOUSE_WHEELED
+                delta = ctypes.c_short((btns >> 16) & 0xFFFF).value
+                return ("MOUSE", 64 if delta > 0 else 65, col, row)
+            if flags in (0, 2):  # click / double-click / release
+                pressed_left = bool(btns & 0x0001)
+                was_left = bool(_WIN_MOUSE_PREV_BTN & 0x0001)
+                _WIN_MOUSE_PREV_BTN = btns
+                if pressed_left and (flags == 2 or not was_left):
+                    return ("MOUSE", 0, col, row)
+            continue
+        if etype == 0x0004:  # WINDOW_BUFFER_SIZE_EVENT
+            return "RESIZE"
+        if etype == 0x0001:  # KEY_EVENT
+            ke = rec.Event.KeyEvent
+            if not ke.bKeyDown:
+                continue
+            vk = int(ke.wVirtualKeyCode)
+            if vk in vk_map:
+                return vk_map[vk]
+            if vk == 0x09:  # VK_TAB
+                return "BACKTAB" if (int(ke.dwControlKeyState) & 0x0010) else "\t"
+            if vk == 0x08:
+                return "\b"
+            if vk == 0x0D:
+                return "\r"
+            wch = ke.uChar.UnicodeChar
+            if wch == "\x1b":
+                # Check if ConPTY streamed an ANSI escape sequence inside KEY_EVENTs
+                time.sleep(0.002)
+                cnt2 = ctypes.c_uint32()
+                if k32.GetNumberOfConsoleInputEvents(h_in, ctypes.byref(cnt2)) and cnt2.value > 0:
+                    nxt_rec = _INPUT_RECORD()
+                    if k32.ReadConsoleInputW(h_in, ctypes.byref(nxt_rec), 1, ctypes.byref(read_cnt)) and read_cnt.value:
+                        if nxt_rec.EventType == 0x0001 and nxt_rec.Event.KeyEvent.bKeyDown:
+                            c2 = nxt_rec.Event.KeyEvent.uChar.UnicodeChar
+                            if c2 == "[":
+                                buf = ""
+                                while len(buf) < 24:
+                                    c3 = ""
+                                    if not (k32.GetNumberOfConsoleInputEvents(h_in, ctypes.byref(cnt2)) and cnt2.value > 0):
+                                        time.sleep(0.002)
+                                    if k32.GetNumberOfConsoleInputEvents(h_in, ctypes.byref(cnt2)) and cnt2.value > 0:
+                                        if k32.ReadConsoleInputW(h_in, ctypes.byref(nxt_rec), 1, ctypes.byref(read_cnt)) and read_cnt.value:
+                                            if nxt_rec.EventType == 0x0001 and nxt_rec.Event.KeyEvent.bKeyDown:
+                                                c3 = nxt_rec.Event.KeyEvent.uChar.UnicodeChar
+                                            else:
+                                                continue
+                                    if not c3:
+                                        break
+                                    buf += c3
+                                    if c3.isalpha() or c3 == "~":
+                                        break
+                                return _parse_ansi_csi(buf)
+                return "\x1b"
+            if wch and wch != "\x00":
+                return wch
+    return None
+
+
+_UNSET_CONSOLE = object()
+
+
+def _nt_wait_kbhit(timeout: float = 0.004) -> bool:
+    import msvcrt
+    if msvcrt.kbhit():
+        return True
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        time.sleep(0.0005)
+        if msvcrt.kbhit():
+            return True
+    return False
 
 
 def _read_key():
     try:
         if os.name == "nt":
+            if sys.stdin.isatty():
+                ev = _win_read_event()
+                if ev is not _UNSET_CONSOLE:
+                    return ev
             import msvcrt
             if msvcrt.kbhit():
                 ch = msvcrt.getch()
-                try:
-                    return ch.decode(errors="ignore")
-                except Exception:
-                    return None
+                if ch in (b"\x00", b"\xe0"):
+                    sc = msvcrt.getch()
+                    return {
+                        b"H": "UP", b"P": "DOWN", b"K": "LEFT", b"M": "RIGHT",
+                        b"S": "DEL", b"I": "PGUP", b"Q": "PGDN", b"G": "HOME", b"O": "END",
+                        b";": "F1", b"<": "F2",
+                    }.get(sc)
+                if ch == b"\x1b":
+                    if _nt_wait_kbhit(0.004):
+                        nxt = msvcrt.getch()
+                        if nxt == b"O" and _nt_wait_kbhit(0.004):
+                            fc = msvcrt.getch()
+                            return {b"P": "F1", b"Q": "F2", b"H": "HOME", b"F": "END"}.get(fc, "\x1b")
+                        if nxt == b"[":
+                            buf = ""
+                            while len(buf) < 24 and (msvcrt.kbhit() or _nt_wait_kbhit(0.003)):
+                                c = msvcrt.getch().decode(errors="ignore")
+                                buf += c
+                                if c.isalpha() or c == "~":
+                                    break
+                            return _parse_ansi_csi(buf)
+                    return "\x1b"
+                return ch.decode(errors="ignore")
             return None
         import select
         if select.select([sys.stdin], [], [], 0)[0]:
-            return sys.stdin.read(1)
+            ch = sys.stdin.read(1)
+            if ch == "\x1b":
+                if select.select([sys.stdin], [], [], 0.01)[0]:
+                    nxt = sys.stdin.read(1)
+                    if nxt == "O" and select.select([sys.stdin], [], [], 0.01)[0]:
+                        fcode = sys.stdin.read(1)
+                        return {"P": "F1", "Q": "F2"}.get(fcode, "\x1b")
+                    if nxt == "[":
+                        buf = ""
+                        while select.select([sys.stdin], [], [], 0.01)[0] and len(buf) < 24:
+                            c = sys.stdin.read(1)
+                            buf += c
+                            if c.isalpha() or c in ("~",):
+                                break
+                        return _parse_ansi_csi(buf)
+                return "\x1b"
+            return ch
     except Exception:
         return None
     return None
 
 
+class _RawStdin:
+    """Enable raw/cbreak input and SGR mouse reporting on POSIX & Windows consoles, restoring on exit."""
+
+    def __init__(self, mouse: bool = True):
+        self._fd = None
+        self._old = None
+        self._nt_in = None
+        self._nt_out = None
+        self._nt_old_in = None
+        self._nt_old_out = None
+        self._mouse = mouse and sys.stdout.isatty()
+
+    def __enter__(self):
+        global _WIN_MOUSE_PREV_BTN
+        _WIN_MOUSE_PREV_BTN = 0
+        if os.name == "nt":
+            if sys.stdin.isatty() and sys.stdout.isatty():
+                try:
+                    import ctypes
+                    k32 = ctypes.windll.kernel32
+                    h_in = k32.GetStdHandle(-10)
+                    h_out = k32.GetStdHandle(-11)
+                    in_mode = ctypes.c_uint32()
+                    out_mode = ctypes.c_uint32()
+                    if k32.GetConsoleMode(h_in, ctypes.byref(in_mode)):
+                        self._nt_in = h_in
+                        self._nt_old_in = in_mode.value
+                        # Enable Mouse + ExtendedFlags + WindowInput; clear QuickEdit, LineInput, Echo, VT Input
+                        # (So ConPTY & classic conhost deliver native MOUSE_EVENT + KEY_EVENT to ReadConsoleInputW)
+                        new_in = (in_mode.value | 0x0080 | 0x0010 | 0x0008) & ~(0x0040 | 0x0002 | 0x0004 | 0x0200)
+                        k32.SetConsoleMode(h_in, new_in)
+                    if k32.GetConsoleMode(h_out, ctypes.byref(out_mode)):
+                        self._nt_out = h_out
+                        self._nt_old_out = out_mode.value
+                        k32.SetConsoleMode(h_out, out_mode.value | 0x0004)
+                except Exception:
+                    pass
+        elif sys.stdin.isatty():
+            try:
+                import termios
+                import tty
+                self._fd = sys.stdin.fileno()
+                self._old = termios.tcgetattr(self._fd)
+                tty.setcbreak(self._fd)
+            except Exception:
+                self._old = None
+        if self._mouse:
+            try:
+                sys.stdout.write("\x1b[?1000h\x1b[?1006h")
+                sys.stdout.flush()
+            except Exception:
+                pass
+        return self
+
+    def __exit__(self, *args):
+        if self._mouse:
+            try:
+                sys.stdout.write("\x1b[?1006l\x1b[?1000l")
+                sys.stdout.flush()
+            except Exception:
+                pass
+        if os.name == "nt":
+            try:
+                import ctypes
+                k32 = ctypes.windll.kernel32
+                if self._nt_in is not None and self._nt_old_in is not None:
+                    k32.SetConsoleMode(self._nt_in, self._nt_old_in)
+                if self._nt_out is not None and self._nt_old_out is not None:
+                    k32.SetConsoleMode(self._nt_out, self._nt_old_out)
+            except Exception:
+                pass
+        elif self._old is not None and self._fd is not None:
+            try:
+                import termios
+                termios.tcsetattr(self._fd, termios.TCSADRAIN, self._old)
+            except Exception:
+                pass
+
+
 def run_tui(mgr, interval: float = 1.0):
-    try:
-        while True:
-            sys.stdout.write("\x1b[2J\x1b[H")
-            if _HAS_RICH:
-                render_rich(mgr)
-            else:
-                print(render_once(mgr))
-                print("[q]uit [p]ause-all [r]esume-all [x]cancel-all [+/-]concurrency [a]dd [?]help")
-            sys.stdout.flush()
-            end = time.time() + max(0.2, interval)
-            while time.time() < end:
-                key = _read_key()
-                if key and not handle_key(mgr, key):
-                    return
-                time.sleep(0.02)
-    except KeyboardInterrupt:
-        pass
+    state = _TuiState(interval=interval)
+
+    if _HAS_RICH and sys.stdout.isatty():
+        console = Console()
+        try:
+            with Live(console=console, screen=True, auto_refresh=False) as live:
+                with _RawStdin(mouse=True):
+                    while True:
+                        try:
+                            live.update(
+                                build_rich_renderable(mgr, state, term_width=console.width, term_height=console.height),
+                                refresh=True,
+                            )
+                        except Exception as e:  # noqa
+                            live.update(Panel(Text(f"OpenDL: backend unavailable ({e}). Retrying…", style="red"), title="OpenDL"), refresh=True)
+                        end = time.time() + state.interval
+                        while time.time() < end:
+                            key = _read_key()
+                            if key:
+                                try:
+                                    if not handle_key(mgr, key, state):
+                                        return
+                                    live.update(
+                                        build_rich_renderable(mgr, state, term_width=console.width, term_height=console.height),
+                                        refresh=True,
+                                    )
+                                except Exception as e:  # noqa
+                                    state.notify(f"error: {e}")
+                            time.sleep(0.03)
+        except KeyboardInterrupt:
+            return
+        finally:
+            if state.web_server is not None:
+                try:
+                    state.web_server.shutdown()
+                    state.web_server.server_close()
+                except Exception:
+                    pass
+        return
+
+    with _RawStdin(mouse=False):
+        try:
+            while True:
+                sys.stdout.write("\x1b[2J\x1b[H")
+                try:
+                    print(render_once(mgr))
+                    print("[q]uit [p]ause-all [r]esume-all [x]cancel-all [a]dd [/]search [+/-]concurrency [?]help")
+                except Exception as e:  # noqa
+                    print(f"OpenDL: backend unavailable ({e}). Retrying…")
+                sys.stdout.flush()
+                end = time.time() + state.interval
+                while time.time() < end:
+                    key = _read_key()
+                    if key:
+                        try:
+                            if not handle_key(mgr, key, state):
+                                return
+                        except Exception as e:  # noqa
+                            print(f"OpenDL: command failed: {e}")
+                    time.sleep(0.03)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if state.web_server is not None:
+                try:
+                    state.web_server.shutdown()
+                    state.web_server.server_close()
+                except Exception:
+                    pass
 
 
 def smoke(mgr) -> str:
     return render_once(mgr)
-

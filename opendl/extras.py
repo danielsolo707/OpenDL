@@ -1,4 +1,4 @@
-﻿"""Extra OpenDL features (all tested): mirrors, checksum manifests, archive extraction,
+"""Extra OpenDL features: mirrors, checksum manifests, archive extraction,
 notifications, metrics, watch-folder, RSS/Atom, profiles, remote connect, service."""
 from __future__ import annotations
 
@@ -13,21 +13,30 @@ import time
 import zipfile
 from typing import Callable, Optional
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from .net import urlopen_safe
+
+_ARCHIVE_SUFFIXES = (".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")
+
 
 # ---------------- mirrors / failover ----------------
 
 def download_with_mirrors(engine, urls, dest, **kw) -> str:
-    """Try each mirror URL in order; return first success. Fastest-mirror: caller can pre-sort."""
+    """Try each mirror URL in order; return first success."""
+    stop_event = kw.get("stop_event")
     last = None
     for u in urls:
         if not u:
             continue
+        if stop_event is not None and stop_event.is_set():
+            raise RuntimeError("canceled")
         try:
             return engine.download(u, dest, **kw)
         except Exception as e:  # noqa
+            if stop_event is not None and stop_event.is_set():
+                raise
             last = e
-            # remove partial artifacts before trying next mirror
             for suf in (".part", ".opendl", ".opendl-parts"):
                 p = dest + suf
                 if os.path.isdir(p):
@@ -53,12 +62,12 @@ def sort_mirrors_fastest(urls: list, timeout: float = 3.0) -> list:
         ok = False
         try:
             req = Request(u, method="HEAD", headers={"User-Agent": "OpenDL"})
-            with urlopen(req, timeout=timeout) as r:
+            with urlopen_safe(req, timeout=timeout) as r:
                 ok = 200 <= r.status < 400
         except Exception:
             try:
                 req = Request(u, headers={"Range": "bytes=0-0", "User-Agent": "OpenDL"})
-                with urlopen(req, timeout=timeout) as r:
+                with urlopen_safe(req, timeout=timeout) as r:
                     ok = r.status in (200, 206)
             except Exception:
                 ok = False
@@ -80,7 +89,6 @@ def parse_manifest(text: str) -> dict:
         if m:
             out[os.path.basename(m.group(2).strip())] = m.group(1).lower()
             continue
-        # `name = hex` or `name: hex`
         m = re.match(r"^(.+?)\s*[:=]\s*([0-9a-fA-F]{32,128})\s*$", line)
         if m:
             out[os.path.basename(m.group(1).strip())] = m.group(2).lower()
@@ -94,7 +102,7 @@ def find_checksum(filename: str, manifest_text: str) -> Optional[str]:
 
 
 def fetch_manifest(url: str, timeout: int = 30) -> str:
-    with urlopen(Request(url, headers={"User-Agent": "OpenDL"}), timeout=timeout) as r:
+    with urlopen_safe(Request(url, headers={"User-Agent": "OpenDL"}), timeout=timeout) as r:
         return r.read().decode("utf-8", "replace")
 
 
@@ -138,10 +146,19 @@ def extract_archive(archive: str, dest: Optional[str] = None) -> str:
             z.extractall(dest)
     elif low.endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")):
         with tarfile.open(archive) as t:
+            members = []
             for m in t.getmembers():
                 if not _safe(m.name):
                     raise ValueError(f"unsafe member in archive: {m.name}")
-            t.extractall(dest)
+                if m.issym() or m.islnk():
+                    raise ValueError(f"links are not allowed in archives: {m.name}")
+                if m.isdev() or m.isfifo():
+                    raise ValueError(f"special files are not allowed in archives: {m.name}")
+                members.append(m)
+            if hasattr(tarfile, "data_filter"):
+                t.extractall(dest, members=members, filter="data")
+            else:
+                t.extractall(dest, members=members)
     else:
         raise ValueError(f"unsupported archive type: {archive}")
     return dest
@@ -151,18 +168,27 @@ def post_process(path: str, *, extract: bool = False, move_to: Optional[str] = N
                  rename_to: Optional[str] = None, hook: Optional[str] = None) -> str:
     """Post-processing pipeline: extract -> rename -> move -> hook. Returns final path."""
     out = path
-    if extract and (out.lower().endswith(".zip") or ".tar" in out.lower() or out.lower().endswith((".tgz", ".txz", ".tbz2"))):
-        extract_archive(out)
+    if extract:
+        if out.lower().endswith(_ARCHIVE_SUFFIXES):
+            extract_archive(out)
+        else:
+            raise ValueError(f"unsupported archive type: {out}")
     if rename_to:
-        newp = os.path.join(os.path.dirname(out), rename_to)
-        os.replace(out, newp); out = newp
+        safe_name = os.path.basename(rename_to.replace("\\", "/"))
+        if not safe_name or safe_name in (".", ".."):
+            raise ValueError(f"invalid rename target: {rename_to!r}")
+        newp = os.path.join(os.path.dirname(out), safe_name)
+        os.replace(out, newp)
+        out = newp
     if move_to:
         os.makedirs(move_to, exist_ok=True)
         newp = os.path.join(move_to, os.path.basename(out))
-        shutil.move(out, newp); out = newp
+        shutil.move(out, newp)
+        out = newp
     if hook:
-        env = os.environ.copy(); env["OPENDL_FILE"] = out
-        subprocess.run(hook, shell=True, env=env, stdin=subprocess.DEVNULL, check=False)
+        env = os.environ.copy()
+        env["OPENDL_FILE"] = out
+        subprocess.run(hook, shell=True, env=env, stdin=subprocess.DEVNULL, check=False, timeout=300)
     return out
 
 
@@ -172,7 +198,7 @@ def notify_webhook(url: str, payload: dict, timeout: int = 10) -> bool:
     try:
         data = json.dumps(payload).encode()
         req = Request(url, data=data, headers={"Content-Type": "application/json"})
-        with urlopen(req, timeout=timeout) as r:
+        with urlopen_safe(req, timeout=timeout) as r:
             return 200 <= r.status < 300
     except Exception:
         return False
@@ -185,7 +211,6 @@ def notify(event: str, message: str, webhook: Optional[str] = None, desktop: boo
     if desktop:
         try:
             if os.name == "nt":
-                # Windows toast best-effort (no extra deps): skip silently if unavailable
                 ok_desktop = False
             else:
                 ok_desktop = subprocess.run(["notify-send", "OpenDL", message], check=False).returncode == 0
@@ -222,13 +247,14 @@ class Metrics:
 # ---------------- watch folder / inbox ----------------
 
 class WatchFolder:
-    """Watch a directory; call `on_new` for new files / dropped URLs. Returns stoppable."""
+    """Watch a directory; call `on_new` for new matching files. Returns stoppable."""
+
     def __init__(self, folder: str, on_new: Callable[[str], None], interval: float = 1.0,
                  url_suffixes=(".torrent", ".url", ".txt", ".magnet")):
         self.folder = os.path.abspath(folder)
         self.on_new = on_new
         self.interval = interval
-        self.url_suffixes = url_suffixes
+        self.url_suffixes = tuple(s.lower() for s in url_suffixes) if url_suffixes else ()
         self.seen = set()
         self._stop = False
 
@@ -236,6 +262,8 @@ class WatchFolder:
         os.makedirs(self.folder, exist_ok=True)
         new = []
         for name in os.listdir(self.folder):
+            if self.url_suffixes and not name.lower().endswith(self.url_suffixes):
+                continue
             p = os.path.join(self.folder, name)
             if not os.path.isfile(p):
                 continue
@@ -253,7 +281,8 @@ class WatchFolder:
     def start(self):
         import threading
         os.makedirs(self.folder, exist_ok=True)
-        self.scan_once()  # baseline
+        self.scan_once()
+
         def loop():
             while not self._stop:
                 try:
@@ -261,7 +290,9 @@ class WatchFolder:
                 except Exception:
                     pass
                 time.sleep(self.interval)
-        self._thread = threading.Thread(target=loop, daemon=True); self._thread.start()
+
+        self._thread = threading.Thread(target=loop, daemon=True)
+        self._thread.start()
         return self
 
     def stop(self):
@@ -280,7 +311,6 @@ def parse_feed(xml_text: str) -> list:
         return items
 
     def tag(e, name):
-        # namespace-agnostic
         for child in e:
             if child.tag.split("}")[-1].lower() == name:
                 return (child.text or "").strip()
@@ -297,25 +327,31 @@ def parse_feed(xml_text: str) -> list:
                     return href
         return tag(e, "id") or tag(e, "guid")
 
-    # RSS items
     for e in root.iter():
         name = e.tag.split("}")[-1].lower()
         if name == "item":
-            items.append({"title": tag(e, "title"), "link": link_of(e), "id": tag(e, "guid") or link_of(e),
-                          "published": tag(e, "pubdate") or tag(e, "published") or tag(e, "updated")})
-        elif name == "entry":  # Atom
-            items.append({"title": tag(e, "title"), "link": link_of(e), "id": tag(e, "id") or link_of(e),
-                          "published": tag(e, "published") or tag(e, "updated")})
+            items.append({
+                "title": tag(e, "title"), "link": link_of(e),
+                "id": tag(e, "guid") or link_of(e),
+                "published": tag(e, "pubdate") or tag(e, "published") or tag(e, "updated"),
+            })
+        elif name == "entry":
+            items.append({
+                "title": tag(e, "title"), "link": link_of(e),
+                "id": tag(e, "id") or link_of(e),
+                "published": tag(e, "published") or tag(e, "updated"),
+            })
     return items
 
 
 def fetch_feed(url: str, timeout: int = 30) -> list:
-    with urlopen(Request(url, headers={"User-Agent": "OpenDL"}), timeout=timeout) as r:
+    with urlopen_safe(Request(url, headers={"User-Agent": "OpenDL"}), timeout=timeout) as r:
         return parse_feed(r.read().decode("utf-8", "replace"))
 
 
 class RssScheduler:
     """Track seen feed item ids; `new_items(url)` returns only new ones."""
+
     def __init__(self):
         self.seen: dict = {}
 
@@ -323,9 +359,9 @@ class RssScheduler:
         items = fetch_feed(url)
         key = url
         prev = set(self.seen.get(key, []))
-        cur = [it.get("id") or it.get("link") for it in items]
+        cur = [it.get("id") or it.get("link") for it in items if (it.get("id") or it.get("link"))]
         new = [it for it in items if (it.get("id") or it.get("link")) not in prev]
-        self.seen[key] = list(set(prev) | set(cur))
+        self.seen[key] = list(prev | set(cur))
         return new
 
 
@@ -363,17 +399,21 @@ def category_rule(category: str) -> dict:
 # ---------------- remote connect ----------------
 
 def connect_info(host: str, token: Optional[str] = None) -> dict:
-    """Describe how to connect a client to a remote OpenDL daemon (token + http; user tunnels e.g. SSH)."""
+    """Describe how to connect a client to a remote OpenDL daemon."""
     host = host if host.startswith("http") else f"http://{host}"
-    return {"base_url": host.rstrip("/"), "mcp_url": host.rstrip("/") + "/mcp", "token": token,
-            "headers": {"Authorization": f"Bearer {token}"} if token else {},
-            "note": "local-only by default; expose only with token + TLS; tunnel SSH if remote"}
+    return {
+        "base_url": host.rstrip("/"),
+        "mcp_url": host.rstrip("/") + "/mcp",
+        "token": token,
+        "headers": {"Authorization": f"Bearer {token}"} if token else {},
+        "note": "local-only by default; expose only with token + TLS; tunnel SSH if remote",
+    }
 
 
 # ---------------- service (start on login) ----------------
 
 def service_plan(name: str = "opendl", root: str = "Downloads", port: int = 8000, token_env: str = "OPENDL_MCP_TOKEN") -> dict:
-    """Return a plan + snippets to install OpenDL MCP/daemon as a user service (not auto-installed)."""
+    """Return a plan + snippets to install OpenDL MCP/daemon as a user service."""
     cmd = f"opendl-mcp --http --port {port} --root {root} --token ${token_env}"
     systemd = f"""[Unit]
 Description=OpenDL MCP download manager
@@ -389,24 +429,28 @@ Environment={token_env}=CHANGE_ME
 WantedBy=default.target
 """
     windows_task = f'schtasks /Create /SC ONLOGON /TN "{name}" /TR "opendl-mcp --http --port {port} --root {root}" /F'
-    return {"name": name, "command": cmd, "systemd_user_unit": systemd,
-            "windows_scheduled_task": windows_task,
-            "note": "review token + paths; never commit secrets; `opendl service` prints snippets, does not auto-install"}
+    return {
+        "name": name, "command": cmd, "systemd_user_unit": systemd,
+        "windows_scheduled_task": windows_task,
+        "note": "review token + paths; never commit secrets; `opendl service` prints snippets, does not auto-install",
+    }
 
 
 class DomainRateLimiter:
     """Per-domain + global token-bucket rate limiting."""
-    def __init__(self, default: int = 0):
+
+    def __init__(self, default: int = 0, per_domain: Optional[dict] = None):
         from .ratelimit import RateLimiter
-        self.default = default
-        self.rates: dict = {}
+        self.default = max(0, int(default))
+        self.rates: dict = {k.lower(): max(0, int(v)) for k, v in (per_domain or {}).items()}
         self.limiters: dict = {}
         self._RateLimiter = RateLimiter
 
     def set(self, domain: str, rate: int):
-        self.rates[domain.lower()] = max(0, int(rate))
-        if domain.lower() in self.limiters:
-            self.limiters[domain.lower()].set_rate(rate)
+        d = domain.lower()
+        self.rates[d] = max(0, int(rate))
+        if d in self.limiters:
+            self.limiters[d].set_rate(rate)
 
     def _limiter_for(self, host: str):
         host = host.lower()
@@ -414,6 +458,6 @@ class DomainRateLimiter:
             self.limiters[host] = self._RateLimiter(self.rates.get(host, self.default))
         return self.limiters[host]
 
-    def acquire(self, url: str, n: int):
+    def acquire(self, url: str, n: int, *, stop_event=None, pause_event=None) -> bool:
         host = urlparse(url).hostname or ""
-        self._limiter_for(host).acquire(n)
+        return self._limiter_for(host).acquire(n, stop_event=stop_event, pause_event=pause_event)

@@ -1,7 +1,7 @@
-﻿# OpenDL + MCP — Plan (humans AND agents)
+# OpenDL + MCP — Plan (humans AND agents)
 
 > **Goal:** turn OpenDL into a **download manager for humans and AI agents**. Humans keep CLI + TUI + daemon; **agents connect over MCP (Model Context Protocol)** and can add/download/manage downloads. 
-> Status: **implemented** (`opendl.mcp_server`, `opendl.mcp_safety`, `opendl-mcp`, 21 tools + resources + prompts, stdio + http + token, safety). Core `opendl` + **82 tests** green. `service`+`connect` implemented. (P9 Rust / P10 from-scratch BT remain out-of-scope; see `FEATURES_PLAN.md`.)
+> Status: **implemented** (`opendl.mcp_server`, `opendl.mcp_safety`, `opendl-mcp`, 21 tools + 8 resources + 4 prompts, stdio + http + token, safety). Core `opendl` + **121 tests** green. `service`+`connect` implemented. (P9 Rust / P10 from-scratch BT remain out-of-scope; see `FEATURES_PLAN.md`.)
 
 ---
 
@@ -51,9 +51,9 @@ Honest residual gaps from my previous scoring (**not** implemented; candidates t
 **Model Context Protocol (MCP)**: standard way for AI agents/apps to discover + call **tools**, read **resources**, use **prompts**, from a server. 
 
 **OpenDL MCP server exposes:**
-- **Tools** (actions): `opendl_add`, `opendl_fetch`, `opendl_ls`, `opendl_status`, `opendl_pause`, `opendl_resume`, `opendl_cancel`, `opendl_refresh`, `opendl_rm`, `opendl_limit`, `opendl_wait`, `opendl_queue_add`, `opendl_queue_ls`, `opendl_schedule_add`, `opendl_schedule_ls`, `opendl_schedule_rm`, `opendl_events`, `opendl_config`, `opendl_checksum`, `opendl_fetch_video` (yt-dlp), `opendl_fetch_torrent` (aria2). 
+- **Tools** (21 actions): `opendl_add`, `opendl_fetch`, `opendl_ls`, `opendl_status`, `opendl_pause`, `opendl_resume`, `opendl_cancel`, `opendl_refresh`, `opendl_rm`, `opendl_limit`, `opendl_wait`, `opendl_queue_add`, `opendl_queue_ls`, `opendl_schedule_add`, `opendl_schedule_ls`, `opendl_schedule_rm`, `opendl_events`, `opendl_config`, `opendl_checksum`, `opendl_stats`, `opendl_version` (supporting `backend="ytdlp"` and `"aria2"`). 
 - **Resources** (read-only data): `opendl://config`, `opendl://jobs`, `opendl://jobs/{id}`, `opendl://queues`, `opendl://schedules`, `opendl://events`, `opendl://version`, `opendl://jobs/{id}/file` (**confined**; only completed files inside allowed roots; no arbitrary local read). 
-- **Prompts**: `download`, `download-and-summarize`, `batch-download`, `download-then-extract`, `check-download`. 
+- **Prompts**: `download`, `download-and-summarize`, `batch-download`, `check-download`. 
 
 **Transports:**
 - **stdio** (default; local agent spawns `opendl-mcp`; `command` + `args`; no network). 
@@ -183,7 +183,7 @@ P0 recap+plan → P1 `mcp_server` skeleton + 1 tool → P2 full tools → P3 res
 - Remote http transport needs token + local-only + TLS + not exposed publicly. 
 - "for agents" doesn't mean agents can read arbitrary local files; only confined download artifacts.
 
-**Implemented.** `opendl/mcp_server.py`, `mcp_safety.py`, `opendl-mcp`, `opendl mcp`, `[mcp]`, `MCP_PLAN.md`, `tests/test_mcp.py`, **82 tests**. (Project at `C:\Users\ASUS\Desktop\DanielEmpire\OpenDL`.)
+**Implemented.** `opendl/mcp_server.py`, `mcp_safety.py`, `opendl-mcp`, `opendl mcp`, `[mcp]`, `MCP_PLAN.md`, `tests/test_mcp.py`, **110 tests** (post-audit). (Project at `C:\Users\ASUS\Desktop\DanielEmpire\OpenDL`.)
 
 
 

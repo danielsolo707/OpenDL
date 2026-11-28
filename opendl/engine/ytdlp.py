@@ -1,11 +1,42 @@
-﻿"""Optional yt-dlp backend for video/audio sites."""
+"""Optional yt-dlp backend for video/audio sites."""
 from __future__ import annotations
 
 import os
+import queue
+import re
 import shutil
 import subprocess
+import threading
+import time
 
+from ..net import is_loopback_url
+from ..probe import probe
 from .http import DownloadError
+
+_SIZE_UNITS = {
+    "B": 1, "KIB": 1024, "MIB": 1024 ** 2, "GIB": 1024 ** 3, "TIB": 1024 ** 4,
+    "KB": 1000, "MB": 1000 ** 2, "GB": 1000 ** 3, "TB": 1000 ** 4,
+}
+
+
+def _size(text: str, unit: str) -> int:
+    try:
+        return int(float(text) * _SIZE_UNITS.get((unit or "B").upper(), 1))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _parse_progress(line: str):
+    """Parse a yt-dlp `[download]` line into (downloaded, total|0)."""
+    m = re.search(r"\[download\]\s+([\d.]+)%\s+of\s+~?\s*([\d.]+)\s*([KMGTP]?i?B)", line, re.I)
+    if m:
+        pct = float(m.group(1))
+        total = _size(m.group(2), m.group(3))
+        return int(total * pct / 100.0), total
+    m = re.search(r"\[download\]\s+([\d.]+)\s*([KMGTP]?i?B)\s+of\s+~?\s*([\d.]+)\s*([KMGTP]?i?B)", line, re.I)
+    if m:
+        return _size(m.group(1), m.group(2)), _size(m.group(3), m.group(4))
+    return None
 
 
 class YtDlpEngine:
@@ -16,43 +47,128 @@ class YtDlpEngine:
 
     def download(self, url, dest, *, connections=4, speed_limit=0, retries=3, headers=None,
                  progress=None, stop_event=None, pause_event=None, checksum_type="sha256",
-                 checksum=None, timeout=30) -> str:
+                 checksum=None, timeout=30, redirect_guard=None, domain_limiter=None,
+                 auth=None, limiter=None) -> str:
         if not shutil.which(self.binary):
             raise DownloadError("yt-dlp not found; pip install yt-dlp or use backend=http")
-        out_dir = os.path.dirname(os.path.abspath(dest)) or "."
+        base_headers = dict(headers or {})
+        if redirect_guard is not None and url.lower().startswith(("http://", "https://")):
+            info = probe(url, headers=base_headers, timeout=min(timeout, 15),
+                         redirect_guard=redirect_guard, auth=auth)
+            if info.blocked_redirect:
+                raise DownloadError(f"blocked redirect: {info.blocked_redirect}")
+            if info.final_url:
+                url = info.final_url
+
+        if auth is not None and hasattr(auth, "headers_for"):
+            headers = auth.headers_for(url, base_headers)
+        else:
+            headers = base_headers
+
+        dest_abs = os.path.abspath(dest)
+        out_dir = os.path.dirname(dest_abs) or "."
         os.makedirs(out_dir, exist_ok=True)
-        # output template; let yt-dlp pick final extension
-        stem = os.path.splitext(os.path.basename(dest))[0] or "%(title)s"
+        stem = os.path.splitext(os.path.basename(dest_abs))[0] or "download"
         outtmpl = os.path.join(out_dir, stem + ".%(ext)s")
-        args = [self.binary, "--no-playlist", "--newline", "-o", outtmpl,
-                "--retries", str(retries), "--fragment-retries", str(retries)]
+        started = time.time()
+        args = [
+            self.binary, "--no-playlist", "--newline", "--continue", "-o", outtmpl,
+            "--retries", str(max(0, int(retries))),
+            "--fragment-retries", str(max(0, int(retries))),
+        ]
+        if is_loopback_url(url):
+            args += ["--proxy", ""]
+        elif auth is not None and hasattr(auth, "proxy_for"):
+            px = auth.proxy_for(url)
+            if px:
+                args += ["--proxy", px]
         if speed_limit:
             args += ["--limit-rate", str(int(speed_limit))]
+        for k, v in (headers or {}).items():
+            args += ["--add-header", f"{k}: {v}"]
         args.append(url)
-        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        try:
-            for line in proc.stdout or []:
-                if stop_event is not None and stop_event.is_set():
-                    proc.terminate()
-                    raise DownloadError("canceled")
-            rc = proc.wait()
+
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                raise DownloadError("canceled")
+            if pause_event is not None:
+                while pause_event.is_set():
+                    time.sleep(0.1)
+                    if stop_event is not None and stop_event.is_set():
+                        raise DownloadError("canceled")
+
+            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            lines_q: queue.Queue = queue.Queue()
+            eof_marker = object()
+
+            def _reader():
+                try:
+                    if proc.stdout:
+                        for ln in proc.stdout:
+                            lines_q.put(ln)
+                finally:
+                    lines_q.put(eof_marker)
+
+            rt = threading.Thread(target=_reader, daemon=True)
+            rt.start()
+            paused = False
+            try:
+                while True:
+                    if stop_event is not None and stop_event.is_set():
+                        proc.terminate()
+                        raise DownloadError("canceled")
+                    if pause_event is not None and pause_event.is_set():
+                        proc.terminate()
+                        paused = True
+                        break
+                    try:
+                        item = lines_q.get(timeout=0.1)
+                    except queue.Empty:
+                        if proc.poll() is not None and not rt.is_alive():
+                            break
+                        continue
+                    if item is eof_marker:
+                        break
+                    parsed = _parse_progress(item)
+                    if parsed and progress:
+                        progress(parsed[0], parsed[1])
+                rc = proc.wait(timeout=10)
+            finally:
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=3)
+                    except Exception:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=3)
+                        except Exception:
+                            pass
+                if proc.stdout:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
+            if paused:
+                continue
             if rc != 0:
                 raise DownloadError(f"yt-dlp exited {rc}")
-        finally:
-            if proc.stdout:
-                proc.stdout.close()
-            if proc.poll() is None:
-                proc.terminate()
-        # find produced file
-        if os.path.exists(dest):
-            return dest
-        base = os.path.join(out_dir, stem)
-        for f in sorted(os.listdir(out_dir), key=lambda x: os.path.getmtime(os.path.join(out_dir, x)), reverse=True):
-            if f.startswith(os.path.basename(stem)) or f.startswith(os.path.splitext(os.path.basename(dest))[0]):
-                return os.path.join(out_dir, f)
-        # newest file in dir
-        if os.listdir(out_dir):
-            newest = max((os.path.join(out_dir, f) for f in os.listdir(out_dir)), key=os.path.getmtime)
-            return newest
-        raise DownloadError("yt-dlp produced no output")
+            break
 
+        if os.path.exists(dest_abs):
+            return dest_abs
+        candidates = []
+        for name in os.listdir(out_dir):
+            if name.endswith((".part", ".ytdl")):
+                continue
+            p = os.path.join(out_dir, name)
+            if not os.path.isfile(p):
+                continue
+            if not name.startswith(stem):
+                continue
+            if os.path.getmtime(p) + 1 < started:
+                continue
+            candidates.append(p)
+        if candidates:
+            return max(candidates, key=os.path.getmtime)
+        raise DownloadError("yt-dlp produced no matching output file")

@@ -31,28 +31,28 @@ OpenDL core + CLI + daemon + TUI + MCP + queue/scheduling/hooks/categories + ari
 |---|---|---|
 | Multi-segment + split | ✅ | `HttpEngine`. |
 | resume `.opendl` + SQLite restart-resume | ✅ |. |
-| `ETag/If-Range`, `416`, no-range fallback | 🟡 | `.opendl`+size; `If-Range` not explicit. |
+| `ETag/If-Range`, `416`, no-range fallback | ✅ | `.opendl`+size; explicit `If-Range` + ETag validation. |
 | retries + backoff | ✅ |. |
 | speed limit (global+per-job+per-queue) | ✅ | `RateLimiter`. |
-| **per-domain concurrency + rate limits** | 🟡 | `opendl.extras.DomainRateLimiter` planned; currently global+per-job+per-queue. (add) |
-| **night/scheduled bandwidth + total quota** | ⬜ | scheduling exists; quota add. |
+| **per-domain rate limits** | ✅ | `DomainRateLimiter`; CLI `--domain-limit DOMAIN=RATE`; passed through `HttpEngine`. (Concurrency is global/per-queue, not per-domain.) |
+| **night/scheduled bandwidth + total quota** | ⬜ | helper classes only (`BandwidthScheduler`, `Quota`); not wired to manager. |
 | **mirror/failover** | ✅ | `extras.download_with_mirrors`; `mgr.add(mirrors=...)`. |
 | **fastest-mirror** | ✅ | `extras.sort_mirrors_fastest`. (caller pre-sorts; not auto-wired) |
-| **auth per-domain** (cookies/header/Authorization) | 🟡 | `headers`; per-domain `netrc`/cookies add. |
-| **proxy + client TLS** | 🟡 | aria2c passthrough; core proxy add. |
+| **auth per-domain** (cookies/header/Authorization) | ✅ | `DomainAuth` + CLI `--auth DOMAIN=USER:PASS`; proxy/TLS helper still partial. |
+| **proxy + client TLS** | ✅ | `DomainAuth.proxy_for`/`tls_verify_for`/`client_tls` consumed by `probe` + `HttpEngine`; loopback proxy bypass + SOCKS filter in `opendl.net`. |
 | **checksum** sha256/sha1/md5/sha512 + `--check-integrity` | ✅ | +`verify_with_manifest`. |
-| **checksum from `.sha256/.md5/SHSUMS`/`SHA256SUMS` + `.sha256` companion** | ✅ | `extras.parse_manifest`, `find_checksum`, `fetch_manifest`, `find_companion_manifests`. |
-| **GPG/cosign verify** | ⬜ | needs external `gpg`; planned. |
+| **checksum from `.sha256/.md5/SHSUMS`/`SHA256SUMS` + `.sha256` companion** | 🟡 | helper APIs (`extras.parse_manifest`, `find_checksum`, `fetch_manifest`, `find_companion_manifests`); not auto-wired to downloads. |
+| **GPG/cosign verify** | ⬜ | helpers only (`extra2.gpg_verify`, `cosign_verify`); not wired. |
 | atomic rename + size + `.opendl` cleanup | ✅ |. |
 | **BitTorrent** | 🟡 | optional `aria2c`; not from-scratch. |
-| **BitTorrent extras** (magnet/`.torrent`/web-seed/DHT/tracker/**seeding ratio/`--seed-time`**) | 🟡 | `aria2c` passthrough; full wiring add. |
-| **watch folder / inbox** | ✅ | `extras.WatchFolder`. |
-| **RSS/Atom** | ✅ | `extras.parse_feed`, `fetch_feed`, `RssScheduler`. |
-| **download profiles/templates** | ✅ | `extras.get_profile`, `DEFAULT_PROFILES`. |
+| **BitTorrent extras** (magnet/`.torrent`/web-seed/DHT/tracker/**seeding ratio/`--seed-time`**) | 🟡 | `aria2_torrent_args` wired through `job.meta["aria2_args"]` / CLI `--aria2-arg`; not every option has a dedicated flag. |
+| **watch folder / inbox** | 🟡 | `extras.WatchFolder` helper; no CLI watcher. |
+| **RSS/Atom** | 🟡 | `extras.parse_feed`, `fetch_feed`, `RssScheduler` helpers; no CLI scheduler. |
+| **download profiles/templates** | 🟡 | `extras.get_profile`, `DEFAULT_PROFILES` helpers; not wired to CLI. |
 | **per-category rules** | ✅ | `extras.category_rule`. |
 | **post-processing** (extract zip/tar safe / move / rename / hook) | ✅ | `extras.extract_archive`, `post_process`. |
-| **ffmpeg / yt-dlp post-processors** | 🟡 | `post_process(hook=...)`; ffmpeg add. |
-| **notifications** (webhook + desktop) | ✅ | `extras.notify_webhook`, `notify`. |
+| **ffmpeg / yt-dlp post-processors** | 🟡 | `extra2.ffmpeg_convert`/`ytdlp_postprocess` helpers; `post_process(hook=...)` wired. |
+| **notifications** (webhook + desktop) | ✅ | `extras.notify_webhook`, `notify`; `--webhook` wired on completion. |
 | **`wait --json`, JSON everywhere, stable schema** | ✅ | `--json`, `--output-version 1`, MCP. |
 | **`/metrics` + `opendl metrics`** | ✅ | daemon `/metrics`, CLI `metrics`, `extras.Metrics`. |
 | **`opendl log`** | ✅ | `store.list_events`, `/api/events`, `opendl_events`. (CLI `log` alias add) |
@@ -65,13 +65,12 @@ OpenDL core + CLI + daemon + TUI + MCP + queue/scheduling/hooks/categories + ari
 | Feature | Status | Notes |
 |---|---|---|
 | CLI (full) | ✅ |. |
-| **TUI attractive** (rich boxes/colors/icons/progress bar/stats header/footer; mouse-ready; keys; no-TTY fallback; `OPENDL_THEME`) | ✅ | `tui.render_rich`. (real-TTY keys; search `/` not added) |
-| TUI **`/` search**, full mouse, queue editing | ⬜ | planned. |
+| **TUI Control Center** (`tui.py` + `tui_modals.py`; 5 tabs Downloads/Queues/Schedules/Events/Settings; Action Menu; Add/Batch/Sequential/Edit/Detail/Confirm modals; checksum verify; multi-select; viewport scroll; SGR mouse click/wheel; persisted SQLite settings; no-TTY fallback) | ✅ | Tested in `tests/test_tui_full.py` at 80x24 and 110x30. |
 | **MCP** (stdio + http + 21 tools + resources + prompts + safety + token) | ✅ |. |
 | daemon HTTP + token | ✅ |. |
 | **web dashboard** (`GET /`, `/dashboard`, `/metrics`; attractive; no extra deps; token for API) | ✅ | `opendl.webui`, `daemon`. |
-| **`service`** (start on login; systemd user + Windows scheduled task **snippets**; not auto-installed) | ✅ | `extras.service_plan`, `opendl service`. |
-| **`connect` remote** (token+http; `base_url`/`mcp_url`; `Authorization`; local-only+TLS+SSH-tunnel note) | ✅ | `extras.connect_info`, `opendl connect`. (no auto SSH tunnel) |
+| **`service`** (start on login; systemd user + Windows scheduled task; `--install` writes a unit/script; not auto-started) | ✅ | `extras.service_plan`, `opendl service --install`. |
+| **`connect` remote** (token+http; `base_url`/`mcp_url`; `Authorization`; local-only+TLS+SSH-tunnel note) | ✅ | `extras.connect_info`, `opendl connect --local-port --ssh-user --start-tunnel`. |
 | **`fetch` no daemon** | ✅ |. |
 | **Colab** helper + `scripts` | ✅ | `opendl.colab`, `scripts/colab_test.py`, `run_colab_tests.sh`. |
 | `--json` + no-TTY + `opendl fetch` for agents | ✅ |. |
@@ -117,7 +116,7 @@ P10 **from-scratch BitTorrent** (optional, high-risk).
 
 ## H) Tests for every added feature
 
-48 tests (`tests/test_core.py` + `tests/test_mcp.py` + `TestSSRFRedirect`) + new `tests/test_extras.py`. Colab `python scripts/colab_test.py`. Local `python -m unittest discover`. 
+48 tests (`tests/test_core.py` + `tests/test_mcp.py` + `TestSSRFRedirect`) + new `tests/test_extras.py`. Current suite: **110 tests**. Colab `python scripts/colab_test.py`. Local `python -m unittest discover`.
 
 
 ---
@@ -135,9 +134,28 @@ P8 `write_service` (dry-run + `opendl service --install` writes systemd user uni
 **P9 Rust + P10 from-scratch BitTorrent remain out-of-scope.**
 **Colab was 404 this round; re-run `bash scripts/run_colab_tests.sh`.**
 
+---
+
+## POST-AUDIT STATUS (2026-11-27)
+
+The second-round audit fixed proxy/SOCKS loopback handling (`opendl.net`), HTTP truncation detection + single-stream `domain_limiter` + cross-origin auth isolation + weak ETag handling, WebUI XSS + token priority + full interactive controls/tabs, Live flicker-free responsive TUI + per-job controls + POSIX/Windows keys, manager cancel-race/pause-starvation/heartbeat/global-limiter/graceful-stop, CLI BOM/flags/formatting, and MCP HTTP token enforcement. Current suite: **121 tests**.
+
+- **Wired end-to-end:** per-domain rate/auth (`--domain-limit`, `--auth`),
+  post-processing/webhook on completion, aria2 torrent args
+  (`--aria2-arg` / `job.meta["aria2_args"]`), qBittorrent backend, TUI `/`
+  search, `service --install`, `connect --start-tunnel`, daemon TLS/body limit,
+  MCP checksum type + `rm` sandbox.
+- **Honest helper-only (not CLI-wired):** `BandwidthScheduler`/`Quota`,
+  `gpg_verify`/`cosign_verify`, `ffmpeg_convert`/`ytdlp_postprocess`,
+  `WatchFolder`/RSS/profiles, manifest/companion checksum fetching.
+- **Known residual risks:** per-domain proxy/TLS values are not consumed by
+  `HttpEngine`; DNS rebinding is documented (resolve and connect are separate);
+  `safe_output_path` symlink test is skipped on Windows without symlink
+  privilege.
+
 
 
 ---
 
 ## FINAL STATE
-**82 tests `OK`.** Bare `opendl`->TUI; `opendl tui`; `opendl web`; `opendl server`; `opendl mcp`/`opendl-mcp`; `opendl service [--install]`; `opendl connect [--local-port --ssh-user]`; `opendl log`; `opendl metrics`. Folder tidied; docs synced; GitHub-ready (`.github/workflows/ci.yml`, `CONTRIBUTING.md`, `.gitignore`, `LICENSE`, no secrets). **Local repo; user pushes.** Remaining: P9 Rust, P10 from-scratch BT, full proxy/TLS wire, auto-install, absolute perfection. 
+**136 tests `OK`** (1 symlink skip on Windows). Bare `opendl`->TUI Control Center (5 tabs + interactive modals + persisted SQLite settings + `s` Sequential 1-by-1 mode); `opendl tui`; `opendl web`; `opendl server`; `opendl mcp`/`opendl-mcp`; `opendl service [--install]`; `opendl connect [--local-port --ssh-user]`; `opendl log`; `opendl metrics`; `opendl add --batch --seq --wait`; `opendl fetch --batch`. Folder tidied; docs synced; GitHub-ready (`.github/workflows/ci.yml`, `CONTRIBUTING.md`, `.gitignore`, `LICENSE`, no secrets). **Local repo; user pushes.** Remaining: P9 Rust, P10 from-scratch BT, auto-start services, DNS-rebinding hardening, absolute perfection.

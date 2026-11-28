@@ -1,28 +1,76 @@
-﻿"""OpenDL command-line interface."""
+"""OpenDL command-line interface."""
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
+import os
+import secrets
 import sys
+import threading
 from typing import Optional
 
 from . import __version__
 from .core import DownloadManager, aria2c_available, ytdlp_available
-from .model import Queue, Schedule
+from .model import Queue, Schedule, Status
+from .net import format_bytes, format_eta, parse_bytes
 
 OUTPUT_SCHEMA_VERSION = 1
-BACKENDS = ["auto", "http", "native", "aria2", "ytdlp", "yt-dlp"]
+BACKENDS = ["auto", "http", "native", "aria2", "ytdlp", "yt-dlp", "qbittorrent", "qb"]
+
+
+def _resolve_dir(args) -> str:
+    return getattr(args, "output", None) or getattr(args, "download_dir", None) or "."
 
 
 def _mgr(args) -> DownloadManager:
-    return DownloadManager(
-        download_dir=args.output or args.download_dir or ".",
-        db_path=args.db or None,
-        max_concurrent=args.max_concurrent,
-        default_connections=args.connections,
-        backend=args.backend,
-        speed_limit=args.max_download_limit,
-        auto_categorize=not args.no_categorize,
+    max_conc = getattr(args, "max_concurrent", None)
+    conns = getattr(args, "connections", None)
+    backend = getattr(args, "backend", None)
+    raw_lim = getattr(args, "max_download_limit", None)
+    speed_lim = parse_bytes(raw_lim) if raw_lim is not None else None
+    no_cat = getattr(args, "no_categorize", None)
+    auto_cat = (not no_cat) if no_cat else None
+    mgr = DownloadManager(
+        download_dir=_resolve_dir(args),
+        db_path=getattr(args, "db", None) or None,
+        max_concurrent=max_conc,
+        default_connections=conns,
+        backend=backend,
+        speed_limit=speed_lim,
+        auto_categorize=auto_cat,
+    )
+    domain_limits = list(getattr(args, "domain_limit", None) or []) + list(getattr(args, "sub_domain_limit", None) or [])
+    auths = list(getattr(args, "auth", None) or []) + list(getattr(args, "sub_auth", None) or [])
+    if domain_limits:
+        from .extras import DomainRateLimiter
+        limiter = mgr.domain_limiter or DomainRateLimiter()
+        for spec in domain_limits:
+            domain, _, rate = spec.partition("=")
+            if domain and rate:
+                try:
+                    limiter.set(domain, parse_bytes(rate))
+                except ValueError:
+                    pass
+        mgr.domain_limiter = limiter
+    if auths:
+        from .extra2 import DomainAuth
+        auth = mgr.auth or DomainAuth()
+        for spec in auths:
+            domain, _, creds = spec.partition("=")
+            user, sep, password = creds.partition(":")
+            if domain and sep:
+                auth.add_basic(domain, user, password)
+        mgr.auth = auth
+    return mgr
+
+
+def _download_opts(args):
+    """Resolve --checksum/--checksum-type/--retries from global or subcommand flags."""
+    return (
+        getattr(args, "checksum", None),
+        getattr(args, "checksum_type", "sha256"),
+        getattr(args, "retries", 3),
     )
 
 
@@ -41,143 +89,449 @@ def _json(obj, version1=False):
     print(json.dumps(out, ensure_ascii=False, indent=2))
 
 
+def _print_ls(jobs: list) -> None:
+    if sys.stdout.isatty():
+        try:
+            from rich.console import Console
+            from rich.table import Table
+            from rich.text import Text
+            table = Table(header_style="bold cyan", border_style="bright_black", expand=False)
+            table.add_column("ID", style="dim", no_wrap=True)
+            table.add_column("File", max_width=34, overflow="ellipsis")
+            table.add_column("Status", no_wrap=True)
+            table.add_column("Progress", justify="right", no_wrap=True)
+            table.add_column("Speed", justify="right", no_wrap=True)
+            table.add_column("Size", justify="right", no_wrap=True)
+            table.add_column("Info", max_width=32, overflow="ellipsis")
+            colors = {"completed": "green", "active": "cyan", "queued": "yellow",
+                      "paused": "magenta", "failed": "red", "canceled": "grey50"}
+            for j in jobs:
+                st = j["status"]
+                speed = f"{format_bytes(j['speed'])}/s" if j["speed"] else "-"
+                size = format_bytes(j["total"]) if j["total"] else "-"
+                info = j.get("error") or j.get("category") or "-"
+                table.add_row(
+                    j["id"],
+                    j.get("filename") or j.get("url", ""),
+                    Text(st, style=colors.get(st, "white")),
+                    f"{j['progress']:.1f}%",
+                    speed,
+                    size,
+                    info,
+                )
+            Console().print(table)
+            return
+        except Exception:
+            pass
+    print(f"{'ID':<18}{'FILENAME':<28}{'STATUS':<11}{'PROG':>7} {'SPEED':>11} {'SIZE':>10}  INFO")
+    for j in jobs:
+        fn = (j["filename"] or "")[:26]
+        speed = f"{format_bytes(j['speed'])}/s" if j["speed"] else "-"
+        size = format_bytes(j["total"]) if j["total"] else "-"
+        info = (j.get("error") or j.get("category") or "")[:30]
+        print(f"{j['id']:<18}{fn:<28}{j['status']:<11}{j['progress']:>6}% {speed:>11} {size:>10}  {info}")
+
+
+def _tty_progress(stop_ev: threading.Event, mgr: DownloadManager, url_label: str):
+    """Lightweight single-line progress indicator for `opendl fetch` in interactive TTYs."""
+    while not stop_ev.is_set():
+        try:
+            active = [j for j in mgr.list() if j.status == Status.ACTIVE]
+            if active:
+                j = active[-1]
+                pct = f"{j.progress:5.1f}%" if j.total else "..."
+                spd = f"{format_bytes(j.speed)}/s" if j.speed else "-"
+                eta = format_eta((j.total - j.downloaded) / j.speed) if (j.total and j.speed > 0) else "-"
+                line = f"\r  ↓ {j.filename or url_label}  {pct}  {format_bytes(j.downloaded)}/{format_bytes(j.total) if j.total else '?'}  {spd}  ETA {eta}   "
+                sys.stderr.write(line[:110])
+                sys.stderr.flush()
+        except Exception:
+            pass
+        stop_ev.wait(0.25)
+    sys.stderr.write("\r" + " " * 112 + "\r")
+    sys.stderr.flush()
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="opendl", description="OpenDL unified terminal download manager")
     p.add_argument("--version", action="store_true", help="print version and exit")
     p.add_argument("--output", "-o", default=None, help="download directory")
     p.add_argument("--download-dir", default=None)
     p.add_argument("--db", default=None, help="SQLite db path (default: <output>/opendl.db)")
-    p.add_argument("--max-concurrent", type=int, default=4)
-    p.add_argument("--connections", type=int, default=4, help="max connections per server")
-    p.add_argument("--max-download-limit", type=int, default=0, help="global speed limit bytes/sec")
-    p.add_argument("--backend", default="auto", choices=BACKENDS)
-    p.add_argument("--no-categorize", action="store_true", help="disable auto file categorization")
+    p.add_argument("--max-concurrent", type=int, default=argparse.SUPPRESS,
+                   help="max concurrent active jobs (default: preserved in DB or 4)")
+    p.add_argument("--connections", type=int, default=argparse.SUPPRESS, help="max connections per server (default: saved or 4)")
+    p.add_argument("--max-download-limit", default=argparse.SUPPRESS, help="global speed limit e.g. 500K, 2M, 0")
+    p.add_argument("--backend", default=argparse.SUPPRESS, choices=BACKENDS)
+    p.add_argument("--no-categorize", action="store_true", default=argparse.SUPPRESS, help="disable auto file categorization")
+    p.add_argument("--domain-limit", action="append", default=[], metavar="DOMAIN=RATE",
+                   help="per-domain speed limit in bytes/sec (repeatable)")
+    p.add_argument("--auth", action="append", default=[], metavar="DOMAIN=USER:PASS",
+                   help="per-domain HTTP basic auth (repeatable)")
+    p.add_argument("--retries", type=int, default=argparse.SUPPRESS,
+                   help="retry count for add/fetch (default: 3)")
+    p.add_argument("--checksum", default=argparse.SUPPRESS,
+                   help="expected checksum for add/fetch")
+    p.add_argument("--checksum-type", default=argparse.SUPPRESS,
+                   choices=["sha256", "sha1", "md5", "sha512"],
+                   help="checksum algorithm (default: sha256)")
     sub = p.add_subparsers(dest="command")
 
     def common(sp):
         sp.add_argument("--output-version", type=int, default=0)
         sp.add_argument("--json", action="store_true")
 
+    def add_mgr_overrides(sp):
+        sp.add_argument("--output", "-o", default=argparse.SUPPRESS, help="download directory")
+        sp.add_argument("--db", default=argparse.SUPPRESS, help="SQLite db path")
+        sp.add_argument("--max-concurrent", type=int, default=argparse.SUPPRESS)
+        sp.add_argument("--connections", type=int, default=argparse.SUPPRESS)
+        sp.add_argument("--max-download-limit", default=argparse.SUPPRESS)
+        sp.add_argument("--backend", default=argparse.SUPPRESS, choices=BACKENDS)
+        sp.add_argument("--no-categorize", action="store_true", default=argparse.SUPPRESS)
+        sp.add_argument("--domain-limit", dest="sub_domain_limit", action="append", default=argparse.SUPPRESS)
+        sp.add_argument("--auth", dest="sub_auth", action="append", default=argparse.SUPPRESS)
+
+    def add_post_opts(sp):
+        sp.add_argument("--extract", action="store_true", help="extract the archive after download")
+        sp.add_argument("--move-to", default=None, help="move the finished file to this directory")
+        sp.add_argument("--rename-to", default=None, help="rename the finished file (filename only)")
+        sp.add_argument("--post-hook", default=None, help="shell command to run after download (OPENDL_FILE is set)")
+        sp.add_argument("--webhook", default=None, help="POST a JSON completion notification to this URL")
+
     a = sub.add_parser("add", aliases=["get"], help="add URL(s) to the queue")
     a.add_argument("urls", nargs="*")
     a.add_argument("--batch", "-b")
     a.add_argument("--confirm", action="store_true")
+    a.add_argument("--wait", action="store_true", help="start manager and wait until added jobs complete")
+    a.add_argument("--sequential", "--seq", action="store_true", help="download added jobs one by one (concurrency=1)")
     a.add_argument("--queue", default="default")
     a.add_argument("--priority", type=int, default=0)
-    a.add_argument("--checksum")
-    a.add_argument("--checksum-type", default="sha256", choices=["sha256", "sha1", "md5", "sha512"])
-    a.add_argument("--retries", type=int, default=3)
+    a.add_argument("--checksum", default=argparse.SUPPRESS)
+    a.add_argument("--checksum-type", default=argparse.SUPPRESS, choices=["sha256", "sha1", "md5", "sha512"])
+    a.add_argument("--retries", type=int, default=argparse.SUPPRESS)
     a.add_argument("--category", default=None)
+    a.add_argument("--aria2-arg", action="append", default=[], metavar="ARG",
+                   help="extra aria2c argument for torrents (repeatable)")
+    add_post_opts(a)
+    add_mgr_overrides(a)
     common(a)
 
     ls = sub.add_parser("ls", help="list downloads")
     ls.add_argument("--status", default=None)
     ls.add_argument("--queue", default=None)
+    add_mgr_overrides(ls)
     common(ls)
 
     for name in ("pause", "resume", "cancel"):
-        sp = sub.add_parser(name); sp.add_argument("ids", nargs="*"); common(sp)
-    w = sub.add_parser("wait"); w.add_argument("ids", nargs="*"); common(w)
+        sp = sub.add_parser(name)
+        sp.add_argument("ids", nargs="*")
+        add_mgr_overrides(sp)
+        common(sp)
+    w = sub.add_parser("wait")
+    w.add_argument("ids", nargs="*")
+    add_mgr_overrides(w)
+    common(w)
 
-    rm = sub.add_parser("rm"); rm.add_argument("ids", nargs="+"); rm.add_argument("--purge", action="store_true"); common(rm)
+    rm = sub.add_parser("rm")
+    rm.add_argument("ids", nargs="+")
+    rm.add_argument("--purge", action="store_true")
+    add_mgr_overrides(rm)
+    common(rm)
 
-    lim = sub.add_parser("limit"); lim.add_argument("id"); lim.add_argument("bytes_per_sec", type=int); common(lim)
-    rf = sub.add_parser("refresh"); rf.add_argument("id"); rf.add_argument("url", nargs="?", default=None); common(rf)
+    lim = sub.add_parser("limit")
+    lim.add_argument("id")
+    lim.add_argument("bytes_per_sec", help="bytes/sec or human value like 500K, 2M, 0")
+    add_mgr_overrides(lim)
+    common(lim)
 
-    f = sub.add_parser("fetch", help="download now without persistent queue")
-    f.add_argument("urls", nargs="+")
-    f.add_argument("--checksum"); f.add_argument("--checksum-type", default="sha256")
+    rf = sub.add_parser("refresh")
+    rf.add_argument("id")
+    rf.add_argument("url", nargs="?", default=None)
+    add_mgr_overrides(rf)
+    common(rf)
+
+    f = sub.add_parser("fetch", help="download now (also records the job)")
+    f.add_argument("urls", nargs="*")
+    f.add_argument("--batch", "-b", help="read URLs one per line from file (sequentially)")
+    f.add_argument("--checksum", default=argparse.SUPPRESS)
+    f.add_argument("--checksum-type", default=argparse.SUPPRESS, choices=["sha256", "sha1", "md5", "sha512"])
+    a_f_ret = f.add_argument("--retries", type=int, default=argparse.SUPPRESS)
+    _ = a_f_ret
+    f.add_argument("--category", default=None)
+    f.add_argument("--aria2-arg", action="append", default=[], metavar="ARG",
+                   help="extra aria2c argument for torrents (repeatable)")
+    add_post_opts(f)
+    add_mgr_overrides(f)
     common(f)
 
     srv = sub.add_parser("server", help="run headless daemon")
-    web = sub.add_parser("web", help="run daemon + web dashboard"); web.add_argument("--port", type=int, default=1700); web.add_argument("--host", default="127.0.0.1"); web.add_argument("--token", default=None)
+    web = sub.add_parser("web", help="run daemon + web dashboard")
+    for _p in (web, srv):
+        _p.add_argument("--port", type=int, default=1700)
+        _p.add_argument("--host", default="127.0.0.1")
+        _p.add_argument("--token", default=None)
+        _p.add_argument("--cert", default=None, help="TLS certificate file (enables HTTPS)")
+        _p.add_argument("--key", default=None, help="TLS private key file")
+        add_mgr_overrides(_p)
     srv.add_argument("action", nargs="?", default="start", choices=["start", "status", "stop"])
-    srv.add_argument("--port", type=int, default=1700)
-    srv.add_argument("--host", default="127.0.0.1")
-    srv.add_argument("--token", default=None)
     srv.add_argument("urls", nargs="*")
 
-    q = sub.add_parser("queue"); qsub = q.add_subparsers(dest="qaction")
-    qa = qsub.add_parser("add"); qa.add_argument("name"); qa.add_argument("--concurrency", type=int, default=4); qa.add_argument("--speed-limit", type=int, default=0)
-    qsub.add_parser("ls")
+    q = sub.add_parser("queue")
+    add_mgr_overrides(q)
+    qsub = q.add_subparsers(dest="qaction")
+    qa = qsub.add_parser("add")
+    qa.add_argument("name")
+    qa.add_argument("--concurrency", type=int, default=4)
+    qa.add_argument("--speed-limit", type=int, default=0)
+    add_mgr_overrides(qa)
+    qls = qsub.add_parser("ls")
+    add_mgr_overrides(qls)
 
-    sch = sub.add_parser("schedule"); ssub = sch.add_subparsers(dest="saction")
+    sch = sub.add_parser("schedule")
+    add_mgr_overrides(sch)
+    ssub = sch.add_subparsers(dest="saction")
     sa = ssub.add_parser("add")
     sa.add_argument("--kind", default="at", choices=["at", "daily", "weekly", "interval"])
-    sa.add_argument("--at", default=None); sa.add_argument("--interval", type=int, default=0)
-    sa.add_argument("--target", default="default"); sa.add_argument("--url", default=None)
-    sa.add_argument("--queue", default="default"); sa.add_argument("--start", default=None); sa.add_argument("--stop", default=None); sa.add_argument("--days", default=None)
-    ssub.add_parser("ls"); sd = ssub.add_parser("rm"); sd.add_argument("id")
+    sa.add_argument("--at", default=None)
+    sa.add_argument("--interval", type=int, default=0)
+    sa.add_argument("--target", default="default")
+    sa.add_argument("--url", default=None)
+    sa.add_argument("--queue", default="default")
+    sa.add_argument("--start", default=None)
+    sa.add_argument("--stop", default=None)
+    sa.add_argument("--days", default=None)
+    sa.add_argument("--tz", default="local", help="IANA timezone (default: local)")
+    add_mgr_overrides(sa)
+    sls = ssub.add_parser("ls")
+    add_mgr_overrides(sls)
+    sd = ssub.add_parser("rm")
+    sd.add_argument("id")
+    add_mgr_overrides(sd)
 
-    mcp = sub.add_parser("mcp", help="run OpenDL MCP server (stdio or --http)"); mcp.add_argument("rest", nargs=argparse.REMAINDER)
-    svc = sub.add_parser("service", help="print user-service snippets (not auto-installed)"); svc.add_argument("--name", default="opendl"); svc.add_argument("--root", default="Downloads"); svc.add_argument("--port", type=int, default=8000); svc.add_argument("--install", action="store_true", help="write systemd user unit (not auto-start)"); svc.add_argument("--dest-dir", default=None); svc.add_argument("--token", default="CHANGE_ME")
-    conn = sub.add_parser("connect", help="connect to a remote OpenDL daemon/MCP (token + http; tunnel SSH)"); conn.add_argument("host"); conn.add_argument("--token", default=None); conn.add_argument("--local-port", type=int, default=None); conn.add_argument("--ssh-user", default=None); conn.add_argument("--ssh-port", type=int, default=22)
-    sub.add_parser("metrics", help="render Prometheus-style metrics")
-    logp = sub.add_parser("log", help="recent events"); logp.add_argument("-n", type=int, default=20); logp.add_argument("--json", action="store_true")
-    sub.add_parser("config"); sub.add_parser("token"); sub.add_parser("status"); sub.add_parser("version")
-    tui = sub.add_parser("tui"); tui.add_argument("--interval", type=float, default=1.0); tui.add_argument("--host", default=None, help="connect TUI to a running `opendl web`/`opendl server` daemon (same live backend)"); tui.add_argument("--token", default=None)
+    mcp = sub.add_parser("mcp", help="run OpenDL MCP server (stdio or --http)")
+    mcp.add_argument("rest", nargs=argparse.REMAINDER)
+
+    svc = sub.add_parser("service", help="print user-service snippets (not auto-installed)")
+    svc.add_argument("--name", default="opendl")
+    svc.add_argument("--root", default="Downloads")
+    svc.add_argument("--port", type=int, default=8000)
+    svc.add_argument("--install", action="store_true", help="write systemd user unit / Windows script (not auto-start)")
+    svc.add_argument("--dest-dir", default=None)
+    svc.add_argument("--token", default="CHANGE_ME")
+
+    conn = sub.add_parser("connect", help="connect to a remote OpenDL daemon/MCP (token + http; tunnel SSH)")
+    conn.add_argument("host")
+    conn.add_argument("--token", default=None)
+    conn.add_argument("--local-port", type=int, default=None)
+    conn.add_argument("--ssh-user", default=None)
+    conn.add_argument("--ssh-port", type=int, default=22)
+    conn.add_argument("--start-tunnel", action="store_true", help="start the SSH tunnel in the background")
+
+    metp = sub.add_parser("metrics", help="render Prometheus-style metrics")
+    add_mgr_overrides(metp)
+    logp = sub.add_parser("log", help="recent events")
+    logp.add_argument("-n", type=int, default=20)
+    logp.add_argument("--json", action="store_true")
+    add_mgr_overrides(logp)
+    cfgp = sub.add_parser("config")
+    add_mgr_overrides(cfgp)
+    tokp = sub.add_parser("token", help="show active daemon token file or generate a new token")
+    tokp.add_argument("--new", action="store_true", help="always print a newly generated token")
+    add_mgr_overrides(tokp)
+    stp = sub.add_parser("status")
+    add_mgr_overrides(stp)
+    tui = sub.add_parser("tui")
+    tui.add_argument("--interval", type=float, default=1.0)
+    tui.add_argument("--host", default=None, help="connect TUI to a running `opendl web`/`opendl server` daemon")
+    tui.add_argument("--token", default=None)
+    add_mgr_overrides(tui)
+    sub.add_parser("version")
     return p
+
+
+def _collect_meta(args) -> dict:
+    post = {}
+    if getattr(args, "extract", False):
+        post["extract"] = True
+    if getattr(args, "move_to", None):
+        post["move_to"] = args.move_to
+    if getattr(args, "rename_to", None):
+        post["rename_to"] = args.rename_to
+    if getattr(args, "post_hook", None):
+        post["hook"] = args.post_hook
+    meta: dict = {}
+    if post:
+        meta["post_process"] = post
+    if getattr(args, "webhook", None):
+        meta["webhook"] = args.webhook
+    if getattr(args, "aria2_arg", None):
+        meta["aria2_args"] = list(args.aria2_arg)
+    return meta
 
 
 def main(argv: Optional[list] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.version or args.command == "version":
-        print(f"opendl {__version__}"); return 0
+        print(f"opendl {__version__}")
+        return 0
     if args.command is None:
-        # bare `opendl` opens the attractive TUI (like Surge); `opendl --help` still prints help
         from .tui import run_tui
-        mgr = _mgr(args); mgr.start()
+        mgr = _mgr(args)
+        mgr.start()
         try:
             run_tui(mgr)
         finally:
-            mgr.stop(); mgr.store.close()
+            mgr.stop()
+            mgr.store.close()
         return 0
 
-    if args.command == "mcp":
+    cmd = args.command
+    if cmd == "mcp":
         from .mcp_server import main as mcp_main
         return mcp_main(args.rest)
+
+    # Utility commands that do NOT need to touch/create opendl.db.
+    if cmd == "token":
+        tok_path = os.path.join(os.path.abspath(_resolve_dir(args)), "opendl.token")
+        if not getattr(args, "new", False) and os.path.exists(tok_path):
+            with open(tok_path, encoding="utf-8") as f:
+                val = f.read().strip()
+            if val:
+                print(val)
+                return 0
+        print(secrets.token_hex(18))
+        return 0
+
+    if cmd == "service":
+        from .extra2 import write_service
+        _json(write_service(
+            name=args.name, root=args.root, port=args.port,
+            dest_dir=args.dest_dir, token=args.token, dry_run=not args.install,
+        ))
+        return 0
+
+    if cmd == "connect":
+        from .extra2 import connect_remote
+        info = connect_remote(
+            args.host, token=args.token, local_port=args.local_port,
+            ssh_user=args.ssh_user, ssh_port=args.ssh_port,
+        )
+        if args.local_port and args.start_tunnel and info.get("tunnel_command"):
+            import shlex
+            import subprocess
+            try:
+                argv_cmd = shlex.split(info["tunnel_command"], posix=(os.name != "nt"))
+                proc = subprocess.Popen(argv_cmd)
+                info["tunnel_pid"] = proc.pid
+            except Exception as e:  # noqa
+                info["tunnel_error"] = str(e)
+        _json(info)
+        return 0
+
+    if cmd == "tui" and args.host:
+        from .remote import RemoteMgr
+        from .tui import run_tui
+        tok = args.token
+        if not tok:
+            tok_path = os.path.join(os.path.abspath(_resolve_dir(args)), "opendl.token")
+            if os.path.exists(tok_path):
+                with open(tok_path, encoding="utf-8") as f:
+                    tok = f.read().strip() or None
+        run_tui(RemoteMgr(args.host, token=tok), interval=args.interval)
+        return 0
+
+    if cmd == "server" and args.action == "stop":
+        from .remote import RemoteMgr
+        tok = args.token
+        if not tok:
+            tok_path = os.path.join(os.path.abspath(_resolve_dir(args)), "opendl.token")
+            if os.path.exists(tok_path):
+                with open(tok_path, encoding="utf-8") as f:
+                    tok = f.read().strip() or None
+        scheme = "https" if args.cert else "http"
+        try:
+            r = RemoteMgr(f"{scheme}://{args.host}:{args.port}", token=tok)
+            res = r._post("/api/stop", {})
+            print("stopped" if res.get("ok") else json.dumps(res))
+            return 0
+        except Exception as e:
+            print(f"could not stop daemon: {e}", file=sys.stderr)
+            return 1
+
     mgr = _mgr(args)
-    cmd = args.command
     try:
         if cmd in ("add", "get"):
-            urls = list(args.urls) + (_read_batch(args.batch) if args.batch else [])
+            batch_urls = []
+            if args.batch:
+                try:
+                    batch_urls = _read_batch(args.batch)
+                except OSError as e:
+                    print(f"error reading batch file {args.batch!r}: {e}", file=sys.stderr)
+                    return 2
+            urls = list(args.urls) + batch_urls
             seen, ordered = set(), []
             for u in urls:
                 if u not in seen:
-                    seen.add(u); ordered.append(u)
+                    seen.add(u)
+                    ordered.append(u)
             if not ordered:
-                print("no URLs provided", file=sys.stderr); return 2
-            if args.confirm and args.batch and not args.json:
+                print("no URLs provided", file=sys.stderr)
+                return 2
+            if args.confirm and not (args.json or args.output_version == 1):
                 print("About to queue:", file=sys.stderr)
                 for u in ordered:
                     print("  " + u, file=sys.stderr)
+                try:
+                    answer = input("Continue? [y/N] ").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    answer = ""
+                if answer not in ("y", "yes"):
+                    print("aborted", file=sys.stderr)
+                    return 1
             items = []
+            added_ids = []
+            meta = _collect_meta(args)
+            checksum, checksum_type, retries = _download_opts(args)
+            if getattr(args, "sequential", False):
+                mgr.set_max_concurrent(1)
             for i, u in enumerate(ordered, 1):
-                job = mgr.add(u, queue=args.queue, priority=args.priority, checksum=args.checksum,
-                              checksum_type=args.checksum_type, retries=args.retries, category=args.category,
-                              dest_dir=args.output, connections=args.connections,
-                              speed_limit=args.max_download_limit, backend=args.backend)
+                job = mgr.add(
+                    u, queue=args.queue, priority=args.priority, checksum=checksum,
+                    checksum_type=checksum_type, retries=retries, category=args.category,
+                    dest_dir=getattr(args, "output", None), connections=mgr.default_connections,
+                    speed_limit=mgr.speed_limit, backend=mgr.backend,
+                    meta=meta or None,
+                )
+                added_ids.append(job.id)
                 items.append({"input_index": i, "status": "queued", "id": job.id, "filename": job.filename})
                 if not (args.json or args.output_version == 1):
                     print(f'Input {i}: queued "{job.id}" {job.filename}')
+            ok_wait = True
+            if getattr(args, "wait", False) and added_ids:
+                mgr.start()
+                ok_wait = mgr.wait(added_ids)
+                mgr.stop()
             if args.json or args.output_version == 1:
                 _json(items, version1=args.output_version == 1)
-            return 0
+            return 0 if ok_wait else 1
 
         if cmd == "ls":
             jobs = [j.to_dict() for j in mgr.list(status=args.status, queue=args.queue)]
             if args.json or args.output_version == 1:
-                _json(jobs, version1=args.output_version == 1); return 0
-            print(f"{'ID':<18}{'FILENAME':<28}{'STATUS':<11}{'PROG':>7} {'SPEED':>12} {'SIZE':>12}")
-            for j in jobs:
-                fn = (j["filename"] or "")[:26]
-                speed = f"{j['speed']/1e6:.2f}M" if j["speed"] else "-"
-                print(f"{j['id']:<18}{fn:<28}{j['status']:<11}{j['progress']:>6}% {speed:>12} {j['total'] if j['total'] else '-':>12}")
+                _json(jobs, version1=args.output_version == 1)
+                return 0
+            _print_ls(jobs)
             return 0
 
         if cmd in ("pause", "resume", "cancel"):
             fn = {"pause": mgr.pause, "resume": mgr.resume, "cancel": mgr.cancel}[cmd]
-            ids = args.ids or [j.id for j in mgr.list()]
+            allowed = {
+                "pause": (Status.QUEUED, Status.ACTIVE),
+                "resume": (Status.PAUSED, Status.FAILED, Status.CANCELED),
+                "cancel": (Status.QUEUED, Status.ACTIVE, Status.PAUSED),
+            }[cmd]
+            ids = args.ids or [j.id for j in mgr.list() if j.status in allowed]
             results = {i: fn(i) for i in ids}
             if args.json or args.output_version == 1:
                 _json(results, version1=args.output_version == 1)
@@ -187,7 +541,9 @@ def main(argv: Optional[list] = None) -> int:
             return 0
 
         if cmd == "wait":
-            mgr.start(); ok = mgr.wait(args.ids or None); mgr.stop()
+            mgr.start()
+            ok = mgr.wait(args.ids or None)
+            mgr.stop()
             if args.json or args.output_version == 1:
                 _json({"ok": ok}, version1=args.output_version == 1)
             return 0 if ok else 1
@@ -202,27 +558,81 @@ def main(argv: Optional[list] = None) -> int:
             return 0
 
         if cmd == "limit":
-            ok = mgr.set_limit(args.id, args.bytes_per_sec); print("ok" if ok else "not found"); return 0 if ok else 1
+            ok = mgr.set_limit(args.id, parse_bytes(args.bytes_per_sec))
+            print("ok" if ok else "not found")
+            return 0 if ok else 1
+
         if cmd == "refresh":
-            ok = mgr.refresh(args.id, args.url); print("ok" if ok else "not found"); return 0 if ok else 1
+            ok = mgr.refresh(args.id, args.url)
+            print("ok" if ok else "not found")
+            return 0 if ok else 1
 
         if cmd == "fetch":
-            results = []
-            for u in args.urls:
+            batch_urls = []
+            if getattr(args, "batch", None):
                 try:
-                    dest = mgr.fetch(u, checksum=args.checksum, checksum_type=args.checksum_type)
+                    batch_urls = _read_batch(args.batch)
+                except OSError as e:
+                    print(f"error reading batch file {args.batch!r}: {e}", file=sys.stderr)
+                    return 2
+            ordered = []
+            seen_u = set()
+            for u in list(args.urls) + batch_urls:
+                if u not in seen_u:
+                    seen_u.add(u)
+                    ordered.append(u)
+            if not ordered:
+                print("no URLs provided", file=sys.stderr)
+                return 2
+            results = []
+            checksum, checksum_type, retries = _download_opts(args)
+            meta = _collect_meta(args)
+            show_prog = sys.stderr.isatty() and not (args.json or args.output_version == 1)
+            for u in ordered:
+                stop_ev = threading.Event()
+                prog_t = None
+                if show_prog:
+                    prog_t = threading.Thread(target=_tty_progress, args=(stop_ev, mgr, u), daemon=True)
+                    prog_t.start()
+                try:
+                    dest = mgr.fetch(
+                        u,
+                        dest_dir=getattr(args, "output", None),
+                        checksum=checksum,
+                        checksum_type=checksum_type,
+                        retries=retries,
+                        connections=mgr.default_connections,
+                        speed_limit=mgr.speed_limit,
+                        backend=mgr.backend,
+                        category=args.category,
+                        meta=meta or None,
+                    )
                     results.append({"url": u, "ok": True, "dest": dest})
                     if not (args.json or args.output_version == 1):
+                        stop_ev.set()
+                        if prog_t:
+                            prog_t.join(timeout=1)
                         print(dest)
                 except Exception as e:  # noqa
-                    results.append({"url": u, "ok": False, "error": str(e)}); print(f"error: {e}", file=sys.stderr)
+                    stop_ev.set()
+                    if prog_t:
+                        prog_t.join(timeout=1)
+                    results.append({"url": u, "ok": False, "error": str(e)})
+                    print(f"error: {e}", file=sys.stderr)
+                finally:
+                    stop_ev.set()
+                    if prog_t:
+                        prog_t.join(timeout=1)
             if args.json or args.output_version == 1:
                 _json(results, version1=args.output_version == 1)
             return 0 if all(r["ok"] for r in results) else 1
 
         if cmd == "web":
             from . import daemon
-            mgr.start(); daemon.serve(mgr, host=args.host, port=args.port, token=args.token); return 0
+            mgr.start()
+            daemon.serve(mgr, host=args.host, port=args.port, token=args.token,
+                         certfile=args.cert, keyfile=args.key)
+            return 0
 
         if cmd == "server":
             from . import daemon
@@ -230,11 +640,10 @@ def main(argv: Optional[list] = None) -> int:
                 mgr.start()
                 for u in args.urls:
                     mgr.add(u)
-                daemon.serve(mgr, host=args.host, port=args.port, token=args.token)
+                daemon.serve(mgr, host=args.host, port=args.port, token=args.token,
+                             certfile=args.cert, keyfile=args.key)
             elif args.action == "status":
                 print(json.dumps(mgr.stats(), indent=2))
-            elif args.action == "stop":
-                print("stop a running server with Ctrl-C/SIGTERM or POST /api/stop", file=sys.stderr)
             return 0
 
         if cmd == "queue":
@@ -248,25 +657,35 @@ def main(argv: Optional[list] = None) -> int:
 
         if cmd == "schedule":
             if args.saction == "add":
-                days = [int(x) for x in args.days.split(",")] if args.days else []
-                s = Schedule(target=args.target, kind=args.kind, at=args.at, interval_seconds=args.interval,
-                             days=days, start=args.start, stop=args.stop, queue=args.queue, url=args.url)
-                mgr.add_schedule(s); print(f"schedule {s.id} added"); return 0
+                days = []
+                if args.days:
+                    try:
+                        days = [int(x.strip()) for x in args.days.split(",") if x.strip()]
+                        if any(d < 0 or d > 6 for d in days):
+                            raise ValueError("days must be 0..6 (Mon..Sun)")
+                    except ValueError as e:
+                        print(f"invalid --days: {e}", file=sys.stderr)
+                        return 2
+                s = Schedule(
+                    target=args.target, kind=args.kind, at=args.at,
+                    interval_seconds=args.interval, days=days,
+                    start=args.start, stop=args.stop, tz=args.tz,
+                    queue=args.queue, url=args.url,
+                )
+                mgr.add_schedule(s)
+                print(f"schedule {s.id} added")
+                return 0
             if args.saction == "ls":
                 for s in mgr.list_schedules():
                     print(json.dumps(s.to_dict(), ensure_ascii=False))
                 return 0
             if args.saction == "rm":
-                mgr.remove_schedule(args.id); print("removed"); return 0
+                mgr.remove_schedule(args.id)
+                print("removed")
+                return 0
+            for s in mgr.list_schedules():
+                print(json.dumps(s.to_dict(), ensure_ascii=False))
             return 0
-
-        if cmd == "service":
-            from .extras import service_plan
-            _json(service_plan(name=args.name, root=args.root, port=args.port)); return 0
-
-        if cmd == "connect":
-            from .extras import connect_info
-            _json(connect_info(args.host, args.token)); return 0
 
         if cmd == "log":
             events = mgr.store.list_events(max(1, args.n))
@@ -274,26 +693,48 @@ def main(argv: Optional[list] = None) -> int:
                 _json(events)
             else:
                 for e in events:
-                    print(f"{e.get('time',''):<12} {e.get('type',''):<18} job={e.get('job_id') or '-':<16} queue={e.get('queue') or '-'}")
+                    ts = e.get("time")
+                    ts_str = (
+                        datetime.datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d %H:%M:%S")
+                        if isinstance(ts, (int, float)) else str(ts or "")
+                    )
+                    detail = ""
+                    try:
+                        d = json.loads(e.get("data") or "{}")
+                        if isinstance(d, dict) and d.get("error"):
+                            detail = f"  err={str(d['error'])[:50]}"
+                    except Exception:
+                        pass
+                    print(f"{ts_str:<20} {e.get('type',''):<18} job={e.get('job_id') or '-':<16} queue={e.get('queue') or '-'}{detail}")
             return 0
 
         if cmd == "metrics":
             s = mgr.stats()
-            print(f"opendl_total {s['total']}\nopendl_active {s['active']}\nopendl_queued {s['queued']}\n"
-                  f"opendl_completed {s['completed']}\nopendl_failed {s['failed']}\nopendl_canceled {s['canceled']}\n"
-                  f"opendl_downloading_bytes_per_second {s['downloading_bytes_per_sec']}"); return 0
-
-        if cmd == "config":
-            _json({"download_dir": mgr.download_dir, "db": mgr.db_path, "max_concurrent": mgr.max_concurrent,
-                   "default_connections": mgr.default_connections, "backend": mgr.backend, "speed_limit": mgr.speed_limit,
-                   "auto_categorize": mgr.auto_categorize, "aria2c_available": aria2c_available(),
-                   "ytdlp_available": ytdlp_available(), "version": __version__, "output_schema": OUTPUT_SCHEMA_VERSION})
+            print(
+                f"opendl_total {s['total']}\n"
+                f"opendl_active {s['active']}\n"
+                f"opendl_queued {s['queued']}\n"
+                f"opendl_paused {s.get('paused', 0)}\n"
+                f"opendl_completed {s['completed']}\n"
+                f"opendl_failed {s['failed']}\n"
+                f"opendl_canceled {s['canceled']}\n"
+                f"opendl_downloading_bytes_per_second {s['downloading_bytes_per_sec']}"
+            )
             return 0
 
-        if cmd == "token":
-            import secrets; print(secrets.token_hex(18)); return 0
+        if cmd == "config":
+            _json({
+                "download_dir": mgr.download_dir, "db": mgr.db_path, "max_concurrent": mgr.max_concurrent,
+                "default_connections": mgr.default_connections, "backend": mgr.backend, "speed_limit": mgr.speed_limit,
+                "auto_categorize": mgr.auto_categorize, "aria2c_available": aria2c_available(),
+                "ytdlp_available": ytdlp_available(), "version": __version__, "output_schema": OUTPUT_SCHEMA_VERSION,
+            })
+            return 0
+
         if cmd == "status":
-            _json(mgr.stats()); return 0
+            _json(mgr.stats())
+            return 0
+
         if cmd == "tui":
             from .tui import run_tui
             mgr.start()
@@ -303,13 +744,11 @@ def main(argv: Optional[list] = None) -> int:
                 mgr.stop()
             return 0
 
-        build_parser().print_help(); return 0
+        build_parser().print_help()
+        return 0
     finally:
         mgr.store.close()
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
-
-

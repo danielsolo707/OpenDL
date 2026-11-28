@@ -81,10 +81,14 @@ class TestFfmpeg(unittest.TestCase):
 
 class TestServiceConnect(unittest.TestCase):
     def test_write_service_dry_and_install(self):
+        import shutil
         d = write_service(name="opendl", root="D", port=9000, dry_run=True); self.assertIn("systemd_user_unit", d)
-        tmp = tempfile.mkdtemp(); inst = write_service(name="opendl", root="D", port=9000, dry_run=False, dest_dir=tmp, token="SECRET123")
-        if os.name != "nt":
-            self.assertIn("written", inst); self.assertTrue(os.path.exists(inst["written"])); self.assertIn("SECRET123", open(inst["written"]).read()); self.assertIn("systemctl", inst["next"])
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        inst = write_service(name="opendl", root="D", port=9000, dry_run=False, dest_dir=tmp, token="SECRET123")
+        self.assertIn("written", inst); self.assertTrue(os.path.exists(inst["written"]))
+        with open(inst["written"], encoding="utf-8") as _f:
+            self.assertIn("SECRET123", _f.read())
 
     def test_ssh_tunnel_and_connect_remote(self):
         cmd = ssh_tunnel_command(18000, "example.com", remote_port=8000, ssh_user="me", key="/k")
@@ -95,15 +99,18 @@ class TestServiceConnect(unittest.TestCase):
 
 class TestTuiSearch(unittest.TestCase):
     def test_search_jobs(self):
-        import tempfile as _t
+        import shutil
         from opendl.core import DownloadManager
+        from opendl.model import Job, Status
         from opendl.tui import search_jobs
-        d = _t.mkdtemp(); m = DownloadManager(download_dir=d, db_path=os.path.join(d, "t.db"))
-        m.store.close()
-        # build minimal mgr-like
-        class M:
-            def list(self): return []
-        self.assertEqual(search_jobs(M(), "x"), [])
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        m = DownloadManager(download_dir=d, db_path=os.path.join(d, "t.db"))
+        self.addCleanup(m.store.close)
+        m.store.upsert_job(Job(url="http://example.com/alpha.zip", filename="alpha.zip", status=Status.COMPLETED))
+        m.store.upsert_job(Job(url="http://example.com/beta.iso", filename="beta.iso", status=Status.QUEUED))
+        self.assertEqual(len(search_jobs(m, "alpha")), 1)
+        self.assertEqual(search_jobs(m, "gamma"), [])
 
 
 if __name__ == "__main__":

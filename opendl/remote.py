@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Optional
 
 from .model import Status
+from .net import urlopen_safe
 
 
 class _RemoteStore:
@@ -32,6 +34,7 @@ class _RemoteStore:
 
 class _JobView:
     """Wrap a job dict to look like `Job` for TUI."""
+
     def __init__(self, d: dict):
         self._d = d
         self.id = d.get("id", "")
@@ -47,6 +50,14 @@ class _JobView:
         self.downloaded = d.get("downloaded", 0)
         self.speed = d.get("speed", 0.0)
         self.progress = d.get("progress", 0.0)
+        self.connections = d.get("connections", 4)
+        self.speed_limit = d.get("speed_limit", 0)
+        self.retries = d.get("retries", 3)
+        self.checksum_type = d.get("checksum_type", "sha256")
+        self.checksum = d.get("checksum")
+        self.created = d.get("created", 0.0)
+        self.started = d.get("started")
+        self.finished = d.get("finished")
         self.category = d.get("category")
         self.error = d.get("error")
         self.meta = d.get("meta", {})
@@ -70,10 +81,23 @@ class RemoteMgr:
         headers = {"Content-Type": "application/json"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
-        req = urllib.request.Request(url, data=body, headers=headers, method=method or ("POST" if data is not None else "GET"))
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            raw = resp.read().decode()
-            return json.loads(raw) if raw.strip().startswith(("{", "[")) else {"ok": True}
+        req = urllib.request.Request(
+            url, data=body, headers=headers,
+            method=method or ("POST" if data is not None else "GET"),
+        )
+        try:
+            with urlopen_safe(req, timeout=15) as resp:
+                raw = resp.read().decode()
+                return json.loads(raw) if raw.strip().startswith(("{", "[")) else {"ok": True}
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode(errors="replace")[:500]
+            except Exception:
+                pass
+            raise RuntimeError(f"OpenDL daemon HTTP {e.code} for {path}: {detail or e.reason}") from e
+        except urllib.error.URLError as e:
+            raise RuntimeError(f"cannot reach OpenDL daemon at {self.base_url}: {e.reason}") from e
 
     def _get(self, path: str) -> dict:
         return self._req(path, method="GET")
@@ -83,7 +107,13 @@ class RemoteMgr:
 
     # ---- reads ----
     def list(self, status: Optional[str] = None, queue: Optional[str] = None) -> list:
-        jobs = self._get("/api/ls").get("data", [])
+        qs = []
+        if status:
+            qs.append("status=" + urllib.parse.quote(status))
+        if queue:
+            qs.append("queue=" + urllib.parse.quote(queue))
+        path = "/api/ls" + (("?" + "&".join(qs)) if qs else "")
+        jobs = self._get(path).get("data", [])
         out = [_JobView(j) for j in jobs]
         if status:
             out = [j for j in out if j.status.value == status]
@@ -92,7 +122,10 @@ class RemoteMgr:
         return out
 
     def stats(self) -> dict:
-        return self._get("/api/status").get("data", {})
+        data = self._get("/api/status").get("data", {})
+        if isinstance(data, dict) and data.get("max_concurrent"):
+            self.max_concurrent = int(data["max_concurrent"])
+        return data
 
     def get(self, job_id: str):
         for j in self.list():
@@ -122,20 +155,88 @@ class RemoteMgr:
     def cancel(self, job_id: str) -> bool:
         return bool(self._post("/api/cancel", {"id": job_id}).get("ok"))
 
+    def pause_all(self) -> int:
+        return int(self._post("/api/pause_all", {}).get("count", 0))
+
+    def resume_all(self) -> int:
+        return int(self._post("/api/resume_all", {}).get("count", 0))
+
+    def cancel_all(self) -> int:
+        return int(self._post("/api/cancel_all", {}).get("count", 0))
+
     def remove(self, job_id: str, purge: bool = False) -> bool:
         return bool(self._post("/api/rm", {"id": job_id, "purge": purge}).get("ok"))
 
     def set_limit(self, job_id: str, bytes_per_sec: int) -> bool:
         return bool(self._post("/api/limit", {"id": job_id, "bytes_per_sec": int(bytes_per_sec)}).get("ok"))
 
+    def set_concurrency(self, value: int) -> int:
+        r = self._post("/api/concurrency", {"value": int(value)})
+        if r.get("ok"):
+            self.max_concurrent = int(r.get("max_concurrent", value))
+        return self.max_concurrent
+
+    def set_max_concurrent(self, value: int) -> int:
+        return self.set_concurrency(value)
+
     def refresh(self, job_id: str, url: Optional[str] = None) -> bool:
         return bool(self._post("/api/refresh", {"id": job_id, "url": url}).get("ok"))
 
     def add_queue(self, q) -> None:
-        self._post("/api/queue_add", {"name": getattr(q, "name", q), "concurrency": getattr(q, "concurrency", 4)})
+        self._post("/api/queue_add", {
+            "name": getattr(q, "name", q),
+            "concurrency": getattr(q, "concurrency", 4),
+            "priority": getattr(q, "priority", 0),
+            "speed_limit": getattr(q, "speed_limit", 0),
+            "default_dir": getattr(q, "default_dir", None),
+            "on_success": getattr(q, "on_success", None),
+            "on_stop": getattr(q, "on_stop", None),
+        })
+
+    def remove_queue(self, name: str) -> bool:
+        return bool(self._post("/api/queue_rm", {"name": name}).get("ok"))
 
     def add_schedule(self, s) -> None:
         self._post("/api/schedule", s.to_dict() if hasattr(s, "to_dict") else s)
+
+    def toggle_schedule(self, sid: str, enabled: Optional[bool] = None) -> Optional[bool]:
+        r = self._post("/api/schedule_toggle", {"id": sid, "enabled": enabled})
+        return r.get("enabled") if r.get("ok") else None
+
+    def remove_schedule(self, sid: str) -> bool:
+        return bool(self._post("/api/schedule_rm", {"id": sid}).get("ok"))
+
+    def get_config(self) -> dict:
+        cfg = self._get("/api/config").get("data", {})
+        if isinstance(cfg, dict) and cfg.get("max_concurrent"):
+            self.max_concurrent = int(cfg["max_concurrent"])
+        return cfg
+
+    def update_config(self, **kw) -> dict:
+        r = self._post("/api/config", {k: v for k, v in kw.items() if v is not None})
+        cfg = r.get("data", {})
+        if isinstance(cfg, dict) and cfg.get("max_concurrent"):
+            self.max_concurrent = int(cfg["max_concurrent"])
+        return cfg
+
+    def set_global_speed_limit(self, bytes_per_sec: int, **_kw) -> int:
+        cfg = self.update_config(speed_limit=max(0, int(bytes_per_sec)))
+        return int(cfg.get("speed_limit", bytes_per_sec))
+
+    def update_job(self, job_id: str, **kw) -> bool:
+        return bool(self._post("/api/job_edit", {"id": job_id, **kw}).get("ok"))
+
+    def verify_job_checksum(self, job_id: str, checksum_type: Optional[str] = None) -> dict:
+        return self._post("/api/checksum", {"id": job_id, "checksum_type": checksum_type})
+
+    def set_domain_limit(self, domain: str, rate: int) -> dict:
+        return self._post("/api/domain_limit", {"domain": domain, "rate": int(rate)}).get("data", {})
+
+    def set_domain_auth(self, domain: str, **kw) -> dict:
+        return self._post("/api/domain_auth", {"domain": domain, **kw}).get("data", {})
+
+    def purge_completed(self, remove_files: bool = False) -> int:
+        return int(self._post("/api/purge_completed", {"remove_files": remove_files}).get("count", 0))
 
     def stop(self):
         pass

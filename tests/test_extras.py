@@ -49,7 +49,8 @@ class TestMirrors(Temp):
         eng = HttpEngine()
         out = download_with_mirrors(eng, [f"http://127.0.0.1:{p1}/f.bin", f"http://127.0.0.1:{p2}/f.bin"], dest, connections=2)
         self.assertTrue(os.path.exists(out)); self.assertEqual(os.path.getsize(out), len(data))
-        self.assertEqual(hashlib.sha256(open(out, "rb").read()).hexdigest(), sha)
+        with open(out, "rb") as _f:
+            self.assertEqual(hashlib.sha256(_f.read()).hexdigest(), sha)
 
     def test_all_mirrors_fail(self):
         www = os.path.join(self.tmp, "empty"); os.makedirs(www)
@@ -159,8 +160,10 @@ class TestWatchFolder(Temp):
     def test_watch_once_and_thread(self):
         got = []
         wf = WatchFolder(self.tmp, on_new=got.append, interval=0.05)
+        _mkfile(os.path.join(self.tmp, "ignore.part"), b"0")
         _mkfile(os.path.join(self.tmp, "a.txt"), b"1")
         new = wf.scan_once(); self.assertEqual(len(new), 1)
+        self.assertTrue(new[0].endswith("a.txt"))
         self.assertEqual(wf.scan_once(), [])  # already seen
         _mkfile(os.path.join(self.tmp, "b.txt"), b"2")
         wf2 = WatchFolder(self.tmp, on_new=got.append, interval=0.05); wf2.start(); import time as _t; _t.sleep(0.25); wf2.stop()
@@ -181,15 +184,15 @@ class TestRss(unittest.TestCase):
         items = parse_feed(self.ATOM); self.assertEqual(len(items), 1); self.assertEqual(items[0]["link"], "http://x/a"); self.assertEqual(items[0]["id"], "a1")
 
     def test_rss_scheduler_new_only(self):
-        class FeedSched(RssScheduler):
-            def __init__(self, seq): super().__init__(); self.seq = seq
-            # override fetch via monkeypatch
-        sched = RssScheduler()
-        # inject by calling parse logic manually
+        from unittest import mock
         first = parse_feed(self.RSS)
-        prev = set(); cur = [it.get("id") or it.get("link") for it in first]
-        new = [it for it in first if (it.get("id") or it.get("link")) not in prev]
-        self.assertEqual(len(new), 2)
+        second = first + [{"title": "Three", "link": "http://x/3", "id": "3", "published": ""}]
+        sched = RssScheduler()
+        with mock.patch("opendl.extras.fetch_feed", side_effect=[first, second]):
+            n1 = sched.new_items("http://feed.example/rss")
+            n2 = sched.new_items("http://feed.example/rss")
+        self.assertEqual(len(n1), 2)
+        self.assertEqual([x["id"] for x in n2], ["3"])
 
 
 class TestProfiles(unittest.TestCase):

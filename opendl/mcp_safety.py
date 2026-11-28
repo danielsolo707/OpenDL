@@ -1,4 +1,12 @@
-﻿"""Safety for agent-controlled inputs: scheme allowlist, SSRF protection, path sandbox, no secrets."""
+"""Safety for agent-controlled inputs: scheme allowlist, SSRF protection, path sandbox, no secrets.
+
+Residual risk (documented, not silently ignored): DNS is resolved here and then
+again by the HTTP client, so a hostile resolver can answer with a public address
+for this check and a private one for the actual connection (DNS rebinding). The
+redirect guard re-validates every hop, which narrows but does not close that
+window. Run the MCP server with `--allowed-roots` + a token and do not expose it
+to untrusted networks.
+"""
 from __future__ import annotations
 
 import ipaddress
@@ -102,12 +110,26 @@ def validate_url(
     return url
 
 
+def _inside(root: str, path: str) -> bool:
+    root_abs = os.path.abspath(root)
+    root_real = os.path.realpath(root_abs)
+    path_real = os.path.realpath(os.path.abspath(path))
+    root_cmp = os.path.normcase(root_real)
+    path_cmp = os.path.normcase(path_real)
+    return path_cmp == root_cmp or path_cmp.startswith(root_cmp + os.sep)
+
+
+def is_inside_root(root: str, path: str) -> bool:
+    """True if `path` is `root` or below it, after resolving symlinks."""
+    return _inside(root, path)
+
+
 def safe_output_path(root: str, name: str) -> str:
     """Confine `name` inside `root`. No traversal, no absolute, no reserved names."""
     root = os.path.abspath(root)
     name = sanitize_filename(name or "download")
     dest = os.path.abspath(os.path.join(root, name))
-    if dest != root and not dest.startswith(root + os.sep):
+    if not _inside(root, dest):
         raise UnsafePath(f"path escapes root: {name}")
     return dest
 
@@ -115,7 +137,7 @@ def safe_output_path(root: str, name: str) -> str:
 def assert_inside_root(root: str, path: str) -> str:
     root = os.path.abspath(root)
     dest = os.path.abspath(path)
-    if dest != root and not dest.startswith(root + os.sep):
+    if not _inside(root, dest):
         raise UnsafePath(f"path outside allowed root: {path}")
     return dest
 
