@@ -62,6 +62,43 @@ def ensure_token(mgr: DownloadManager, token: str | None = None) -> str:
     return token
 
 
+def _job_with_segments(job) -> dict:
+    """Return job dict enriched with real per-segment completion percentages from disk."""
+    d = job.to_dict()
+    conns = max(1, int(d.get("connections") or 1))
+    status = d.get("status")
+    dest = d.get("dest")
+    if status == Status.COMPLETED.value:
+        d["segments"] = [100.0] * conns
+        return d
+    if dest:
+        meta_path = dest + ".opendl"
+        parts_dir = dest + ".opendl-parts"
+        try:
+            if os.path.isfile(meta_path) and os.path.isdir(parts_dir):
+                with open(meta_path, encoding="utf-8") as f:
+                    meta = json.load(f)
+                segs = meta.get("segments")
+                if isinstance(segs, list) and segs:
+                    out = []
+                    for idx, bounds in enumerate(segs):
+                        if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
+                            continue
+                        s, e = int(bounds[0]), int(bounds[1])
+                        want = max(1, e - s + 1)
+                        segfile = os.path.join(parts_dir, f"seg_{idx:06d}")
+                        have = os.path.getsize(segfile) if os.path.isfile(segfile) else 0
+                        out.append(round(min(100.0, have * 100.0 / want), 1))
+                    if out:
+                        d["segments"] = out
+                        return d
+        except Exception:
+            pass
+    pct = round(min(100.0, max(0.0, float(d.get("progress") or 0.0))), 1)
+    d["segments"] = [pct]
+    return d
+
+
 def serve(mgr: DownloadManager, host: str = "127.0.0.1", port: int = 1700,
           token: str | None = None, certfile: str | None = None,
           keyfile: str | None = None):
@@ -188,7 +225,7 @@ def _make_handler(mgr: DownloadManager, token: str):
                     if not j:
                         self._send({"ok": False, "error": "not found"}, 404)
                     else:
-                        self._send({"ok": True, "data": j.to_dict()})
+                        self._send({"ok": True, "data": _job_with_segments(j)})
                 elif path == "/api/status":
                     self._send({"ok": True, "data": mgr.stats()})
                 elif path == "/api/events":
@@ -280,13 +317,19 @@ def _make_handler(mgr: DownloadManager, token: str):
                         raise _BadRequest("id is required")
                     self._send({"ok": mgr.cancel(str(jid))})
                 elif path == "/api/pause_all":
-                    n = sum(1 for j in mgr.list() if j.status in (Status.ACTIVE, Status.QUEUED) and mgr.pause(j.id))
+                    qf = body.get("queue")
+                    jobs = mgr.list(queue=str(qf)) if qf else mgr.list()
+                    n = sum(1 for j in jobs if j.status in (Status.ACTIVE, Status.QUEUED) and mgr.pause(j.id))
                     self._send({"ok": True, "count": n})
                 elif path == "/api/resume_all":
-                    n = sum(1 for j in mgr.list() if j.status in (Status.PAUSED, Status.FAILED, Status.CANCELED) and mgr.resume(j.id))
+                    qf = body.get("queue")
+                    jobs = mgr.list(queue=str(qf)) if qf else mgr.list()
+                    n = sum(1 for j in jobs if j.status in (Status.PAUSED, Status.FAILED, Status.CANCELED) and mgr.resume(j.id))
                     self._send({"ok": True, "count": n})
                 elif path == "/api/cancel_all":
-                    n = sum(1 for j in mgr.list() if j.status in (Status.ACTIVE, Status.QUEUED, Status.PAUSED) and mgr.cancel(j.id))
+                    qf = body.get("queue")
+                    jobs = mgr.list(queue=str(qf)) if qf else mgr.list()
+                    n = sum(1 for j in jobs if j.status in (Status.ACTIVE, Status.QUEUED, Status.PAUSED) and mgr.cancel(j.id))
                     self._send({"ok": True, "count": n})
                 elif path == "/api/rm":
                     jid = body.get("id")

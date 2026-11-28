@@ -163,6 +163,7 @@ def build_mcp(mgr: DownloadManager, token: Optional[str] = None, allowed_roots: 
                 connections=max(1, int(connections)), speed_limit=max(0, int(speed_limit)),
                 checksum=checksum, checksum_type=checksum_type, backend=backend,
                 retries=max(0, int(retries)), schedule_id=schedule_id,
+                meta={"origin": "mcp", "actor": "opendl-mcp"},
             )
             return {"ok": True, "id": job.id, "status": job.status.value, "filename": job.filename,
                     "queue": job.queue, "total": job.total, "protocol": job.protocol}
@@ -188,6 +189,7 @@ def build_mcp(mgr: DownloadManager, token: Optional[str] = None, allowed_roots: 
                 mgr.fetch, u, dest_dir=out_dir, connections=max(1, int(connections)),
                 speed_limit=max(0, int(speed_limit)), checksum=checksum,
                 checksum_type=checksum_type, backend=backend, retries=max(0, int(retries)),
+                meta={"origin": "mcp", "actor": "opendl-mcp"},
             )
             size = os.path.getsize(dest)
             sha = file_checksum(dest, "sha256")
