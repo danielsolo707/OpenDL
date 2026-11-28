@@ -7,8 +7,8 @@ import threading
 import unittest
 
 from opendl.core import DownloadManager
-from opendl.daemon import _make_handler
-from opendl.remote import RemoteMgr
+from opendl.web.daemon import _make_handler
+from opendl.web.remote import RemoteMgr
 from http.server import ThreadingHTTPServer
 
 
@@ -42,7 +42,7 @@ class TestRemote(unittest.TestCase):
         self.assertTrue(r.remove(jid, purge=True))
         self.assertFalse(any(x.id == jid for x in r.list()))
         # Status validation is real: completed jobs cannot be paused/resumed.
-        from opendl.model import Job, Status
+        from opendl.core.model import Job, Status
         done = Job(url="http://127.0.0.1:1/done.bin", dest=os.path.join(self.tmp, "done.bin"),
                    status=Status.COMPLETED)
         self.mgr.store.upsert_job(done)

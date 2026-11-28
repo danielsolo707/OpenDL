@@ -1,6 +1,7 @@
 """In-TUI interactive menus, forms, confirmation dialogs, and detail panels."""
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -26,11 +27,11 @@ def hit_style(style_str: str, hit: tuple):
     return base + Style(meta={"hit": hit})
 
 
-def pill(label: str, hit: tuple, style: str = "bold white on grey23") -> "Text | str":
-    """Build a styled clickable button pill."""
+def pill(label: str, hit: tuple, style: str = "bold #e6edf3") -> "Text | str":
+    """Build a styled clickable span without setting a container Text.style background."""
     if not _HAS_RICH:
         return label
-    return Text(label, style=hit_style(style, hit))
+    return Text.assemble((label, hit_style(style, hit)))
 
 
 def submit_modal_form(modal: ModalState) -> dict:
@@ -71,7 +72,7 @@ class ModalState:
 
 
 def _move_focus(modal: ModalState, delta: int) -> None:
-    if modal.kind == "form" and modal.fields:
+    if modal.kind in ("form", "dir_picker") and modal.fields:
         modal.focus_idx = (modal.focus_idx + delta) % len(modal.fields)
         f = modal.fields[modal.focus_idx]
         modal.cursor_pos = len(str(f.value or "")) if f.kind == "text" else 0
@@ -136,7 +137,15 @@ def handle_modal_key(modal: ModalState, key: str) -> tuple[bool, Optional[str], 
                 return False, btn.get("cmd"), dict(modal.payload)
         return True, None, None
 
-    # ---- form ----
+    # ---- form / dir_picker ----
+    if modal.kind == "dir_picker":
+        if key == "PGUP":
+            modal.payload["browse_idx"] = max(0, int(modal.payload.get("browse_idx", 0)) - 5)
+            return True, None, None
+        if key == "PGDN" and modal.items:
+            modal.payload["browse_idx"] = min(len(modal.items) - 1, int(modal.payload.get("browse_idx", 0)) + 5)
+            return True, None, None
+
     if not modal.fields:
         if key in ("\r", "\n"):
             return False, modal.action_id, dict(modal.payload)
@@ -201,6 +210,48 @@ def _visible_slice(total: int, focus_idx: int, max_rows: Optional[int]) -> tuple
     return start, start + max_rows
 
 
+def _render_form_fields_table(modal: ModalState, accent2: str, max_height: Optional[int], body: list, reserve_rows: int = 9) -> None:
+    tbl = Table(expand=True, show_header=False, box=box.SIMPLE, padding=(0, 1))
+    tbl.add_column("Field", width=22, style="bold", no_wrap=True)
+    tbl.add_column("Value", ratio=1)
+    max_rows = max(4, max_height - reserve_rows) if max_height else None
+    s0, s1 = _visible_slice(len(modal.fields), modal.focus_idx, max_rows)
+    if s0 > 0:
+        body.append(Text(f"↑ {s0} earlier field(s)…", style="dim"))
+    for idx in range(s0, s1):
+        f = modal.fields[idx]
+        active = idx == modal.focus_idx
+        hit_f = ("modal_field", idx)
+        lbl = Text(("▶ " if active else "  ") + f.label, style=hit_style(f"bold {accent2}" if active else "dim", hit_f))
+        if f.kind == "toggle":
+            on_s = ("bold #0d1117 on #3fb950" if f.value else "bold #e6edf3 on #30363d") if active else ("#3fb950" if f.value else "dim")
+            val_txt = pill(" [ON ] " if f.value else " [OFF] ", hit_f, style=on_s)
+        elif f.kind == "cycle":
+            cyc_s = f"bold #0d1117 on {accent2}" if active else accent2
+            val_txt = Text.assemble(
+                (" < ", hit_style(cyc_s, ("modal_field_delta", idx, -1))),
+                (f"{f.value} > ", hit_style(cyc_s, ("modal_field_delta", idx, 1))),
+            )
+        elif f.kind == "readonly":
+            val_txt = Text(str(f.value or "-"), style=hit_style("dim", hit_f))
+        else:
+            raw = str(f.value or "")
+            if active:
+                pos = max(0, min(modal.cursor_pos, len(raw)))
+                val_txt = Text.assemble(
+                    (raw[:pos], hit_style("bold #f0f6fc on #21262d", hit_f)),
+                    ("▌", hit_style(f"bold {accent2} on #21262d", hit_f)),
+                    (raw[pos:] or (f"  ({f.placeholder})" if not raw and f.placeholder else ""),
+                     hit_style("grey54 on #21262d" if not raw else "bold #f0f6fc on #21262d", hit_f)),
+                )
+            else:
+                val_txt = Text.assemble((raw or f.placeholder, hit_style("white" if raw else "dim", hit_f)))
+        tbl.add_row(lbl, val_txt)
+    body.append(tbl)
+    if s1 < len(modal.fields):
+        body.append(Text(f"↓ {len(modal.fields) - s1} more field(s) — Tab/↓ or scroll", style="dim"))
+
+
 def render_modal_rich(
     modal: ModalState,
     theme: str = "magenta",
@@ -223,63 +274,84 @@ def render_modal_rich(
         for idx in range(s0, s1):
             it = modal.items[idx]
             sel = idx == modal.focus_idx
-            base_s = f"bold black on {accent2}" if sel else ""
-            num = Text(str(idx + 1) if idx < 9 else " ", style=hit_style(base_s or "dim", ("modal_menu", idx)))
-            sec = Text(it.get("cat", ""), style=hit_style(base_s or f"bold {theme}", ("modal_menu", idx)))
-            lbl = Text(f"{'▶ ' if sel else '  '}{it['label']}", style=hit_style(base_s or "white", ("modal_menu", idx)))
-            hk = Text(it.get("hint", ""), style=hit_style(base_s or "dim", ("modal_menu", idx)))
+            base_s = f"bold #0d1117 on {accent2}" if sel else ""
+            num = Text.assemble((str(idx + 1) if idx < 9 else " ", hit_style(base_s or "dim", ("modal_menu", idx))))
+            sec = Text.assemble((it.get("cat", ""), hit_style(base_s or f"bold {theme}", ("modal_menu", idx))))
+            lbl = Text.assemble((f"{'> ' if sel else '  '}{it['label']}", hit_style(base_s or "white", ("modal_menu", idx))))
+            hk = Text.assemble((it.get("hint", ""), hit_style(base_s or "dim", ("modal_menu", idx))))
             tbl.add_row(num, sec, lbl, hk)
         body.append(tbl)
         body.append(Text.assemble(
-            ("Click item or ↑↓ Select · Enter Run · 1..9 Quick Pick   ", "dim"),
-            pill("  ✕ Esc Close  ", ("modal_cancel", True), style="bold white on grey23"),
+            ("Click item or Up/Down Select · Enter Run · 1..9 Quick Pick   ", "dim"),
+            pill("  Esc Close  ", ("modal_cancel", True), style="bold #e6edf3 on #30363d"),
+        ))
+
+    elif modal.kind == "dir_picker":
+        presets = modal.payload.get("presets") or []
+        cur_raw = str(modal.fields[0].value or "") if modal.fields else ""
+        try:
+            cur_abs = os.path.normcase(os.path.abspath(os.path.expanduser(cur_raw))) if cur_raw.strip() else ""
+        except Exception:
+            cur_abs = cur_raw
+        p_txt = Text()
+        max_w = max(36, width - 8)
+        cur_w = 0
+        for idx, p in enumerate(presets):
+            lbl = f" {p['label']} "
+            try:
+                is_cur = cur_abs == os.path.normcase(os.path.abspath(p["path"]))
+            except Exception:
+                is_cur = False
+            st = "bold #0d1117 on #3fb950" if is_cur else f"bold #0d1117 on {accent2}"
+            need = len(lbl) + (2 if cur_w > 0 else 0)
+            if cur_w > 0 and cur_w + need > max_w:
+                p_txt.append("\n")
+                cur_w = 0
+            elif cur_w > 0:
+                p_txt.append("  ")
+                cur_w += 2
+            p_txt.append_text(pill(lbl, ("modal_preset", idx), style=st))
+            cur_w += len(lbl)
+        if presets:
+            body.append(Text("Quick Presets (1-click apply):", style="bold dim"))
+            body.append(p_txt)
+
+        _render_form_fields_table(modal, accent2, None, body)
+
+        browse_dir = str(modal.payload.get("browse_dir") or "")
+        body.append(Text(f"Browse Folders ({browse_dir}):", style=f"bold {theme}"))
+        dtbl = Table(expand=True, show_header=False, box=box.SIMPLE, padding=(0, 1))
+        dtbl.add_column("Folder", ratio=1)
+        dtbl.add_column("Action", width=10, justify="right", style="dim")
+        max_dirs = max(3, (max_height - 15) if max_height else 7)
+        bidx = max(0, min(int(modal.payload.get("browse_idx", 0)), max(0, len(modal.items) - 1)))
+        d0, d1 = _visible_slice(len(modal.items), bidx, max_dirs)
+        for idx in range(d0, d1):
+            it = modal.items[idx]
+            hit_d = ("modal_browse_dir", idx)
+            hint = "go up" if it.get("kind") == "up" else "open"
+            dtbl.add_row(
+                Text.assemble((str(it.get("label", "")), hit_style("white", hit_d))),
+                Text.assemble((hint, hit_style("dim", hit_d))),
+            )
+        if not modal.items:
+            dtbl.add_row(Text("(no subfolders)", style="dim"), "")
+        body.append(dtbl)
+        if len(modal.items) > (d1 - d0):
+            body.append(Text(f"Showing {d0 + 1}-{d1} of {len(modal.items)} folders (scroll wheel / PgUp / PgDn)", style="dim"))
+        body.append(Text.assemble(
+            pill("  Save This Folder (Enter)  ", ("modal_submit", True), style="bold #0d1117 on #3fb950"),
+            ("   ", ""),
+            pill("  Cancel (Esc)  ", ("modal_cancel", True), style="bold #e6edf3 on #30363d"),
         ))
 
     elif modal.kind == "form":
-        tbl = Table(expand=True, show_header=False, box=box.SIMPLE, padding=(0, 1))
-        tbl.add_column("Field", width=22, style="bold", no_wrap=True)
-        tbl.add_column("Value", ratio=1)
-        max_rows = max(4, max_height - (10 if modal.subtitle else 9)) if max_height else None
-        s0, s1 = _visible_slice(len(modal.fields), modal.focus_idx, max_rows)
-        if s0 > 0:
-            body.append(Text(f"↑ {s0} earlier field(s)…", style="dim"))
-        for idx in range(s0, s1):
-            f = modal.fields[idx]
-            active = idx == modal.focus_idx
-            hit_f = ("modal_field", idx)
-            lbl = Text(("▶ " if active else "  ") + f.label, style=hit_style(f"bold {accent2}" if active else "dim", hit_f))
-            if f.kind == "toggle":
-                on_s = ("bold black on green" if f.value else "bold white on grey30") if active else ("green" if f.value else "dim")
-                val_txt = Text(" [✓ ON ] " if f.value else " [  OFF] ", style=hit_style(on_s, hit_f))
-            elif f.kind == "cycle":
-                cyc_s = f"bold black on {accent2}" if active else accent2
-                val_txt = Text.assemble(
-                    (" ◀ ", hit_style(cyc_s, ("modal_field_delta", idx, -1))),
-                    (f"{f.value} ▶ ", hit_style(cyc_s, ("modal_field_delta", idx, 1))),
-                )
-            elif f.kind == "readonly":
-                val_txt = Text(str(f.value or "-"), style=hit_style("dim", hit_f))
-            else:
-                raw = str(f.value or "")
-                if active:
-                    pos = max(0, min(modal.cursor_pos, len(raw)))
-                    val_txt = Text.assemble(
-                        (raw[:pos], hit_style("bold white on grey23", hit_f)),
-                        ("▌", hit_style(f"bold {accent2} on grey23", hit_f)),
-                        (raw[pos:] or (f"  ({f.placeholder})" if not raw and f.placeholder else ""),
-                         hit_style("dim on grey23" if not raw else "bold white on grey23", hit_f)),
-                    )
-                else:
-                    val_txt = Text(raw or f.placeholder, style=hit_style("white" if raw else "dim", hit_f))
-            tbl.add_row(lbl, val_txt)
-        body.append(tbl)
-        if s1 < len(modal.fields):
-            body.append(Text(f"↓ {len(modal.fields) - s1} more field(s) — Tab/↓ or scroll", style="dim"))
+        _render_form_fields_table(modal, accent2, max_height, body, reserve_rows=10 if modal.subtitle else 9)
         body.append(Text.assemble(
-            pill("  ✓ Submit (Enter)  ", ("modal_submit", True), style="bold black on green"),
+            pill("  Submit (Enter)  ", ("modal_submit", True), style="bold #0d1117 on #3fb950"),
             ("   ", ""),
-            pill("  ✕ Cancel (Esc)  ", ("modal_cancel", True), style="bold white on grey23"),
-            ("    Click field or Tab/↑↓ · Space/←→ Toggle", "dim"),
+            pill("  Cancel (Esc)  ", ("modal_cancel", True), style="bold #e6edf3 on #30363d"),
+            ("    Click field or Tab/Up/Down · Space Toggle", "dim"),
         ))
 
     elif modal.kind == "confirm":
@@ -288,11 +360,12 @@ def render_modal_rich(
         row = Text("\n")
         for idx, btn in enumerate(modal.items):
             sel = idx == modal.focus_idx
-            s_str = f"bold black on {btn.get('color', accent2)}" if sel else "bold white on grey23"
+            c = btn.get("color", accent2)
+            s_str = ("bold #ffffff on #da3633" if c == "red" else f"bold #0d1117 on {c}") if sel else "bold #e6edf3 on #30363d"
             row.append_text(pill(f"  {btn['label']}  ", ("modal_btn", idx), style=s_str))
             row.append("   ")
         body.append(row)
-        body.append(Text("\nClick button or ←→ Choose · Enter Confirm · Esc Cancel", style="dim"))
+        body.append(Text("\nClick button or Left/Right Choose · Enter Confirm · Esc Cancel", style="dim"))
 
     elif modal.kind == "detail":
         tbl = Table(expand=True, show_header=False, box=box.SIMPLE, padding=(0, 1))
@@ -305,9 +378,9 @@ def render_modal_rich(
         for idx, b in enumerate(modal.items):
             if b.get("hotkey"):
                 lbl = f" [{b['hotkey'].strip() or 'Space'}] {b['label']} "
-                parts.append(pill(lbl, ("modal_detail_btn", b.get("cmd") or "close"), style="bold white on grey23"))
+                parts.append(pill(lbl, ("modal_detail_btn", b.get("cmd") or "close"), style="bold #e6edf3 on #30363d"))
                 parts.append(("  ", ""))
-        parts.append(pill("  ✕ Esc Close  ", ("modal_cancel", True), style="bold black on " + accent2))
+        parts.append(pill("  Esc Close  ", ("modal_cancel", True), style=f"bold #0d1117 on {accent2}"))
         body.append(Text.assemble(*parts))
 
     pad = (1, 2) if (max_height is None or max_height >= 22) else (0, 1)

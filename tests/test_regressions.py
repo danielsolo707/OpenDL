@@ -1,7 +1,4 @@
-"""Regression tests for the bugs fixed in BUG_REPORT.md.
-
-These tests exercise the real paths (manager/engine/CLI/daemon), not only helpers.
-"""
+"""Regression tests covering manager, engine, CLI, daemon, TUI, and safety fixes."""
 from __future__ import annotations
 
 import contextlib
@@ -24,10 +21,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from opendl.core import DownloadManager
 from opendl.engine.http import DownloadError, HttpEngine, file_checksum, validate_checksum_type
-from opendl.model import Job, Schedule, Status
-from opendl.probe import probe
-from opendl.scheduler import should_fire
-from opendl.store import Store
+from opendl.core.model import Job, Schedule, Status
+from opendl.core.probe import probe
+from opendl.core.scheduler import should_fire
+from opendl.core.store import Store
 
 
 def _serve(handler_cls):
@@ -375,7 +372,7 @@ class TestSecurityRegressions(_Temp):
             extract_archive(path, os.path.join(self.tmp, "out"))
 
     def test_safe_output_path_blocks_symlink_escape(self):
-        from opendl.mcp_safety import UnsafePath, safe_output_path
+        from opendl.mcp.safety import UnsafePath, safe_output_path
         root = os.path.join(self.tmp, "root")
         os.makedirs(root)
         outside = os.path.join(self.tmp, "outside.txt")
@@ -391,7 +388,7 @@ class TestSecurityRegressions(_Temp):
 
     def test_daemon_token_query_is_exact(self):
         from http.server import ThreadingHTTPServer
-        from opendl.daemon import _make_handler
+        from opendl.web.daemon import _make_handler
         mgr = DownloadManager(download_dir=os.path.join(self.tmp, "dl"),
                               db_path=os.path.join(self.tmp, "t.db"))
         self.addCleanup(mgr.store.close)
@@ -402,7 +399,7 @@ class TestSecurityRegressions(_Temp):
         port = httpd.server_address[1]
 
         def code(path, headers=None):
-            from opendl.net import urlopen_safe
+            from opendl.core.net import urlopen_safe
             req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers=headers or {})
             try:
                 with urlopen_safe(req, timeout=5) as r:
@@ -486,7 +483,7 @@ class TestCliRegressions(_Temp):
         self.assertIn("-p 2222", payload["tunnel_command"])
 
     def test_unreachable_daemon_error_is_clear(self):
-        from opendl.remote import RemoteMgr
+        from opendl.web.remote import RemoteMgr
         r = RemoteMgr("http://127.0.0.1:1", token="t")
         with self.assertRaises(RuntimeError) as cm:
             r.list()
@@ -539,11 +536,11 @@ class TestTuiRegressions(unittest.TestCase):
 
 
 class TestAuditFixes(_Temp):
-    """Regressions for all bugs identified in OPENDL_AUDIT_REPORT.md."""
+    """Regressions for core networking, daemon, auth, and download integrity fixes."""
 
     def test_proxy_loopback_bypass_and_socks_filtered(self):
         from unittest import mock
-        from opendl.net import safe_proxies_for
+        from opendl.core.net import safe_proxies_for
         fake = {"http": "socks4://127.0.0.1:38691", "https": "socks5://127.0.0.1:38691"}
         with mock.patch("urllib.request.getproxies", return_value=fake):
             self.assertEqual(safe_proxies_for("http://127.0.0.1:1700/api/ls"), {})
@@ -552,7 +549,7 @@ class TestAuditFixes(_Temp):
 
     def test_http_single_stream_detects_truncation_when_probe_unknown(self):
         from unittest import mock
-        from opendl.probe import ProbeInfo
+        from opendl.core.probe import ProbeInfo
         data = b"Z" * 80_000
 
         class H(BaseHTTPRequestHandler):
@@ -605,7 +602,7 @@ class TestAuditFixes(_Temp):
         self.assertEqual(mock_acq[0], len(data))
 
     def test_http_redirect_strips_cross_origin_auth_and_blocks_ssrf(self):
-        from opendl.extra2 import DomainAuth
+        from opendl.extras.integrations import DomainAuth
         auth = DomainAuth()
         auth.add_basic("127.0.0.1", "user", "secret")
         seen_auth = []
@@ -736,9 +733,9 @@ class TestAuditFixes(_Temp):
         self.assertTrue(os.path.exists(got.dest))
 
     def test_daemon_and_webui_security_and_endpoints(self):
-        from opendl.daemon import _make_handler
-        from opendl.net import urlopen_safe
-        from opendl.webui import DASHBOARD_HTML
+        from opendl.web.daemon import _make_handler
+        from opendl.core.net import urlopen_safe
+        from opendl.web.dashboard import DASHBOARD_HTML
         self.assertIn("esc(", DASHBOARD_HTML)
         self.assertIn("qsTok || localStorage.getItem('opendl_token')", DASHBOARD_HTML)
         self.assertIn("concVal", DASHBOARD_HTML)
@@ -794,7 +791,7 @@ class TestAuditFixes(_Temp):
 
         db = os.path.join(self.tmp, "log.db")
         st = Store(db)
-        from opendl.model import Event
+        from opendl.core.model import Event
         st.record_event(Event(type="job.failed", job_id="j1", queue="default", data={"error": "boom"}))
         st.close()
         buf2 = io.StringIO()

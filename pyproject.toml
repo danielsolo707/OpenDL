@@ -34,10 +34,18 @@ dev = ["rich>=13", "yt-dlp>=2024.0.0", "fastmcp>=2", "pytest>=7"]
 
 [project.scripts]
 opendl = "opendl.cli:main"
-opendl-mcp = "opendl.mcp_server:main"
+opendl-mcp = "opendl.mcp.server:main"
 
 [tool.setuptools]
-packages = ["opendl", "opendl.engine"]
+packages = [
+  "opendl",
+  "opendl.core",
+  "opendl.engine",
+  "opendl.tui",
+  "opendl.web",
+  "opendl.mcp",
+  "opendl.extras",
+]
 
 [tool.setuptools.package-data]
 opendl = ["py.typed"]

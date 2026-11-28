@@ -11,8 +11,8 @@ import unittest
 from .rangeserver import start_server
 
 try:
-    from opendl.mcp_server import build_mcp, mcp_available
-    from opendl.mcp_safety import UnsafePath, UnsafeUrl, host_is_blocked, safe_output_path, validate_url, ip_is_blocked
+    from opendl.mcp.server import build_mcp, mcp_available
+    from opendl.mcp.safety import UnsafePath, UnsafeUrl, host_is_blocked, safe_output_path, validate_url, ip_is_blocked
 except Exception:  # noqa
     mcp_available = lambda: False  # noqa
 
@@ -44,13 +44,13 @@ class TestSafety(unittest.TestCase):
         # Do not depend on the runner's DNS: pin the resolved address.
         from unittest import mock
         fake = [(2, 1, 6, "", ("93.184.216.34", 0))]
-        with mock.patch("opendl.mcp_safety.socket.getaddrinfo", return_value=fake):
+        with mock.patch("opendl.mcp.safety.socket.getaddrinfo", return_value=fake):
             self.assertFalse(host_is_blocked("example.com"))
 
     def test_validate_url(self):
         from unittest import mock
         fake = [(2, 1, 6, "", ("93.184.216.34", 0))]
-        with mock.patch("opendl.mcp_safety.socket.getaddrinfo", return_value=fake):
+        with mock.patch("opendl.mcp.safety.socket.getaddrinfo", return_value=fake):
             self.assertEqual(validate_url("https://example.com/f"), "https://example.com/f")
         for bad in ("http://127.0.0.1/x", "http://localhost/x", "http://169.254.169.254/latest", "http://10.0.0.1",
                     "http://[::1]", "http://0.0.0.0", "file:///etc/passwd", "ftp://example.com/x",
@@ -250,7 +250,7 @@ class TestMCP(unittest.TestCase):
 @unittest.skipUnless(mcp_available(), "fastmcp not installed")
 class TestTokenVerifier(unittest.TestCase):
     def test_static_token_verifier(self):
-        from opendl.mcp_server import _make_verifier
+        from opendl.mcp.server import _make_verifier
         v = _make_verifier("secret-token")
         self.assertIsNotNone(v)
         async def run():
@@ -270,7 +270,7 @@ class TestTokenVerifier(unittest.TestCase):
         td = tempfile.mkdtemp(prefix="opendl-mcp-stdio-")
         self.addCleanup(shutil.rmtree, td, ignore_errors=True)
         p = subprocess.Popen(
-            [sys.executable, "-B", "-m", "opendl.mcp_server", "--root", td, "--protocol", "legacy"],
+            [sys.executable, "-B", "-m", "opendl.mcp.server", "--root", td, "--db", os.path.join(td, "mcp.db"), "--protocol", "legacy"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         probe = json.dumps({

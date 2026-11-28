@@ -11,8 +11,8 @@ import urllib.parse
 import urllib.request
 from typing import Optional
 
-from .model import Status
-from .net import urlopen_safe
+from ..core.model import Status
+from ..core.net import urlopen_safe
 
 
 class _RemoteStore:

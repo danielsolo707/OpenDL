@@ -15,7 +15,7 @@ from typing import Callable, Optional
 from urllib.parse import urlparse
 from urllib.request import Request
 
-from .net import urlopen_safe
+from ..core.net import urlopen_safe
 
 _ARCHIVE_SUFFIXES = (".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")
 
@@ -107,7 +107,7 @@ def fetch_manifest(url: str, timeout: int = 30) -> str:
 
 
 def verify_with_manifest(file_path: str, manifest_text: str, checksum_type: str = "sha256") -> bool:
-    from .engine.http import file_checksum
+    from ..engine.http import file_checksum
     want = find_checksum(file_path, manifest_text)
     if not want:
         return False
@@ -440,7 +440,7 @@ class DomainRateLimiter:
     """Per-domain + global token-bucket rate limiting."""
 
     def __init__(self, default: int = 0, per_domain: Optional[dict] = None):
-        from .ratelimit import RateLimiter
+        from ..core.ratelimit import RateLimiter
         self.default = max(0, int(default))
         self.rates: dict = {k.lower(): max(0, int(v)) for k, v in (per_domain or {}).items()}
         self.limiters: dict = {}

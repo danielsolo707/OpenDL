@@ -9,8 +9,8 @@ import subprocess
 import threading
 import time
 
-from ..net import is_loopback_url
-from ..probe import probe
+from ..core.net import is_loopback_url
+from ..core.probe import probe
 from .http import DownloadError
 
 _SIZE_UNITS = {

@@ -10,9 +10,9 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__
-from .core import DownloadManager, aria2c_available, ytdlp_available
-from .model import Queue, Schedule, Status
+from .. import __version__
+from ..core import DownloadManager, aria2c_available, ytdlp_available
+from ..core.model import Queue, Schedule, Status
 
 _TOKEN_FILE = "opendl.token"
 MAX_BODY = 1024 * 1024  # 1 MiB is plenty for JSON commands
@@ -145,7 +145,7 @@ def _make_handler(mgr: DownloadManager, token: str):
             parsed = urlparse(self.path)
             path = parsed.path
             if path in ("/", "/dashboard"):
-                from .webui import DASHBOARD_HTML
+                from .dashboard import DASHBOARD_HTML
                 self._send_html(DASHBOARD_HTML)
                 return
             if not self._auth_ok():

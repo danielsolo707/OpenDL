@@ -13,9 +13,9 @@ import time
 from typing import Optional
 from urllib.parse import urljoin, urlparse
 
-from ..net import is_loopback_host, ssl_context_for
-from ..probe import probe
-from ..ratelimit import RateLimiter
+from ..core.net import is_loopback_host, ssl_context_for
+from ..core.probe import probe
+from ..core.ratelimit import RateLimiter
 
 CHUNK = 65536
 _REDIRECT_CODES = (301, 302, 303, 307, 308)

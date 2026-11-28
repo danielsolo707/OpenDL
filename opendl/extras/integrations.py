@@ -11,8 +11,8 @@ import time
 from typing import Optional
 from urllib.parse import urlparse, urlsplit
 
-from .extras import DomainRateLimiter
-from .net import in_time_window
+from . import DomainRateLimiter
+from ..core.net import in_time_window
 
 
 def domain_of(url: str) -> str:
@@ -236,7 +236,7 @@ def ytdlp_postprocess(input_path: str, output_path: str, mode: str = "extract-au
 def write_service(name: str = "opendl", root: str = "Downloads", port: int = 8000, token_env: str = "OPENDL_MCP_TOKEN",
                   dest_dir: Optional[str] = None, token: str = "CHANGE_ME", dry_run: bool = True) -> dict:
     """Install a user service snippet. `dry_run=True` returns snippet; `dry_run=False` writes file (NOT auto-start)."""
-    from .extras import service_plan
+    from . import service_plan
     plan = service_plan(name=name, root=root, port=port, token_env=token_env)
     result = {"dry_run": dry_run, **plan}
     if not dry_run:
@@ -295,7 +295,7 @@ def _split_host_port(host: str, default_port: int = 8000):
 
 def connect_remote(host: str, token: Optional[str] = None, local_port: Optional[int] = None,
                    ssh_user: Optional[str] = None, ssh_port: int = 22) -> dict:
-    from .extras import connect_info
+    from . import connect_info
     if local_port:
         remote_host, remote_port = _split_host_port(host)
         tunnel = ssh_tunnel_command(local_port, remote_host, remote_port=remote_port,

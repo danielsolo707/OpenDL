@@ -14,10 +14,10 @@ from http.server import ThreadingHTTPServer
 
 from opendl import cli
 from opendl.core import DownloadManager
-from opendl.daemon import _make_handler
-from opendl.model import Queue, Schedule, Status
-from opendl.net import parse_bytes, urlopen_safe
-from opendl.remote import RemoteMgr
+from opendl.web.daemon import _make_handler
+from opendl.core.model import Queue, Schedule, Status
+from opendl.core.net import parse_bytes, urlopen_safe
+from opendl.web.remote import RemoteMgr
 from opendl.tui import (
     _TuiState,
     _parse_ansi_csi,
@@ -25,7 +25,7 @@ from opendl.tui import (
     build_rich_renderable,
     handle_key,
 )
-from opendl.tui_modals import FormField, ModalState, handle_modal_key, render_modal_rich
+from opendl.tui.modals import FormField, ModalState, handle_modal_key, render_modal_rich
 from tests.rangeserver import start_server
 
 
@@ -665,7 +665,7 @@ class TestTuiControlCenter(_TempMixin, unittest.TestCase):
     def test_windows_vt_mouse_read_key(self):
         import types
         from unittest import mock
-        from opendl import tui
+        from opendl.tui import app as tui
 
         seq = [bytes([b]) for b in b"\x1b[<0;14;5M"]
         fake_msvcrt = types.SimpleNamespace(
@@ -680,7 +680,7 @@ class TestTuiControlCenter(_TempMixin, unittest.TestCase):
         import ctypes
         import types
         from unittest import mock
-        from opendl import tui
+        from opendl.tui import app as tui
 
         _INPUT_RECORD, _CSBI = tui._win_console_types()
         tui._WIN_MOUSE_PREV_BTN = 0
@@ -793,7 +793,7 @@ class TestTuiControlCenter(_TempMixin, unittest.TestCase):
     def test_real_stdio_handles_rich_file_proxy(self):
         import types
         from unittest import mock
-        from opendl import tui
+        from opendl.tui import app as tui
 
         fake_proxy = types.SimpleNamespace(isatty=lambda: False)
         real_tty = types.SimpleNamespace(isatty=lambda: True)
@@ -806,6 +806,111 @@ class TestTuiControlCenter(_TempMixin, unittest.TestCase):
         self.assertIs(sin, real_tty)
         self.assertIs(sout, real_tty)
         self.assertTrue(raw._mouse)
+
+    def test_central_state_dir_and_persisted_download_dir(self):
+        from opendl import cli, core
+        from opendl.web import daemon
+        tmp = tempfile.mkdtemp(prefix="opendl-state-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        state_dir = os.path.join(tmp, "proj_state")
+        elsewhere = os.path.join(tmp, "desktop_cwd")
+        custom_dl = os.path.join(tmp, "my_downloads")
+        os.makedirs(state_dir, exist_ok=True)
+        os.makedirs(elsewhere, exist_ok=True)
+        old_cwd = os.getcwd()
+        old_env = os.environ.get("OPENDL_HOME")
+        os.environ["OPENDL_HOME"] = state_dir
+        try:
+            os.chdir(elsewhere)
+            self.assertEqual(os.path.abspath(core.default_db_path("opendl-mcp.db")),
+                             os.path.abspath(os.path.join(state_dir, "opendl-mcp.db")))
+            args = cli.build_parser().parse_args([])
+            mgr = cli._mgr(args)
+            try:
+                self.assertEqual(os.path.abspath(mgr.db_path), os.path.abspath(os.path.join(state_dir, "opendl.db")))
+                self.assertFalse(os.path.exists(os.path.join(elsewhere, "opendl.db")))
+                self.assertEqual(os.path.dirname(os.path.abspath(daemon._token_path(mgr))), os.path.abspath(state_dir))
+                mgr.update_config(download_dir=custom_dl, auto_categorize=False)
+            finally:
+                mgr.store.close()
+
+            mgr2 = cli._mgr(cli.build_parser().parse_args([]))
+            try:
+                self.assertEqual(os.path.abspath(mgr2.db_path), os.path.abspath(os.path.join(state_dir, "opendl.db")))
+                self.assertEqual(os.path.abspath(mgr2.download_dir), os.path.abspath(custom_dl))
+                self.assertFalse(mgr2.auto_categorize)
+            finally:
+                mgr2.store.close()
+        finally:
+            os.chdir(old_cwd)
+            if old_env is None:
+                os.environ.pop("OPENDL_HOME", None)
+            else:
+                os.environ["OPENDL_HOME"] = old_env
+
+    def test_tui_folder_picker_presets_browse_and_save(self):
+        td, dl, mgr = self._mk_mgr()
+        sub = os.path.join(dl, "sub_games")
+        picked = os.path.join(td, "custom_picked")
+        os.makedirs(sub, exist_ok=True)
+        state = _TuiState()
+
+        # Click Save Folder pill from main Downloads view
+        build_rich_renderable(mgr, state, term_width=120, term_height=32)
+        hit_f = next((h for h in state.hitboxes if h[3] == ("inspector_cmd", "open_folder_picker")), None)
+        self.assertIsNotNone(hit_f)
+        handle_key(mgr, ("MOUSE", 0, (hit_f[1] + hit_f[2]) // 2, hit_f[0]), state)
+        self.assertIsNotNone(state.modal)
+        self.assertEqual(state.modal.kind, "dir_picker")
+
+        # Fits cleanly at 80x24 and exposes preset + browse hitboxes
+        ren_sm = build_rich_renderable(mgr, state, term_width=80, term_height=24)
+        txt_sm = _render_text(ren_sm, width=80, height=24)
+        self.assertEqual(len(txt_sm.splitlines()), 24)
+        self.assertIn("Save This Folder", txt_sm)
+
+        # Browse into subfolder inside modal
+        build_rich_renderable(mgr, state, term_width=120, term_height=32)
+        sub_idx = next(i for i, it in enumerate(state.modal.items) if os.path.abspath(str(it.get("path"))) == os.path.abspath(sub))
+        hit_sub = next(h for h in state.hitboxes if h[3] == ("modal_browse_dir", sub_idx))
+        handle_key(mgr, ("MOUSE", 0, (hit_sub[1] + hit_sub[2]) // 2, hit_sub[0]), state)
+        self.assertIsNotNone(state.modal)
+        self.assertEqual(os.path.abspath(state.modal.fields[0].value), os.path.abspath(sub))
+
+        # Toggle Auto-Sort Subfolders OFF and submit browsed/custom path
+        handle_key(mgr, "\x15", state)  # clear path field
+        for ch in picked:
+            handle_key(mgr, ch, state)
+        hit_tog = next(h for h in state.hitboxes if h[3] == ("modal_field", 1))
+        handle_key(mgr, ("MOUSE", 0, (hit_tog[1] + hit_tog[2]) // 2, hit_tog[0]), state)
+        hit_save = next(h for h in state.hitboxes if h[3] == ("modal_submit", True))
+        handle_key(mgr, ("MOUSE", 0, (hit_save[1] + hit_save[2]) // 2, hit_save[0]), state)
+        self.assertIsNone(state.modal)
+        self.assertEqual(os.path.abspath(mgr.download_dir), os.path.abspath(picked))
+        self.assertFalse(mgr.auto_categorize)
+
+        # Open via shortcut 'f' and click 1-click Preset (e.g. Project/Downloads inside sandboxed OPENDL_HOME)
+        proj_home = os.path.join(td, "proj_home")
+        os.makedirs(proj_home, exist_ok=True)
+        old_env = os.environ.get("OPENDL_HOME")
+        os.environ["OPENDL_HOME"] = proj_home
+        try:
+            handle_key(mgr, "f", state)
+            self.assertIsNotNone(state.modal)
+            build_rich_renderable(mgr, state, term_width=120, term_height=32)
+            proj_idx = next(
+                i for i, p in enumerate(state.modal.payload["presets"])
+                if "Project/Downloads" in p["label"]
+            )
+            hit_p = next(h for h in state.hitboxes if h[3] == ("modal_preset", proj_idx))
+            handle_key(mgr, ("MOUSE", 0, (hit_p[1] + hit_p[2]) // 2, hit_p[0]), state)
+            self.assertIsNone(state.modal)
+            self.assertEqual(os.path.abspath(mgr.download_dir), os.path.abspath(os.path.join(proj_home, "Downloads")))
+        finally:
+            if old_env is None:
+                os.environ.pop("OPENDL_HOME", None)
+            else:
+                os.environ["OPENDL_HOME"] = old_env
 
 
 if __name__ == "__main__":

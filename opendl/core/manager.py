@@ -12,7 +12,7 @@ from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
 
 from .categorize import categorize, category_dir
-from .engine.http import DownloadError, HttpEngine, file_checksum, validate_checksum_type
+from ..engine.http import DownloadError, HttpEngine, file_checksum, validate_checksum_type
 from .hooks import run_hook
 from .model import Event, Job, Queue, Schedule, Status
 from .probe import detect_protocol, probe, sanitize_filename
@@ -38,9 +38,10 @@ def default_state_dir() -> str:
         d = os.path.abspath(os.path.expanduser(env.strip()))
         os.makedirs(d, exist_ok=True)
         return d
-    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    if os.path.isfile(os.path.join(pkg_parent, "pyproject.toml")) and os.access(pkg_parent, os.W_OK):
-        return pkg_parent
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (os.path.dirname(os.path.dirname(here)), os.path.dirname(here)):
+        if os.path.isfile(os.path.join(cand, "pyproject.toml")) and os.access(cand, os.W_OK):
+            return cand
     fallback = os.path.join(os.path.expanduser("~"), ".opendl")
     os.makedirs(fallback, exist_ok=True)
     return fallback
@@ -177,7 +178,7 @@ class DownloadManager:
     def _load_domain_rules(self) -> None:
         dom_limits = self.store.get_setting("domain_limits", {})
         if isinstance(dom_limits, dict) and dom_limits:
-            from .extras import DomainRateLimiter
+            from ..extras import DomainRateLimiter
             lim = DomainRateLimiter()
             for dom, rate in dom_limits.items():
                 if dom:
@@ -185,7 +186,7 @@ class DownloadManager:
             self.domain_limiter = lim
         dom_auth = self.store.get_setting("domain_auth", {})
         if isinstance(dom_auth, dict) and dom_auth:
-            from .extra2 import DomainAuth
+            from ..extras.integrations import DomainAuth
             auth = DomainAuth()
             for dom, cfg in dom_auth.items():
                 if not isinstance(cfg, dict):
@@ -396,7 +397,7 @@ class DownloadManager:
                 job_meta["local_in_place"] = True
             pp = job_meta.get("post_process")
             if pp:
-                from .extras import post_process
+                from ..extras import post_process
                 new_path = post_process(dest, **pp)
                 if new_path and os.path.exists(new_path):
                     dest = os.path.abspath(new_path)
@@ -576,13 +577,13 @@ class DownloadManager:
         if backend in ("http", "native"):
             return HttpEngine()
         if backend == "aria2":
-            from .engine.aria2 import Aria2Engine
+            from ..engine.aria2 import Aria2Engine
             return Aria2Engine()
         if backend in ("ytdlp", "yt-dlp"):
-            from .engine.ytdlp import YtDlpEngine
+            from ..engine.ytdlp import YtDlpEngine
             return YtDlpEngine()
         if backend in ("qbittorrent", "qb"):
-            from .engine.qbittorrent import QBittorrentEngine
+            from ..engine.qbittorrent import QBittorrentEngine
             return QBittorrentEngine()
         return HttpEngine()
 
@@ -664,7 +665,7 @@ class DownloadManager:
             if engine.name == "aria2" and isinstance(job.meta, dict) and job.meta.get("aria2_args"):
                 kw["aria2_args"] = job.meta["aria2_args"]
             if mirrors and engine.name == "http":
-                from .extras import download_with_mirrors
+                from ..extras import download_with_mirrors
                 out_path = download_with_mirrors(engine, [job.url, *mirrors], job.dest, **kw)
             else:
                 out_path = engine.download(job.url, job.dest, **kw)
@@ -704,7 +705,7 @@ class DownloadManager:
             pp = job.meta.get("post_process") if isinstance(job.meta, dict) else None
             if pp:
                 try:
-                    from .extras import post_process
+                    from ..extras import post_process
                     new_path = post_process(actual, **pp)
                     if new_path and os.path.exists(new_path):
                         actual = os.path.abspath(new_path)
@@ -729,7 +730,7 @@ class DownloadManager:
             webhook = job.meta.get("webhook") if isinstance(job.meta, dict) else None
             if webhook:
                 try:
-                    from .extras import notify
+                    from ..extras import notify
                     notify("completed", f"downloaded {job.filename}", webhook=webhook, job_id=job.id, dest=job.dest)
                 except Exception:
                     pass
@@ -1139,7 +1140,7 @@ class DownloadManager:
             saved[d] = r
         self.store.set_setting("domain_limits", saved)
         if self.domain_limiter is None:
-            from .extras import DomainRateLimiter
+            from ..extras import DomainRateLimiter
             self.domain_limiter = DomainRateLimiter()
         self.domain_limiter.set(d, r)
         if r == 0:

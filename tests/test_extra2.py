@@ -1,4 +1,4 @@
-"""Tests for opendl.extra2 (P1-P8)."""
+"""Tests for opendl.extras.integrations (per-domain rules, quotas, auth, SSH/service)."""
 from __future__ import annotations
 
 import os
@@ -6,7 +6,7 @@ import tempfile
 import time
 import unittest
 
-from opendl.extra2 import (
+from opendl.extras.integrations import (
     BandwidthScheduler, DomainAuth, PerDomainLimiter, Quota, aria2_torrent_args,
     connect_remote, cosign_available, cosign_verify, domain_of, ffmpeg_available,
     ffmpeg_convert, gpg_available, gpg_verify, in_time_window, ssh_tunnel_command,
@@ -101,7 +101,7 @@ class TestTuiSearch(unittest.TestCase):
     def test_search_jobs(self):
         import shutil
         from opendl.core import DownloadManager
-        from opendl.model import Job, Status
+        from opendl.core.model import Job, Status
         from opendl.tui import search_jobs
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)

@@ -11,8 +11,8 @@ import time
 import urllib.request
 import uuid
 
-from ..net import is_loopback_url, urlopen_safe
-from ..probe import probe
+from ..core.net import is_loopback_url, urlopen_safe
+from ..core.probe import probe
 from .http import DownloadError
 
 _ARIA2_HASH = {"sha256": "sha-256", "sha1": "sha-1", "sha512": "sha-512", "md5": "md5"}
@@ -99,7 +99,7 @@ class Aria2Engine:
         if is_torrent:
             # Always default seed-time=0 so BitTorrent downloads don't hang forever;
             # user `--aria2-arg` entries are appended after and can override.
-            from ..extra2 import aria2_torrent_args
+            from ..extras.integrations import aria2_torrent_args
             args.extend(aria2_torrent_args(seed_time=0))
             if aria2_args:
                 args.extend(str(a) for a in aria2_args)

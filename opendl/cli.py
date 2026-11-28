@@ -12,8 +12,8 @@ from typing import Optional
 
 from . import __version__
 from .core import DownloadManager, aria2c_available, default_db_path, default_state_dir, ytdlp_available
-from .model import Queue, Schedule, Status
-from .net import format_bytes, format_eta, parse_bytes
+from .core.model import Queue, Schedule, Status
+from .core.net import format_bytes, format_eta, parse_bytes
 
 OUTPUT_SCHEMA_VERSION = 1
 BACKENDS = ["auto", "http", "native", "aria2", "ytdlp", "yt-dlp", "qbittorrent", "qb"]
@@ -67,7 +67,7 @@ def _mgr(args) -> DownloadManager:
                     pass
         mgr.domain_limiter = limiter
     if auths:
-        from .extra2 import DomainAuth
+        from .extras.integrations import DomainAuth
         auth = mgr.auth or DomainAuth()
         for spec in auths:
             domain, _, creds = spec.partition("=")
@@ -170,7 +170,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="store_true", help="print version and exit")
     p.add_argument("--output", "-o", default=None, help="download directory")
     p.add_argument("--download-dir", default=None)
-    p.add_argument("--db", default=None, help="SQLite db path (default: <output>/opendl.db)")
+    p.add_argument("--db", default=None, help="SQLite db path (default: centralized opendl.db)")
     p.add_argument("--max-concurrent", type=int, default=argparse.SUPPRESS,
                    help="max concurrent active jobs (default: preserved in DB or 4)")
     p.add_argument("--connections", type=int, default=argparse.SUPPRESS, help="max connections per server (default: saved or 4)")
@@ -401,7 +401,7 @@ def main(argv: Optional[list] = None) -> int:
 
     cmd = args.command
     if cmd == "mcp":
-        from .mcp_server import main as mcp_main
+        from .mcp.server import main as mcp_main
         return mcp_main(args.rest)
 
     # Utility commands that do NOT need to touch/create opendl.db.
@@ -417,7 +417,7 @@ def main(argv: Optional[list] = None) -> int:
         return 0
 
     if cmd == "service":
-        from .extra2 import write_service
+        from .extras.integrations import write_service
         _json(write_service(
             name=args.name, root=args.root, port=args.port,
             dest_dir=args.dest_dir, token=args.token, dry_run=not args.install,
@@ -425,7 +425,7 @@ def main(argv: Optional[list] = None) -> int:
         return 0
 
     if cmd == "connect":
-        from .extra2 import connect_remote
+        from .extras.integrations import connect_remote
         info = connect_remote(
             args.host, token=args.token, local_port=args.local_port,
             ssh_user=args.ssh_user, ssh_port=args.ssh_port,
@@ -443,7 +443,7 @@ def main(argv: Optional[list] = None) -> int:
         return 0
 
     if cmd == "tui" and args.host:
-        from .remote import RemoteMgr
+        from .web.remote import RemoteMgr
         from .tui import run_tui
         tok = args.token
         if not tok:
@@ -455,7 +455,7 @@ def main(argv: Optional[list] = None) -> int:
         return 0
 
     if cmd == "server" and args.action == "stop":
-        from .remote import RemoteMgr
+        from .web.remote import RemoteMgr
         tok = args.token
         if not tok:
             tok_path = os.path.join(_token_lookup_dir(args), "opendl.token")
@@ -641,14 +641,14 @@ def main(argv: Optional[list] = None) -> int:
             return 0 if all(r["ok"] for r in results) else 1
 
         if cmd == "web":
-            from . import daemon
+            from .web import daemon
             mgr.start()
             daemon.serve(mgr, host=args.host, port=args.port, token=args.token,
                          certfile=args.cert, keyfile=args.key)
             return 0
 
         if cmd == "server":
-            from . import daemon
+            from .web import daemon
             if args.action == "start":
                 mgr.start()
                 for u in args.urls:

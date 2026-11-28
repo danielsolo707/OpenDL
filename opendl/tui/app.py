@@ -16,9 +16,10 @@ import threading
 import time
 from typing import Optional
 
-from .model import Queue, Schedule, Status
-from .net import format_bytes, format_eta, parse_bytes
-from .tui_modals import (
+from ..core import default_state_dir
+from ..core.model import Queue, Schedule, Status
+from ..core.net import format_bytes, format_eta, parse_bytes
+from .modals import (
     FormField,
     ModalState,
     handle_modal_key,
@@ -49,7 +50,7 @@ _STATUS_STYLE = {
     "completed": "green", "failed": "red", "canceled": "grey50",
 }
 _STATUS_ICON = {
-    "queued": "…", "active": "↓", "paused": "⏸", "completed": "✓", "failed": "✗", "canceled": "⊘",
+    "queued": "·", "active": "↓", "paused": "=", "completed": "✓", "failed": "✗", "canceled": "-",
 }
 _THEMES = {
     "magenta": ("magenta", "cyan"),
@@ -247,6 +248,95 @@ def _update_hitboxes(renderable, state: _TuiState, width: int, height: int) -> N
         pass
 
 
+def _short_dir(path: str, max_len: int = 26) -> str:
+    raw = str(path or ".").strip() or "."
+    home = os.path.abspath(os.path.expanduser("~"))
+    try:
+        abs_p = os.path.abspath(os.path.expanduser(raw))
+        if abs_p == home:
+            disp = "~"
+        elif abs_p.startswith(home + os.sep):
+            disp = "~" + os.sep + abs_p[len(home) + 1:]
+        else:
+            disp = abs_p
+    except Exception:
+        disp = raw
+    if len(disp) <= max_len:
+        return disp
+    tail = max(8, max_len - 4)
+    return disp[:3] + "…" + disp[-tail:]
+
+
+def _preset_download_dirs() -> list[dict]:
+    home = os.path.abspath(os.path.expanduser("~"))
+    proj_dl = os.path.join(default_state_dir(), "Downloads")
+    candidates = [
+        ("Downloads", os.path.join(home, "Downloads")),
+        ("Desktop", os.path.join(home, "Desktop")),
+        ("Documents", os.path.join(home, "Documents")),
+        ("Videos", os.path.join(home, "Videos")),
+        ("Project/Downloads", proj_dl),
+    ]
+    out, seen = [], set()
+    for lbl, p in candidates:
+        ap = os.path.abspath(p)
+        key = os.path.normcase(ap)
+        if key in seen:
+            continue
+        if lbl == "Videos" and not os.path.isdir(ap):
+            continue
+        seen.add(key)
+        out.append({"label": lbl, "path": ap})
+    return out
+
+
+def _list_dir_entries(browse_dir: str) -> tuple[str, list[dict]]:
+    if browse_dir == "__DRIVES__" and os.name == "nt":
+        items = []
+        try:
+            import ctypes
+            mask = ctypes.windll.kernel32.GetLogicalDrives()
+            for i in range(26):
+                if mask & (1 << i):
+                    drv = f"{chr(65 + i)}:\\"
+                    items.append({"label": f"Drive {drv}", "path": drv, "kind": "dir"})
+        except Exception:
+            for ch in "CDEFGH":
+                drv = f"{ch}:\\"
+                if os.path.isdir(drv):
+                    items.append({"label": f"Drive {drv}", "path": drv, "kind": "dir"})
+        return "Computer Drives", items
+
+    cur = os.path.abspath(os.path.expanduser(str(browse_dir or ".")))
+    while cur and not os.path.isdir(cur):
+        nxt = os.path.dirname(cur)
+        if nxt == cur:
+            cur = os.path.abspath(os.path.expanduser("~"))
+            break
+        cur = nxt
+    items = []
+    parent = os.path.dirname(cur)
+    if parent and parent != cur:
+        items.append({"label": "..  (Parent Folder)", "path": parent, "kind": "up"})
+    elif os.name == "nt":
+        items.append({"label": "..  (All Drives)", "path": "__DRIVES__", "kind": "up"})
+    try:
+        names = sorted(
+            (n for n in os.listdir(cur) if not n.startswith(".") and not n.startswith("$")),
+            key=lambda s: s.lower(),
+        )
+        for name in names:
+            full = os.path.join(cur, name)
+            try:
+                if os.path.isdir(full):
+                    items.append({"label": f"> {name}", "path": full, "kind": "dir"})
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return cur, items
+
+
 def _find_hitbox(state: _TuiState, col: int, row: int):
     for r, x0, x1, hit in state.hitboxes:
         if r == row and x0 <= col <= x1:
@@ -254,85 +344,98 @@ def _find_hitbox(state: _TuiState, col: int, row: int):
     return None
 
 
+def _ui_btn(label: str, hit: tuple, variant: str = "link", accent: str = "cyan") -> "Text":
+    """Render a crisp clickable action control (solid for primary/warn, clean hotkey link otherwise)."""
+    if variant == "primary":
+        return pill(f" {label} ", hit, style="bold #0d1117 on #3fb950")
+    if variant == "accent":
+        return pill(f" {label} ", hit, style=f"bold #0d1117 on {accent}")
+    if variant == "warn":
+        return pill(f" {label} ", hit, style="bold #0d1117 on #d29922")
+    if variant == "danger":
+        return Text.assemble((f" {label} ", hit_style("bold #ff7b72", hit)))
+    if "[" in label and label.endswith("]"):
+        head, tail = label.rsplit("[", 1)
+        return Text.assemble(
+            (f" {head}", hit_style("grey85", hit)),
+            (f"[{tail} ", hit_style(f"bold {accent}", hit)),
+        )
+    return Text.assemble((f" {label} ", hit_style("grey85", hit)))
+
+
 def _build_footer_bar(state: _TuiState, mgr, accent2: str, width: int) -> tuple["Text", int]:
     seq_on = (getattr(mgr, "max_concurrent", 4) == 1)
-    seq_style = "bold black on yellow" if seq_on else "white on grey23"
+    seq_var = "warn" if seq_on else "link"
     if state.view == "queues":
         btns = [
-            (" + New Queue [n] ", ("key", "n"), "bold black on green"),
-            (" ≡ Menu [m] ", ("key", "m"), f"bold black on {accent2}"),
-            (" ✎ Edit [e] ", ("key", "e"), "white on grey23"),
-            (" ⇄ Seq [s] ", ("key", "s"), seq_style),
-            (" ⏯ Pause/Res [Space] ", ("key", " "), "white on grey23"),
-            (" ✕ Delete [d] ", ("key", "d"), "bold white on red"),
-            (" ⚙ Settings ", ("tab", "settings"), "white on grey23"),
-            (" ? Help ", ("key", "?"), "white on grey23"),
-            (" ⏻ Quit [q] ", ("key", "q"), "white on grey23"),
+            ("+ New Queue [n]", ("key", "n"), "primary"),
+            ("Edit [e]", ("key", "e"), "link"),
+            ("Seq [s]", ("key", "s"), seq_var),
+            ("Pause/Res [Space]", ("key", " "), "link"),
+            ("Delete [d]", ("key", "d"), "danger"),
+            ("Menu [m]", ("key", "m"), "link"),
+            ("Help [?]", ("key", "?"), "link"),
+            ("Quit [q]", ("key", "q"), "link"),
         ]
     elif state.view == "schedules":
         btns = [
-            (" + New Sched [n] ", ("key", "n"), "bold black on green"),
-            (" ≡ Menu [m] ", ("key", "m"), f"bold black on {accent2}"),
-            (" ✎ Edit [e] ", ("key", "e"), "white on grey23"),
-            (" ✓ On/Off [Space] ", ("key", " "), "white on grey23"),
-            (" ✕ Delete [d] ", ("key", "d"), "bold white on red"),
-            (" ⚙ Settings ", ("tab", "settings"), "white on grey23"),
-            (" ? Help ", ("key", "?"), "white on grey23"),
-            (" ⏻ Quit [q] ", ("key", "q"), "white on grey23"),
+            ("+ New Sched [n]", ("key", "n"), "primary"),
+            ("Edit [e]", ("key", "e"), "link"),
+            ("On/Off [Space]", ("key", " "), "link"),
+            ("Delete [d]", ("key", "d"), "danger"),
+            ("Menu [m]", ("key", "m"), "link"),
+            ("Help [?]", ("key", "?"), "link"),
+            ("Quit [q]", ("key", "q"), "link"),
         ]
     elif state.view == "events":
         btns = [
-            (" ≡ Menu [m] ", ("key", "m"), f"bold black on {accent2}"),
-            (" Filter [f] ", ("key", "f"), "white on grey23"),
-            (" ℹ Inspect JSON [Enter] ", ("key", "\r"), "white on grey23"),
-            (" ⚙ Settings ", ("tab", "settings"), "white on grey23"),
-            (" ? Help ", ("key", "?"), "white on grey23"),
-            (" ⏻ Quit [q] ", ("key", "q"), "white on grey23"),
+            ("Filter [f]", ("key", "f"), "accent"),
+            ("Inspect JSON [Enter]", ("key", "\r"), "link"),
+            ("Menu [m]", ("key", "m"), "link"),
+            ("Help [?]", ("key", "?"), "link"),
+            ("Quit [q]", ("key", "q"), "link"),
         ]
     elif state.view == "settings":
         btns = [
-            (" ≡ Menu [m] ", ("key", "m"), f"bold black on {accent2}"),
-            (" ✎ Edit/Run [Enter] ", ("key", "\r"), "bold black on green"),
-            (" ◀ Prev ", ("key", "LEFT"), "white on grey23"),
-            (" ▶ Next ", ("key", "RIGHT"), "white on grey23"),
-            (" ← Downloads ", ("tab", "downloads"), "white on grey23"),
-            (" ? Help ", ("key", "?"), "white on grey23"),
-            (" ⏻ Quit [q] ", ("key", "q"), "white on grey23"),
+            ("Edit/Run [Enter]", ("key", "\r"), "primary"),
+            ("Prev [Left]", ("key", "LEFT"), "link"),
+            ("Next [Right]", ("key", "RIGHT"), "link"),
+            ("Downloads [Esc]", ("tab", "downloads"), "link"),
+            ("Menu [m]", ("key", "m"), "link"),
+            ("Help [?]", ("key", "?"), "link"),
+            ("Quit [q]", ("key", "q"), "link"),
         ]
     else:
         btns = [
-            (" + Add [a] ", ("key", "a"), "bold black on green"),
-            (" ≡ Menu [m] ", ("key", "m"), f"bold black on {accent2}"),
-            (" ⇄ Seq [s] ", ("key", "s"), seq_style),
-            (" ⏯ Play [Space] ", ("key", " "), "white on grey23"),
-            (" ✎ Edit [e] ", ("key", "e"), "white on grey23"),
-            (" ℹ Info [Enter] ", ("key", "\r"), "white on grey23"),
-            (" ✓ Mark [v] ", ("key", "v"), "white on grey23"),
-            (" ↻ Retry [R] ", ("key", "R"), "white on grey23"),
-            (" ✕ Cancel [c] ", ("key", "c"), "white on grey23"),
-            (" ✕ Del [d] ", ("key", "d"), "bold white on red"),
-            (" ⏸ All [p] ", ("key", "p"), "white on grey23"),
-            (" ▶ All [r] ", ("key", "r"), "white on grey23"),
-            (" ⚙ Config ", ("tab", "settings"), "white on grey23"),
-            (" ? Help ", ("key", "?"), "white on grey23"),
-            (" ⏻ Quit [q] ", ("key", "q"), "white on grey23"),
+            ("+ Add [a]", ("key", "a"), "primary"),
+            ("Folder [f]", ("inspector_cmd", "open_folder_picker"), "link"),
+            ("Menu [m]", ("key", "m"), "link"),
+            ("Seq [s]", ("key", "s"), seq_var),
+            ("Play [Space]", ("key", " "), "link"),
+            ("Edit [e]", ("key", "e"), "link"),
+            ("Info [Enter]", ("key", "\r"), "link"),
+            ("Del [d]", ("key", "d"), "danger"),
+            ("Help [?]", ("key", "?"), "link"),
+            ("Quit [q]", ("key", "q"), "link"),
         ]
     bar = Text()
-    gap = 1 if width < 100 else 2
+    sep = " " if width < 100 else "·"
     max_w = max(36, width - 4)
     cur_w = 0
     lines = 1
-    for lbl, hit, st in btns:
-        need = len(lbl) + (gap if cur_w > 0 else 0)
+    for idx_b, (lbl, hit, var) in enumerate(btns):
+        rendered = _ui_btn(lbl, hit, variant=var, accent=accent2)
+        pw = len(rendered.plain)
+        need = pw + (len(sep) if cur_w > 0 else 0)
         if cur_w > 0 and cur_w + need > max_w:
             bar.append("\n")
             cur_w = 0
             lines += 1
         elif cur_w > 0:
-            bar.append(" " * gap)
-            cur_w += gap
-        bar.append_text(pill(lbl, hit, style=st))
-        cur_w += len(lbl)
+            bar.append(sep, style="grey35")
+            cur_w += len(sep)
+        bar.append_text(rendered)
+        cur_w += pw
     return bar, lines
 
 
@@ -341,22 +444,24 @@ def _build_header_panel(mgr, state: _TuiState, stats: dict, theme: str, accent2:
     top_grid.add_column(justify="left", ratio=1)
     top_grid.add_column(justify="right", no_wrap=True)
     mode_pill = (
-        pill("  SEQ 1-BY-1  ", ("key", "s"), style="bold black on yellow")
+        pill(" SEQ 1-BY-1 ", ("key", "s"), style="bold #0d1117 on #d29922")
         if mgr.max_concurrent == 1
-        else pill(f" conc={mgr.max_concurrent} ", ("key", "s"), style=f"bold {accent2} on grey23")
+        else pill(f" [conc: {mgr.max_concurrent}] ", ("key", "s"), style="grey66")
     )
     brand = Text.assemble(
         ("◆ OpenDL", f"bold {theme}"),
-        ("  Control Center  ", "dim") if width >= 92 else ("  ", ""),
+        ("  Control Center  ", "grey54") if width >= 92 else ("  ", ""),
     ) + mode_pill
 
+    failed_n = stats.get("failed", 0)
     summary = Text.assemble(
-        (" ● ", accent2), (f"{stats['active']} active" if width >= 100 else f"{stats['active']}", f"bold {accent2}"),
-        ("  … ", "yellow"), (f"{stats['queued']} queued" if width >= 100 else f"{stats['queued']}", "bold yellow"),
-        ("  ⏸ ", "magenta"), (f"{stats.get('paused', 0)}", "bold magenta"),
-        ("  ✓ ", "green"), (f"{stats['completed']}", "bold green"),
-        ("  ✗ ", "red"), (f"{stats['failed']}", "bold red"),
-        ("  ↓ ", accent2), (f"{_human(stats['downloading_bytes_per_sec'])}/s", "bold"),
+        ("active ", "grey54"), (f"{stats['active']}", f"bold {accent2}" if stats["active"] else "grey74"),
+        ("  ·  queued ", "grey54"), (f"{stats['queued']}", "bold yellow" if stats["queued"] else "grey74"),
+        ("  ·  paused ", "grey54"), (f"{stats.get('paused', 0)}", "bold magenta" if stats.get("paused") else "grey74"),
+        ("  ·  done ", "grey54"), (f"{stats['completed']}", "bold #3fb950" if stats["completed"] else "grey74"),
+        ("  ·  failed ", "grey54") if failed_n else ("", ""),
+        (f"{failed_n}", "bold #ff7b72") if failed_n else ("", ""),
+        ("  ·  ", "grey35"), (f"{_human(stats['downloading_bytes_per_sec'])}/s", f"bold {accent2}" if stats["downloading_bytes_per_sec"] else "bold grey85"),
     )
     top_grid.add_row(brand, summary)
 
@@ -365,19 +470,18 @@ def _build_header_panel(mgr, state: _TuiState, stats: dict, theme: str, accent2:
     nav_grid.add_column(justify="right", no_wrap=True)
     tabs = Text()
     for idx, v in enumerate(_VIEWS):
-        lbl = f"  {v.upper()}  " if width >= 102 else f" {v.upper()} "
-        st = f"bold black on {theme}" if v == state.view else "white on grey19"
+        is_cur = (v == state.view)
+        lbl = f" {v.upper()} " if is_cur else v.upper()
+        st = f"bold #0d1117 on {theme}" if is_cur else "grey58"
         tabs.append_text(pill(lbl, ("tab", v), style=st))
         if idx < len(_VIEWS) - 1:
-            tabs.append(" ")
+            tabs.append("   " if width >= 100 else "  ")
     quick_r = Text()
-    if width >= 98:
+    if width >= 94:
         quick_r = Text.assemble(
-            pill(" ≡ Menu [m] ", ("key", "m"), style=f"bold black on {accent2}"),
-            (" ", ""),
-            pill(" ? Help ", ("key", "?"), style="white on grey23"),
-            (" ", ""),
-            pill(" ⏻ Quit ", ("key", "q"), style="white on grey23"),
+            _ui_btn("Menu [m]", ("key", "m"), variant="link", accent=accent2),
+            ("·", "grey35"),
+            _ui_btn("Help [?]", ("key", "?"), variant="link", accent=accent2),
         )
     nav_grid.add_row(tabs, quick_r)
     return Panel(Group(top_grid, nav_grid), border_style=theme, box=box.ROUNDED, padding=(0, 1))
@@ -407,10 +511,10 @@ def _build_inspector_panel(mgr, state: _TuiState, theme: str, accent2: str, widt
         kv.add_row("On Success", str(qd.get("on_success") or "-"))
         kv.add_row("On Stop", str(qd.get("on_stop") or "-"))
         acts = Text.assemble(
-            pill(" ✎ Edit Queue ", ("key", "e"), style="white on grey23"), ("  ", ""),
-            pill(" 🔄 Toggle Seq ", ("key", "s"), style="bold black on yellow" if conc == 1 else "white on grey23"), ("\n\n", ""),
-            pill(" ⏯ Pause/Res Jobs ", ("key", " "), style="white on grey23"), ("  ", ""),
-            pill(" 🗑 Delete Queue ", ("key", "d"), style="bold white on red"),
+            _ui_btn("Edit Queue [e]", ("key", "e"), variant="link", accent=accent2), (" · ", "grey35"),
+            _ui_btn("Toggle Seq [s]", ("key", "s"), variant="warn" if conc == 1 else "link", accent=accent2), ("\n\n", ""),
+            _ui_btn("Pause/Res [Space]", ("key", " "), variant="link", accent=accent2), (" · ", "grey35"),
+            _ui_btn("Delete Queue [d]", ("key", "d"), variant="danger", accent=accent2),
         )
         return Panel(Group(kv, Text(""), acts), title=f"[bold {accent2}]Queue · {qn}[/]", border_style=accent2, box=box.ROUNDED, padding=(1, 2))
 
@@ -418,7 +522,7 @@ def _build_inspector_panel(mgr, state: _TuiState, theme: str, accent2: str, widt
         ss = mgr.list_schedules() if hasattr(mgr, "list_schedules") else []
         if not ss:
             return Panel(
-                Group(Text("No schedule selected.\n", style="dim"), pill("  + Create Schedule [n]  ", ("key", "n"), style="bold black on green")),
+                Group(Text("No schedule selected.\n", style="dim"), _ui_btn("+ Create Schedule [n]", ("key", "n"), variant="primary", accent=accent2)),
                 title=f"[bold {accent2}]Schedule Inspector[/]", border_style=accent2, box=box.ROUNDED, padding=(1, 2),
             )
         idx = max(0, min(state.selected_idx, len(ss) - 1))
@@ -435,9 +539,9 @@ def _build_inspector_panel(mgr, state: _TuiState, theme: str, accent2: str, widt
         kv.add_row("Timezone", str(sd.get("tz") or "local"))
         kv.add_row("Target / URL", str(sd.get("url") or sd.get("target") or "-"))
         acts = Text.assemble(
-            pill(" ⚡ Enable/Disable ", ("key", " "), style="bold black on green" if not en else "bold white on red"), ("  ", ""),
-            pill(" ✎ Edit ", ("key", "e"), style="white on grey23"), ("  ", ""),
-            pill(" 🗑 Delete ", ("key", "d"), style="bold white on red"),
+            _ui_btn("Enable [Space]" if not en else "Disable [Space]", ("key", " "), variant="primary" if not en else "danger", accent=accent2), (" · ", "grey35"),
+            _ui_btn("Edit [e]", ("key", "e"), variant="link", accent=accent2), (" · ", "grey35"),
+            _ui_btn("Delete [d]", ("key", "d"), variant="danger", accent=accent2),
         )
         return Panel(Group(kv, Text(""), acts), title=f"[bold {accent2}]Schedule Inspector[/]", border_style=accent2, box=box.ROUNDED, padding=(1, 2))
 
@@ -455,7 +559,7 @@ def _build_inspector_panel(mgr, state: _TuiState, theme: str, accent2: str, widt
         for k2, v2 in ev.items():
             kv.add_row(str(k2), json.dumps(v2, ensure_ascii=False) if isinstance(v2, (dict, list)) else str(v2))
         return Panel(
-            Group(kv, Text(""), pill("  ℹ Open Full JSON Modal [Enter]  ", ("key", "\r"), style=f"bold black on {accent2}")),
+            Group(kv, Text(""), _ui_btn("Open Full JSON Modal [Enter]", ("key", "\r"), variant="accent", accent=accent2)),
             title=f"[bold {accent2}]Event Inspector[/]", border_style=accent2, box=box.ROUNDED, padding=(1, 2),
         )
 
@@ -466,7 +570,11 @@ def _build_inspector_panel(mgr, state: _TuiState, theme: str, accent2: str, widt
             Group(
                 Text("No download selected.\n\nClick '+ Add' below or press [a] to add URLs or a batch file.", style="dim"),
                 Text(""),
-                pill("  + Add Download(s)  ", ("key", "a"), style="bold black on green"),
+                Text.assemble(
+                    _ui_btn("+ Add Download(s)", ("key", "a"), variant="primary", accent=accent2),
+                    ("  ", ""),
+                    _ui_btn("Save Folder [f]", ("inspector_cmd", "open_folder_picker"), variant="link", accent=accent2),
+                ),
             ),
             title=f"[bold {accent2}]Live Inspector[/]", border_style=accent2, box=box.ROUNDED, padding=(1, 2),
         )
@@ -494,14 +602,14 @@ def _build_inspector_panel(mgr, state: _TuiState, theme: str, accent2: str, widt
         kv.add_row("Error", Text(sj.error, style="bold red"))
 
     acts = Text.assemble(
-        pill(" ⏯ Pause/Res ", ("key", " "), style="white on grey23"), ("  ", ""),
-        pill(" ✎ Edit ", ("key", "e"), style="white on grey23"), ("  ", ""),
-        pill(" ✓ Hash ", ("inspector_cmd", "verify_checksum"), style=f"bold black on {accent2}"), ("\n\n", ""),
-        pill(" ℹ Full Info ", ("key", "\r"), style="white on grey23"), ("  ", ""),
-        pill(" ↻ Retry ", ("key", "R"), style="white on grey23"), ("  ", ""),
-        pill(" ✕ Delete ", ("key", "d"), style="bold white on red"),
+        _ui_btn("Pause/Res [Space]", ("key", " "), variant="link", accent=accent2), ("·", "grey35"),
+        _ui_btn("Edit [e]", ("key", "e"), variant="link", accent=accent2), ("\n", ""),
+        _ui_btn("Verify Hash", ("inspector_cmd", "verify_checksum"), variant="accent", accent=accent2), (" ", ""),
+        _ui_btn("Info [Enter]", ("key", "\r"), variant="link", accent=accent2), ("\n", ""),
+        _ui_btn("Retry [R]", ("key", "R"), variant="link", accent=accent2), ("·", "grey35"),
+        _ui_btn("Delete [d]", ("key", "d"), variant="danger", accent=accent2),
     )
-    return Panel(Group(kv, Text(""), acts), title=f"[bold {accent2}]Inspector · {sj.id[:8]}[/]", border_style=accent2, box=box.ROUNDED, padding=(1, 1))
+    return Panel(Group(kv, Text(""), acts), title=f"[bold {accent2}]Inspector · {sj.id[:8]}[/]", border_style=accent2, box=box.ROUNDED, padding=(0, 1))
 
 
 def build_rich_renderable(
@@ -547,6 +655,7 @@ def build_rich_renderable(
             ("↑/↓ or j/k", "Navigate rows (PgUp / PgDn / Home / End / Wheel scroll)"),
             ("Space / Enter", "Pause/Resume or Toggle  |  Open Job Details + Checksum Verify"),
             ("a / e / d / c / R", "Add (URLs / Batch / Sequential) / Edit / Delete (Keep or Purge) / Cancel / Retry"),
+            ("f", "Choose Download Save Folder (1-click ~/Downloads, Desktop, browse or custom)"),
             ("v / A", "Toggle multi-select checkmark / Select or clear all filtered jobs"),
             ("s / +/-", "Toggle Sequential (1-by-1) mode / Adjust global max concurrent"),
             ("p / r / x", "Pause all / Resume all / Cancel all"),
@@ -556,7 +665,7 @@ def build_rich_renderable(
         ]:
             help_tbl.add_row(k, desc)
         middle_renderable = Panel(
-            Group(help_tbl, Text(""), Align.center(pill("  ✕ Close Help  ", ("key", "?"), style=f"bold black on {accent2}"))),
+            Group(help_tbl, Text(""), Align.center(_ui_btn("Close Help [?]", ("key", "?"), variant="accent", accent=accent2))),
             title=f"[bold {accent2}]Keyboard & Mouse Control Guide[/]",
             border_style=accent2, box=box.ROUNDED, padding=(1, 2),
         )
@@ -564,9 +673,9 @@ def build_rich_renderable(
         qs = mgr.list_queues() if hasattr(mgr, "list_queues") else []
         _clamp_scroll(state, len(qs), visible_rows)
         tbar = Text.assemble(
-            pill(" + New Queue [n] ", ("key", "n"), style="bold black on green"), ("  ", ""),
-            pill(" ✎ Edit [e] ", ("key", "e"), style="white on grey23"), ("  ", ""),
-            pill(" 🔄 Toggle Seq [s] ", ("key", "s"), style="white on grey23"),
+            _ui_btn("+ New Queue [n]", ("key", "n"), variant="primary", accent=accent2), ("  ·  ", "grey35"),
+            _ui_btn("Edit [e]", ("key", "e"), variant="link", accent=accent2), ("  ·  ", "grey35"),
+            _ui_btn("Toggle Seq [s]", ("key", "s"), variant="link", accent=accent2),
         )
         qt = Table(expand=True, header_style=f"bold {theme}", box=box.SIMPLE, padding=(0, 1), collapse_padding=True)
         qt.add_column("", width=2, no_wrap=True)
@@ -583,21 +692,20 @@ def build_rich_renderable(
             hit_q = ("row", idx)
             qt.add_row(
                 Text("▶" if sel else " ", style=hit_style(f"bold {accent2}", hit_q)),
-                Text(str(qd.get("name", "")), style=hit_style("bold" if sel else "", hit_q)),
+                Text(str(qd.get("name", "")), style=hit_style("bold white" if sel else "", hit_q)),
                 Text(f"{conc}{' [SEQ]' if conc == 1 else ''}", style=hit_style("yellow" if conc == 1 else "white", ("queue_conc_toggle", idx))),
                 Text(str(qd.get("priority", 0)), style=hit_style("", hit_q)),
                 Text(_human(sl) + "/s" if sl else "unlimited", style=hit_style("", hit_q)),
-                Text(str(qd.get("default_dir") or "-"), style=hit_style("", hit_q)),
-                style="on grey19" if sel else "",
+                Text(str(qd.get("default_dir") or "-"), style=hit_style("dim", hit_q)),
             )
         middle_renderable = Panel(Group(tbar, qt), title=f"[bold {theme}]Queues & Concurrency ({len(qs)})[/]", border_style=theme, box=box.ROUNDED, padding=(0, 1))
     elif state.view == "schedules":
         ss = mgr.list_schedules() if hasattr(mgr, "list_schedules") else []
         _clamp_scroll(state, len(ss), visible_rows)
         tbar = Text.assemble(
-            pill(" + New Schedule [n] ", ("key", "n"), style="bold black on green"), ("  ", ""),
-            pill(" ✎ Edit [e] ", ("key", "e"), style="white on grey23"), ("  ", ""),
-            pill(" ⚡ On/Off [Space] ", ("key", " "), style="white on grey23"),
+            _ui_btn("+ New Schedule [n]", ("key", "n"), variant="primary", accent=accent2), ("  ·  ", "grey35"),
+            _ui_btn("Edit [e]", ("key", "e"), variant="link", accent=accent2), ("  ·  ", "grey35"),
+            _ui_btn("On/Off [Space]", ("key", " "), variant="link", accent=accent2),
         )
         st_tbl = Table(expand=True, header_style=f"bold {theme}", box=box.SIMPLE, padding=(0, 1), collapse_padding=True)
         st_tbl.add_column("", width=2, no_wrap=True)
@@ -617,14 +725,13 @@ def build_rich_renderable(
             hit_s = ("row", idx)
             st_tbl.add_row(
                 Text("▶" if sel else " ", style=hit_style(f"bold {accent2}", hit_s)),
-                Text(str(sd.get("id", ""))[:8], style=hit_style("", hit_s)),
+                Text(str(sd.get("id", ""))[:8], style=hit_style("bold white" if sel else "", hit_s)),
                 Text(str(sd.get("kind", "")), style=hit_style("", hit_s)),
                 Text(str(at_v), style=hit_style("", hit_s)),
                 Text(win, style=hit_style("", hit_s)),
                 Text(str(sd.get("url") or sd.get("target") or "-"), style=hit_style("", hit_s)),
                 Text(str(sd.get("tz", "UTC")), style=hit_style("", hit_s)),
-                pill(" YES " if en else "  NO ", ("sched_toggle", idx), style="bold black on green" if en else "bold white on red"),
-                style="on grey19" if sel else "",
+                pill(" YES " if en else " NO  ", ("sched_toggle", idx), style="bold #0d1117 on #3fb950" if en else "bold #ffffff on #da3633"),
             )
         if not ss:
             st_tbl.add_row("", "—", "", "", "", pill("no schedules — click [n] New Schedule", ("key", "n"), style="dim"), "", "")
@@ -635,8 +742,8 @@ def build_rich_renderable(
             evs = [e for e in evs if state.event_filter in str(e.get("type", "")).lower()]
         _clamp_scroll(state, len(evs), visible_rows)
         tbar = Text.assemble(
-            pill(f" Filter: {state.event_filter} [f] ", ("key", "f"), style=f"bold black on {accent2}"), ("  ", ""),
-            pill(" ℹ Inspect JSON [Enter] ", ("key", "\r"), style="white on grey23"),
+            _ui_btn(f"Filter: {state.event_filter} [f]", ("key", "f"), variant="accent", accent=accent2), ("  ·  ", "grey35"),
+            _ui_btn("Inspect JSON [Enter]", ("key", "\r"), variant="link", accent=accent2),
         )
         et = Table(expand=True, header_style=f"bold {theme}", box=box.SIMPLE, padding=(0, 1), collapse_padding=True)
         et.add_column("", width=2, no_wrap=True)
@@ -653,68 +760,105 @@ def build_rich_renderable(
             hit_e = ("row", idx)
             et.add_row(
                 Text("▶" if sel else " ", style=hit_style(f"bold {accent2}", hit_e)),
-                Text(ts_s, style=hit_style("", hit_e)),
-                Text(str(ev.get("type", "")), style=hit_style("", hit_e)),
+                Text(ts_s, style=hit_style("bold white" if sel else "", hit_e)),
+                Text(str(ev.get("type", "")), style=hit_style("bold white" if sel else "", hit_e)),
                 Text(str(ev.get("job_id") or "-")[:8], style=hit_style("", hit_e)),
                 Text(str(ev.get("queue") or "-"), style=hit_style("", hit_e)),
-                Text(raw_d[:36], style=hit_style("", hit_e)),
-                style="on grey19" if sel else "",
+                Text(raw_d[:36], style=hit_style("dim", hit_e)),
             )
         middle_renderable = Panel(Group(tbar, et), title=f"[bold {theme}]Activity Log ({len(evs)})[/]", border_style=theme, box=box.ROUNDED, padding=(0, 1))
     elif state.view == "settings":
         srows = _settings_rows(mgr, state, cfg)
         _clamp_scroll(state, len(srows), visible_rows)
-        stbl = Table(expand=True, header_style=f"bold {theme}", box=box.SIMPLE, padding=(0, 1), collapse_padding=True)
+        stbl = Table(expand=True, header_style=f"bold {theme}", box=box.SIMPLE, padding=(0, 2), collapse_padding=True)
         stbl.add_column("", width=2, no_wrap=True)
-        stbl.add_column("Setting", width=28, style="bold")
+        stbl.add_column("Setting", width=26, style="bold")
         stbl.add_column("Value", ratio=1)
-        stbl.add_column("Controls", width=18, justify="right", no_wrap=True)
+        stbl.add_column("Controls", width=15, justify="right", no_wrap=True)
         for idx, r in enumerate(srows):
             sel = idx == state.selected_idx
             hit_r = ("row", idx)
             if r["kind"] in ("num", "cycle"):
                 ctrl = Text.assemble(
-                    pill(" ◀ ", ("setting_delta", idx, -1), style="bold white on grey23"),
-                    (" ", ""),
-                    pill(" ▶ ", ("setting_delta", idx, 1), style="bold white on grey23"),
+                    ("[  ", "grey42"),
+                    (" < ", hit_style(f"bold {accent2}", ("setting_delta", idx, -1))),
+                    ("│", "grey35"),
+                    (" > ", hit_style(f"bold {accent2}", ("setting_delta", idx, 1))),
+                    ("  ]", "grey42"),
                 )
             elif r["kind"] == "toggle":
-                ctrl = pill(" Toggle ", ("setting_act", idx), style=f"bold black on {accent2}" if sel else "bold white on grey23")
+                act = ("setting_act", idx)
+                ctrl = Text.assemble(
+                    ("[  ", hit_style("grey42", act)),
+                    ("Toggle", hit_style("bold #3fb950" if sel else "grey85", act)),
+                    ("   ]", hit_style("grey42", act)),
+                )
             elif r["key"] == "web_server":
-                lbl_b = " Stop Web " if state.web_server else " Start Web "
-                ctrl = pill(lbl_b, ("setting_act", idx), style="bold black on red" if state.web_server else "bold black on green")
+                act = ("setting_act", idx)
+                lbl_b = "Stop Web " if state.web_server else "Start Web"
+                c_st = "bold #ff7b72" if state.web_server else "bold #3fb950"
+                ctrl = Text.assemble(
+                    ("[ ", hit_style("grey42", act)),
+                    (lbl_b, hit_style(c_st, act)),
+                    (" ]", hit_style("grey42", act)),
+                )
             elif r["kind"] == "action":
-                ctrl = pill(" Run ", ("setting_act", idx), style="bold white on grey23")
+                act = ("setting_act", idx)
+                ctrl = Text.assemble(
+                    ("[   ", hit_style("grey42", act)),
+                    ("Run…", hit_style("grey85", act)),
+                    ("    ]", hit_style("grey42", act)),
+                )
             else:
-                ctrl = pill(" Edit ", ("setting_act", idx), style="bold white on grey23")
+                act = ("setting_act", idx)
+                ctrl = Text.assemble(
+                    ("[   ", hit_style("grey42", act)),
+                    ("Edit…", hit_style(f"bold {accent2}" if sel else accent2, act)),
+                    ("   ]", hit_style("grey42", act)),
+                )
             stbl.add_row(
                 Text("▶" if sel else " ", style=hit_style(f"bold {accent2}", hit_r)),
-                Text(r["label"], style=hit_style("bold" if sel else "", hit_r)),
-                Text(r["val"], style=hit_style(f"bold {accent2}" if sel else "white", hit_r)),
+                Text(r["label"], style=hit_style("bold #f0f6fc" if sel else "grey85", hit_r)),
+                Text(r["val"], style=hit_style(f"bold {accent2}" if sel else "grey74", hit_r)),
                 ctrl,
-                style="on grey19" if sel else "",
             )
         engines = Text(
-            f"SQLite settings auto-save  ·  aria2c={'yes' if cfg.get('aria2c_available') else 'no'}  ·  yt-dlp={'yes' if cfg.get('ytdlp_available') else 'no'}",
+            f"SQLite auto-save  ·  aria2c={'yes' if cfg.get('aria2c_available') else 'no'}  ·  yt-dlp={'yes' if cfg.get('ytdlp_available') else 'no'}",
             style="dim",
         )
         middle_renderable = Panel(Group(stbl, engines), title=f"[bold {theme}]Control Center Settings[/]", border_style=theme, box=box.ROUNDED, padding=(0, 2))
     else:
-        # Filter + Sort + Search Bar inside Downloads Panel
-        fbar = Text()
+        # Filter + Sort + Search + Save Folder Bar inside Downloads Panel
+        f_pills = []
         for i, f in enumerate(_FILTERS, 1):
-            st_f = f"bold black on {accent2}" if state.status_filter == f else "dim on grey15"
-            fbar.append_text(pill(f" {i}:{f} ", ("filter", f), style=st_f))
-            fbar.append(" ")
-        if pane_width < 88:
-            fbar.append("\n")
-        fbar.append_text(pill(f" ⇅ Sort: {state.sort_by} ", ("key", "o"), style="white on grey19"))
-        fbar.append(" ")
+            if state.status_filter == f:
+                f_pills.append(pill(f" {i}:{f} ", ("filter", f), style=f"bold #0d1117 on {accent2}"))
+            else:
+                f_pills.append(pill(f"{i}:{f}", ("filter", f), style="grey58"))
+        f_pills.append(_ui_btn(f"Sort:{state.sort_by} [o]", ("key", "o"), variant="link", accent=accent2))
         if state.search_query or state.search_mode:
             cursor = "▌" if state.search_mode else ""
-            fbar.append_text(pill(f" /{state.search_query}{cursor} ", ("key", "/"), style="bold black on yellow"))
+            f_pills.append(pill(f" /{state.search_query}{cursor} ", ("key", "/"), style="bold #0d1117 on #d29922"))
         else:
-            fbar.append_text(pill(" Search [/] ", ("key", "/"), style="dim on grey15"))
+            f_pills.append(_ui_btn("Search [/]", ("key", "/"), variant="link", accent=accent2))
+        save_lbl = _short_dir(str(cfg.get("download_dir", ".")), 24)
+        f_pills.append(_ui_btn(f"Save:{save_lbl} [f]", ("inspector_cmd", "open_folder_picker"), variant="link", accent=accent2))
+
+        fbar = Text()
+        fbar_max_w = max(36, pane_width - 4)
+        fbar_cur_w = 0
+        for fp in f_pills:
+            pw = len(fp.plain)
+            sep_s = "  "
+            need = pw + (len(sep_s) if fbar_cur_w > 0 else 0)
+            if fbar_cur_w > 0 and fbar_cur_w + need > fbar_max_w:
+                fbar.append("\n")
+                fbar_cur_w = 0
+            elif fbar_cur_w > 0:
+                fbar.append(sep_s)
+                fbar_cur_w += len(sep_s)
+            fbar.append_text(fp)
+            fbar_cur_w += pw
 
         compact = pane_width < 84
         bar_w = 7 if compact else (8 if wide_split and width < 130 else 11)
@@ -737,7 +881,7 @@ def build_rich_renderable(
         jobs = _filtered_jobs(mgr, state)
         _clamp_scroll(state, len(jobs), visible_rows)
         if not jobs:
-            table.add_row("", "—", pill("no matching downloads — click [+] Add or [≡] Menu", ("key", "a"), style="dim"),
+            table.add_row("", "—", pill("no matching downloads — click + Add [a] or Menu [m]", ("key", "a"), style="dim"),
                           "", "", "", "", *([""] if show_eta else []))
         else:
             window = jobs[state.scroll_offset:state.scroll_offset + visible_rows]
@@ -753,7 +897,7 @@ def build_rich_renderable(
                 speed = f"{_human(j.speed)}/s" if j.speed else "-"
                 size = _human(j.total) if j.total else "-"
                 barcolor = {"failed": "red", "completed": "green", "paused": "magenta", "canceled": "grey50"}.get(st, accent2)
-                row_style = "on grey19" if sel else ("on grey11" if marked else "")
+                row_style = "on #1c2128" if sel else ("on #141920" if marked else "")
                 hit_row = ("row", idx)
                 cells = [
                     Text(mark_glyph, style=hit_style("bold green" if marked else (f"bold {accent2}" if sel else ""), ("mark_row", idx))),
@@ -798,8 +942,8 @@ def build_rich_renderable(
         sections.append(Layout(middle_renderable, name="workspace", ratio=1))
 
     if not hide_deck:
-        deck_title = f"[bold {accent2}]▸ {state.toast}[/]" if (state.toast and time.time() < state.toast_until) else "[dim]Actions (Click any button or press shortcut)[/]"
-        deck_panel = Panel(footer_bar, title=deck_title, border_style=theme, box=box.ROUNDED, padding=(0, 1))
+        deck_title = f"[bold {accent2}]▸ {state.toast}[/]" if (state.toast and time.time() < state.toast_until) else "[grey54]Quick Actions[/]"
+        deck_panel = Panel(footer_bar, title=deck_title, border_style="grey35", box=box.ROUNDED, padding=(0, 1))
         sections.append(Layout(deck_panel, name="footer", size=deck_size))
 
     root.split_column(*sections)
@@ -857,9 +1001,28 @@ def _open_action_menu(mgr, state: _TuiState) -> ModalState:
         {"cat": "Batch", "label": "Clear Completed/Failed/Canceled Records", "cmd": "open_purge_done", "hint": ""},
         {"cat": "Queue", "label": "New Queue (Custom Concurrency & Speed)", "cmd": "open_new_queue", "hint": "Tab→n"},
         {"cat": "Sched", "label": "New Schedule (at/daily/weekly/interval)", "cmd": "open_new_sched", "hint": "Tab→n"},
+        {"cat": "Config", "label": f"Save Folder ({_short_dir(str(_mgr_config(mgr).get('download_dir', '.')), 24)})", "cmd": "open_folder_picker", "hint": "f"},
         {"cat": "Config", "label": "Open Settings Tab (Limits, Theme, Domains)", "cmd": "goto_settings", "hint": "Tab"},
     ]
     return ModalState(kind="menu", action_id="action_menu", title="OpenDL Action Menu", items=items)
+
+
+def _open_folder_picker_modal(mgr, browse_dir: Optional[str] = None) -> ModalState:
+    cfg = _mgr_config(mgr)
+    cur_dl = str(cfg.get("download_dir", ".") or ".")
+    bdir, dir_items = _list_dir_entries(browse_dir or cur_dl)
+    return ModalState(
+        kind="dir_picker",
+        action_id="submit_download_dir",
+        title="Download Storage Location",
+        subtitle="Click a Quick Preset to apply right away, browse folders, or edit path.",
+        fields=[
+            FormField("value", "Save Downloads To", "text", cur_dl, placeholder="e.g. ~/Downloads"),
+            FormField("auto_categorize", "Auto-Sort Subfolders", "toggle", bool(cfg.get("auto_categorize", True))),
+        ],
+        items=dir_items,
+        payload={"presets": _preset_download_dirs(), "browse_dir": bdir, "browse_idx": 0},
+    )
 
 
 def _open_add_modal(mgr, state: _TuiState) -> ModalState:
@@ -873,7 +1036,7 @@ def _open_add_modal(mgr, state: _TuiState) -> ModalState:
             FormField("batch_file", "Batch File (.txt)", "text", "", placeholder="optional path/to/urls.txt"),
             FormField("sequential", "Sequential (1-by-1)", "toggle", mgr.max_concurrent == 1),
             FormField("queue", "Queue", "cycle", "default", options=qnames),
-            FormField("output", "Output Dir", "text", "", placeholder="blank = default + auto-categorize"),
+            FormField("output", "Output Dir", "text", "", placeholder=f"blank = {_short_dir(str(cfg.get('download_dir', '.')), 24)}"),
             FormField("filename", "Filename (1 URL)", "text", "", placeholder="optional override"),
             FormField("backend", "Backend", "cycle", cfg.get("backend", "auto"), options=_BACKENDS),
             FormField("connections", "Connections", "text", str(cfg.get("default_connections", 4))),
@@ -1011,7 +1174,7 @@ def _start_stop_local_web(mgr, state: _TuiState) -> None:
         return
     try:
         from http.server import ThreadingHTTPServer
-        from .daemon import _make_handler, ensure_token
+        from ..web.daemon import _make_handler, ensure_token
         tok = ensure_token(mgr)
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(mgr, tok))
         port = httpd.server_address[1]
@@ -1105,6 +1268,8 @@ def _execute_command(mgr, state: _TuiState, cmd: str, data: dict) -> None:
         state.modal = _open_queue_modal(None)
     elif cmd == "open_new_sched":
         state.modal = _open_schedule_modal(mgr, None)
+    elif cmd == "open_folder_picker":
+        state.modal = _open_folder_picker_modal(mgr)
     elif cmd == "goto_settings":
         state.view = "settings"
         state.selected_idx = 0
@@ -1219,16 +1384,19 @@ def _execute_command(mgr, state: _TuiState, cmd: str, data: dict) -> None:
         if sid and hasattr(mgr, "remove_schedule"):
             mgr.remove_schedule(sid)
             state.notify(f"removed schedule {sid[:8]}")
-    elif cmd == "submit_setting":
-        key = data.get("setting_key")
+    elif cmd in ("submit_setting", "submit_download_dir"):
+        key = "download_dir" if cmd == "submit_download_dir" else data.get("setting_key")
         val = data.get("value")
         if hasattr(mgr, "update_config"):
             if key == "speed_limit":
                 mgr.update_config(speed_limit=parse_bytes(val))
                 state.notify(f"global speed limit = {val}")
             elif key == "download_dir":
-                mgr.update_config(download_dir=str(val))
-                state.notify(f"download dir = {val}")
+                kw = {"download_dir": str(val or "").strip()}
+                if "auto_categorize" in data:
+                    kw["auto_categorize"] = bool(data["auto_categorize"])
+                res = mgr.update_config(**kw)
+                state.notify(f"save folder -> {res.get('download_dir', val)}")
     elif cmd == "submit_domain_limit":
         dom = str(data.get("domain") or "").strip()
         if dom and hasattr(mgr, "set_domain_limit"):
@@ -1313,11 +1481,7 @@ def _handle_settings_key(mgr, state: _TuiState, key: str) -> bool:
                 fields=[FormField("value", "Bytes/sec", "text", _human(cur_sl) if cur_sl else "0", placeholder="0, 500K, 2M")],
             )
         elif sk == "download_dir" and key in ("\r", "\n", " "):
-            state.modal = ModalState(
-                kind="form", action_id="submit_setting", title="Default Download Directory",
-                payload={"setting_key": "download_dir"},
-                fields=[FormField("value", "Directory", "text", str(cfg.get("download_dir", ".")))],
-            )
+            state.modal = _open_folder_picker_modal(mgr)
         elif sk == "domain_limit" and key in ("\r", "\n", " "):
             state.modal = ModalState(
                 kind="form", action_id="submit_domain_limit", title="Per-Domain Speed Limit",
@@ -1349,10 +1513,14 @@ def _handle_settings_key(mgr, state: _TuiState, key: str) -> bool:
 def _handle_mouse_click(mgr, state: Optional[_TuiState], btn: int, col: int, row: int) -> bool:
     if state is None:
         return True
-    if btn == 64:
-        return handle_key(mgr, "UP", state)
-    if btn == 65:
-        return handle_key(mgr, "DOWN", state)
+    if btn in (64, 65):
+        if state.modal is not None and state.modal.kind == "dir_picker":
+            cur = int(state.modal.payload.get("browse_idx", 0))
+            step = -3 if btn == 64 else 3
+            limit = max(0, len(state.modal.items) - 1)
+            state.modal.payload["browse_idx"] = max(0, min(limit, cur + step))
+            return True
+        return handle_key(mgr, "UP" if btn == 64 else "DOWN", state)
     if btn != 0:
         return True
 
@@ -1392,6 +1560,32 @@ def _handle_mouse_click(mgr, state: Optional[_TuiState], btn: int, col: int, row
             state.modal = None
             if cmd != "close":
                 _execute_command(mgr, state, cmd, payload)
+        elif kind == "modal_preset":
+            idx = hit[1]
+            presets = m.payload.get("presets") or []
+            if 0 <= idx < len(presets):
+                chosen = presets[idx]["path"]
+                auto_cat = bool(m.fields[1].value) if len(m.fields) > 1 else None
+                state.modal = None
+                payload = {"value": chosen}
+                if auto_cat is not None:
+                    payload["auto_categorize"] = auto_cat
+                try:
+                    _execute_command(mgr, state, "submit_download_dir", payload)
+                except (ValueError, OSError) as e:
+                    state.notify(f"error: {e}")
+        elif kind == "modal_browse_dir":
+            idx = hit[1]
+            if 0 <= idx < len(m.items):
+                target = str(m.items[idx].get("path") or "")
+                new_bdir, new_items = _list_dir_entries(target)
+                m.payload["browse_dir"] = new_bdir
+                m.payload["browse_idx"] = 0
+                m.items = new_items
+                if target and target != "__DRIVES__" and m.fields:
+                    m.fields[0].value = target
+                    m.focus_idx = 0
+                    m.cursor_pos = len(target)
         elif kind == "modal_field":
             idx = hit[1]
             if 0 <= idx < len(m.fields):
@@ -1760,6 +1954,9 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
                 return True
             if k == "l" and sel_job is not None:
                 state.modal = _open_edit_job_modal(mgr, sel_job)
+                return True
+            if k == "f":
+                state.modal = _open_folder_picker_modal(mgr)
                 return True
 
     # Global shortcuts

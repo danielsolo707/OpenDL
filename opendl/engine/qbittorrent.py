@@ -9,7 +9,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from ..net import urlopen_safe
+from ..core.net import urlopen_safe
 from .http import DownloadError
 
 

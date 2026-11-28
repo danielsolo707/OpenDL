@@ -14,14 +14,14 @@ import urllib.error
 import urllib.request
 
 from opendl import __version__
-from opendl.categorize import categorize
+from opendl.core.categorize import categorize
 from opendl.core import DownloadManager, aria2c_available, ytdlp_available
 from opendl.engine.http import HttpEngine, DownloadError, file_checksum
-from opendl.model import Job, Queue, Schedule, Status
-from opendl.probe import sanitize_filename, detect_protocol
-from opendl.ratelimit import RateLimiter
-from opendl.scheduler import should_fire
-from opendl.store import Store
+from opendl.core.model import Job, Queue, Schedule, Status
+from opendl.core.probe import sanitize_filename, detect_protocol
+from opendl.core.ratelimit import RateLimiter
+from opendl.core.scheduler import should_fire
+from opendl.core.store import Store
 from opendl.tui import smoke
 
 from .rangeserver import start_server
@@ -113,7 +113,7 @@ class TestScheduler(unittest.TestCase):
 
     def test_window(self):
         import datetime
-        from opendl.scheduler import in_window
+        from opendl.core.scheduler import in_window
         night = datetime.datetime(2026, 1, 1, 23, 30)
         day = datetime.datetime(2026, 1, 1, 10, 0)
         s = Schedule(start="22:00", stop="06:00")
@@ -266,7 +266,7 @@ class TestManager(_ServerMixin):
 
 class TestDaemon(_ServerMixin):
     def test_api_token_and_flow(self):
-        from opendl.daemon import _make_handler
+        from opendl.web.daemon import _make_handler
         from http.server import ThreadingHTTPServer
         dl = os.path.join(self.tmp, "dl"); os.makedirs(dl)
         m = DownloadManager(download_dir=dl, db_path=os.path.join(dl, "t.db")); m.start()
@@ -275,7 +275,7 @@ class TestDaemon(_ServerMixin):
         port = httpd.server_address[1]
         t = threading.Thread(target=httpd.serve_forever, daemon=True); t.start()
         self.addCleanup(m.stop); self.addCleanup(httpd.server_close); self.addCleanup(httpd.shutdown)
-        from opendl.net import urlopen_safe
+        from opendl.core.net import urlopen_safe
         base = f"http://127.0.0.1:{port}"
         # unauthorized
         with self.assertRaises(urllib.error.HTTPError):
@@ -366,7 +366,7 @@ class TestSSRFRedirect(TempMixin):
     def test_redirect_guard_blocks_unsafe_target(self):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         import threading
-        from opendl.probe import probe
+        from opendl.core.probe import probe
         TARGET = "http://169.254.169.254/latest/meta-data"
 
         class Redir(BaseHTTPRequestHandler):

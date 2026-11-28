@@ -14,7 +14,7 @@ import os
 import socket
 from urllib.parse import urlparse
 
-from .probe import sanitize_filename
+from ..core.probe import sanitize_filename
 
 
 class UnsafeUrl(Exception):
