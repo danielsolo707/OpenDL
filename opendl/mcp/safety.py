@@ -93,8 +93,7 @@ def validate_url(
         raise UnsafeUrl("empty url")
     p = urlparse(url.strip())
     scheme = p.scheme.lower()
-    low = url.lower()
-    if scheme not in allowed_schemes and not (allow_torrent and (scheme == "magnet" or low.endswith(".torrent"))):
+    if scheme not in allowed_schemes and not (allow_torrent and scheme == "magnet"):
         raise UnsafeUrl(f"scheme not allowed: {scheme!r}")
     if scheme == "file":
         raise UnsafeUrl("file:// not allowed for agent downloads")

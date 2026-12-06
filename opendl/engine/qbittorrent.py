@@ -9,8 +9,8 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from ..core.errors import DownloadError
 from ..core.net import urlopen_safe
-from .http import DownloadError
 
 
 class QBittorrentAdapter:

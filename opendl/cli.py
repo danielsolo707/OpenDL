@@ -28,6 +28,9 @@ def _resolve_dir(args) -> str:
 
 
 def _token_lookup_dir(args) -> str:
+    explicit_db = getattr(args, "db", None) or None
+    if explicit_db:
+        return os.path.dirname(os.path.abspath(os.path.expanduser(explicit_db))) or "."
     explicit = _explicit_dir(args)
     return os.path.abspath(os.path.expanduser(explicit)) if explicit else default_state_dir()
 
@@ -44,6 +47,18 @@ def _mgr(args) -> DownloadManager:
     explicit_db = getattr(args, "db", None) or None
     # Centralize state inside the project folder when launched without explicit -o/--db.
     db_path = explicit_db or (None if explicit_dir else default_db_path())
+    proxy_mode = getattr(args, "proxy_mode", None)
+    proxy_url = getattr(args, "proxy", None)
+    if proxy_url is not None:
+        low_p = proxy_url.strip().lower()
+        if low_p in ("direct", "none", "off"):
+            proxy_mode = "direct"
+            proxy_url = ""
+        elif low_p == "system":
+            proxy_mode = "system"
+            proxy_url = ""
+        else:
+            proxy_mode = proxy_mode or "custom"
     mgr = DownloadManager(
         download_dir=explicit_dir,
         db_path=db_path,
@@ -52,6 +67,8 @@ def _mgr(args) -> DownloadManager:
         backend=backend,
         speed_limit=speed_lim,
         auto_categorize=auto_cat,
+        proxy_mode=proxy_mode,
+        proxy_url=proxy_url,
     )
     domain_limits = list(getattr(args, "domain_limit", None) or []) + list(getattr(args, "sub_domain_limit", None) or [])
     auths = list(getattr(args, "auth", None) or []) + list(getattr(args, "sub_auth", None) or [])
@@ -177,6 +194,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-download-limit", default=argparse.SUPPRESS, help="global speed limit e.g. 500K, 2M, 0")
     p.add_argument("--backend", default=argparse.SUPPRESS, choices=BACKENDS)
     p.add_argument("--no-categorize", action="store_true", default=argparse.SUPPRESS, help="disable auto file categorization")
+    p.add_argument("--proxy-mode", default=argparse.SUPPRESS, choices=["system", "direct", "custom"],
+                   help="proxy mode: system (default), direct, or custom")
+    p.add_argument("--proxy", default=argparse.SUPPRESS, help="proxy URL (e.g. socks5://127.0.0.1:20315 or http://host:port) or 'direct'/'system'")
     p.add_argument("--domain-limit", action="append", default=[], metavar="DOMAIN=RATE",
                    help="per-domain speed limit in bytes/sec (repeatable)")
     p.add_argument("--auth", action="append", default=[], metavar="DOMAIN=USER:PASS",
@@ -202,6 +222,8 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--max-download-limit", default=argparse.SUPPRESS)
         sp.add_argument("--backend", default=argparse.SUPPRESS, choices=BACKENDS)
         sp.add_argument("--no-categorize", action="store_true", default=argparse.SUPPRESS)
+        sp.add_argument("--proxy-mode", default=argparse.SUPPRESS, choices=["system", "direct", "custom"])
+        sp.add_argument("--proxy", default=argparse.SUPPRESS)
         sp.add_argument("--domain-limit", dest="sub_domain_limit", action="append", default=argparse.SUPPRESS)
         sp.add_argument("--auth", dest="sub_auth", action="append", default=argparse.SUPPRESS)
 
@@ -224,6 +246,8 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--checksum-type", default=argparse.SUPPRESS, choices=["sha256", "sha1", "md5", "sha512"])
     a.add_argument("--retries", type=int, default=argparse.SUPPRESS)
     a.add_argument("--category", default=None)
+    a.add_argument("--on-duplicate", default=None, choices=["smart", "resume", "skip", "rename", "overwrite", "error"],
+                   help="duplicate URL policy (default: configured policy / smart)")
     a.add_argument("--aria2-arg", action="append", default=[], metavar="ARG",
                    help="extra aria2c argument for torrents (repeatable)")
     add_post_opts(a)
@@ -272,6 +296,8 @@ def build_parser() -> argparse.ArgumentParser:
     a_f_ret = f.add_argument("--retries", type=int, default=argparse.SUPPRESS)
     _ = a_f_ret
     f.add_argument("--category", default=None)
+    f.add_argument("--on-duplicate", default=None, choices=["smart", "resume", "skip", "rename", "overwrite", "error"],
+                   help="duplicate URL policy (default: configured policy / smart)")
     f.add_argument("--aria2-arg", action="append", default=[], metavar="ARG",
                    help="extra aria2c argument for torrents (repeatable)")
     add_post_opts(f)
@@ -281,7 +307,7 @@ def build_parser() -> argparse.ArgumentParser:
     srv = sub.add_parser("server", help="run headless daemon")
     web = sub.add_parser("web", help="run daemon + web dashboard")
     for _p in (web, srv):
-        _p.add_argument("--port", type=int, default=1700)
+        _p.add_argument("--port", type=int, default=None)
         _p.add_argument("--host", default="127.0.0.1")
         _p.add_argument("--token", default=None)
         _p.add_argument("--cert", default=None, help="TLS certificate file (enables HTTPS)")
@@ -289,6 +315,7 @@ def build_parser() -> argparse.ArgumentParser:
         add_mgr_overrides(_p)
     srv.add_argument("action", nargs="?", default="start", choices=["start", "status", "stop"])
     srv.add_argument("urls", nargs="*")
+    common(srv)
 
     q = sub.add_parser("queue")
     add_mgr_overrides(q)
@@ -298,8 +325,10 @@ def build_parser() -> argparse.ArgumentParser:
     qa.add_argument("--concurrency", type=int, default=4)
     qa.add_argument("--speed-limit", type=int, default=0)
     add_mgr_overrides(qa)
+    common(qa)
     qls = qsub.add_parser("ls")
     add_mgr_overrides(qls)
+    common(qls)
 
     sch = sub.add_parser("schedule")
     add_mgr_overrides(sch)
@@ -383,15 +412,36 @@ def _collect_meta(args) -> dict:
     return meta
 
 
+def _resolved_db_path(args) -> str:
+    explicit_db = getattr(args, "db", None) or None
+    if explicit_db:
+        return os.path.abspath(os.path.expanduser(explicit_db))
+    explicit_dir = _explicit_dir(args)
+    if explicit_dir:
+        return os.path.join(os.path.abspath(os.path.expanduser(explicit_dir)), "opendl.db")
+    return default_db_path()
+
+
 def main(argv: Optional[list] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "mcp":
+        from .mcp.server import main as mcp_main
+        return mcp_main(raw_argv[1:])
+
     args = build_parser().parse_args(argv)
     if args.version or args.command == "version":
         print(f"opendl {__version__}")
         return 0
     if args.command is None:
         from .tui import run_tui
+        from .web.daemon import discover_running_daemon
+        from .web.remote import RemoteMgr
+        live = discover_running_daemon(_resolved_db_path(args))
+        if live:
+            run_tui(RemoteMgr(live["url"], token=live.get("token")))
+            return 0
         mgr = _mgr(args)
-        mgr.start()
+        mgr.start(allow_passive=True)
         try:
             run_tui(mgr)
         finally:
@@ -455,16 +505,24 @@ def main(argv: Optional[list] = None) -> int:
         return 0
 
     if cmd == "server" and args.action == "stop":
+        from .web.daemon import discover_running_daemon
         from .web.remote import RemoteMgr
+        live = discover_running_daemon(_resolved_db_path(args))
         tok = args.token
+        if not tok and live and live.get("token"):
+            tok = live["token"]
         if not tok:
             tok_path = os.path.join(_token_lookup_dir(args), "opendl.token")
             if os.path.exists(tok_path):
                 with open(tok_path, encoding="utf-8") as f:
                     tok = f.read().strip() or None
-        scheme = "https" if args.cert else "http"
+        if args.port is None and live and live.get("url"):
+            target_url = live["url"]
+        else:
+            scheme = "https" if args.cert else "http"
+            target_url = f"{scheme}://{args.host}:{args.port or 1700}"
         try:
-            r = RemoteMgr(f"{scheme}://{args.host}:{args.port}", token=tok)
+            r = RemoteMgr(target_url, token=tok)
             res = r._post("/api/stop", {})
             print("stopped" if res.get("ok") else json.dumps(res))
             return 0
@@ -515,16 +573,28 @@ def main(argv: Optional[list] = None) -> int:
                     dest_dir=getattr(args, "output", None), connections=mgr.default_connections,
                     speed_limit=mgr.speed_limit, backend=mgr.backend,
                     meta=meta or None,
+                    on_duplicate=getattr(args, "on_duplicate", None) or "policy",
                 )
                 added_ids.append(job.id)
-                items.append({"input_index": i, "status": "queued", "id": job.id, "filename": job.filename})
+                act = getattr(job, "_duplicate_action", "queued")
+                dup = bool(getattr(job, "_duplicate", False))
+                items.append({
+                    "input_index": i, "status": job.status.value, "action": act,
+                    "duplicate": dup, "id": job.id, "filename": job.filename,
+                })
                 if not (args.json or args.output_version == 1):
-                    print(f'Input {i}: queued "{job.id}" {job.filename}')
+                    print(f'Input {i}: {act} "{job.id}" {job.filename}')
             ok_wait = True
             if getattr(args, "wait", False) and added_ids:
-                mgr.start()
-                ok_wait = mgr.wait(added_ids)
-                mgr.stop()
+                from .web.daemon import discover_running_daemon
+                from .web.remote import RemoteMgr
+                live = discover_running_daemon(mgr.db_path)
+                if live:
+                    ok_wait = RemoteMgr(live["url"], token=live.get("token")).wait(added_ids)
+                else:
+                    mgr.start(allow_passive=True)
+                    ok_wait = mgr.wait(added_ids)
+                    mgr.stop()
             if args.json or args.output_version == 1:
                 _json(items, version1=args.output_version == 1)
             return 0 if ok_wait else 1
@@ -554,9 +624,15 @@ def main(argv: Optional[list] = None) -> int:
             return 0
 
         if cmd == "wait":
-            mgr.start()
-            ok = mgr.wait(args.ids or None)
-            mgr.stop()
+            from .web.daemon import discover_running_daemon
+            from .web.remote import RemoteMgr
+            live = discover_running_daemon(mgr.db_path)
+            if live:
+                ok = RemoteMgr(live["url"], token=live.get("token")).wait(args.ids or None)
+            else:
+                mgr.start(allow_passive=True)
+                ok = mgr.wait(args.ids or None)
+                mgr.stop()
             if args.json or args.output_version == 1:
                 _json({"ok": ok}, version1=args.output_version == 1)
             return 0 if ok else 1
@@ -619,6 +695,7 @@ def main(argv: Optional[list] = None) -> int:
                         backend=mgr.backend,
                         category=args.category,
                         meta=meta or None,
+                        on_duplicate=getattr(args, "on_duplicate", None) or "policy",
                     )
                     results.append({"url": u, "ok": True, "dest": dest})
                     if not (args.json or args.output_version == 1):
@@ -642,30 +719,56 @@ def main(argv: Optional[list] = None) -> int:
 
         if cmd == "web":
             from .web import daemon
-            mgr.start()
-            daemon.serve(mgr, host=args.host, port=args.port, token=args.token,
+            active = mgr.start(allow_passive=True)
+            if not active:
+                print(
+                    f"Note: another dispatcher holds {mgr.db_path}; web UI running in passive standby mode.",
+                    file=sys.stderr,
+                )
+            daemon.serve(mgr, host=args.host, port=1700 if args.port is None else args.port, token=args.token,
                          certfile=args.cert, keyfile=args.key)
             return 0
 
         if cmd == "server":
             from .web import daemon
             if args.action == "start":
-                mgr.start()
+                active = mgr.start(allow_passive=True)
+                if not active:
+                    print(
+                        f"Note: another dispatcher holds {mgr.db_path}; server running in passive standby mode.",
+                        file=sys.stderr,
+                    )
                 for u in args.urls:
-                    mgr.add(u)
-                daemon.serve(mgr, host=args.host, port=args.port, token=args.token,
+                    mgr.add(u, on_duplicate="policy")
+                daemon.serve(mgr, host=args.host, port=1700 if args.port is None else args.port, token=args.token,
                              certfile=args.cert, keyfile=args.key)
             elif args.action == "status":
-                print(json.dumps(mgr.stats(), indent=2))
+                from .web.remote import RemoteMgr
+                live = daemon.discover_running_daemon(mgr.db_path)
+                if live:
+                    try:
+                        st = RemoteMgr(live["url"], token=live.get("token")).stats()
+                    except Exception:
+                        st = mgr.stats()
+                    print(json.dumps({"running": True, "pid": live.get("pid"), "port": live.get("port"), "url": live.get("url"), "db": mgr.db_path, **st}, indent=2))
+                else:
+                    print(json.dumps({"running": False, "db": mgr.db_path, **mgr.stats()}, indent=2))
             return 0
 
         if cmd == "queue":
             if args.qaction == "add":
-                mgr.add_queue(Queue(name=args.name, concurrency=args.concurrency, speed_limit=args.speed_limit))
-                print(f"queue {args.name} added")
+                q = mgr.add_queue(Queue(name=args.name, concurrency=args.concurrency, speed_limit=args.speed_limit))
+                if args.json or args.output_version == 1:
+                    _json({"ok": True, "queue": q.__dict__}, version1=args.output_version == 1)
+                else:
+                    print(f"queue {args.name} added")
             else:
-                for q in mgr.list_queues():
-                    print(f"{q.name}\tconcurrency={q.concurrency}\tspeed_limit={q.speed_limit}")
+                queues = [q.__dict__ for q in mgr.list_queues()]
+                if args.json or args.output_version == 1:
+                    _json(queues, version1=args.output_version == 1)
+                else:
+                    for q in mgr.list_queues():
+                        print(f"{q.name}\tconcurrency={q.concurrency}\tspeed_limit={q.speed_limit}")
             return 0
 
         if cmd == "schedule":
@@ -739,7 +842,10 @@ def main(argv: Optional[list] = None) -> int:
             _json({
                 "download_dir": mgr.download_dir, "db": mgr.db_path, "max_concurrent": mgr.max_concurrent,
                 "default_connections": mgr.default_connections, "backend": mgr.backend, "speed_limit": mgr.speed_limit,
-                "auto_categorize": mgr.auto_categorize, "aria2c_available": aria2c_available(),
+                "auto_categorize": mgr.auto_categorize, "proxy_mode": getattr(mgr, "proxy_mode", "system"),
+                "proxy_url": getattr(mgr, "proxy_url", ""),
+                "duplicate_policy": getattr(mgr, "duplicate_policy", "smart"),
+                "aria2c_available": aria2c_available(),
                 "ytdlp_available": ytdlp_available(), "version": __version__, "output_schema": OUTPUT_SCHEMA_VERSION,
             })
             return 0
@@ -750,7 +856,13 @@ def main(argv: Optional[list] = None) -> int:
 
         if cmd == "tui":
             from .tui import run_tui
-            mgr.start()
+            from .web.daemon import discover_running_daemon
+            from .web.remote import RemoteMgr
+            live = discover_running_daemon(mgr.db_path)
+            if live:
+                run_tui(RemoteMgr(live["url"], token=live.get("token")), interval=args.interval)
+                return 0
+            mgr.start(allow_passive=True)
             try:
                 run_tui(mgr, interval=args.interval)
             finally:

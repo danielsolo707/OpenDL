@@ -8,7 +8,7 @@ import shutil
 import tempfile
 import unittest
 
-from .rangeserver import start_server
+from tests.rangeserver import start_server
 
 try:
     from opendl.mcp.server import build_mcp, mcp_available
@@ -288,6 +288,48 @@ class TestTokenVerifier(unittest.TestCase):
         self.assertIn("error", lines[0])
         self.assertEqual(lines[1].get("id"), 2)
         self.assertEqual(lines[1]["result"]["serverInfo"]["name"], "opendl")
+        from opendl import __version__
+        self.assertEqual(lines[1]["result"]["serverInfo"]["version"], __version__)
+
+    def test_default_db_is_unified_and_purge_completed_blocks_outside_root(self):
+        from opendl.core.manager import default_db_path
+        from opendl.core.model import Job, Status
+        from opendl.mcp.server import main as mcp_main
+
+        # Default DB unification: default_db_path() is opendl.db
+        self.assertTrue(default_db_path().endswith(os.sep + "opendl.db"))
+
+        # Seed out-of-root FAILED and COMPLETED files in another dir
+        outside_dir = tempfile.mkdtemp(prefix="opendl-outside-")
+        self.addCleanup(shutil.rmtree, outside_dir, ignore_errors=True)
+        secret_failed = os.path.join(outside_dir, "keep-failed.txt")
+        secret_done = os.path.join(outside_dir, "keep-done.txt")
+        with open(secret_failed, "wb") as f:
+            f.write(b"important1")
+        with open(secret_done, "wb") as f:
+            f.write(b"important2")
+
+        dl = tempfile.mkdtemp(prefix="opendl-mcp-purge-")
+        self.addCleanup(shutil.rmtree, dl, ignore_errors=True)
+        from opendl.core import DownloadManager
+        mgr = DownloadManager(download_dir=dl, db_path=os.path.join(dl, "u.db"))
+        self.addCleanup(mgr.store.close)
+        j_fail = Job(url="https://example.com/f", dest=secret_failed, status=Status.FAILED)
+        j_done = Job(url="https://example.com/d", dest=secret_done, status=Status.COMPLETED)
+        mgr.store.upsert_job(j_fail)
+        mgr.store.upsert_job(j_done)
+
+        async def run():
+            from fastmcp import Client
+            async with Client(build_mcp(mgr, allowed_roots=[dl], allow_private=True)) as c:
+                res = await c.call_tool("opendl_purge_completed", {"remove_files": True})
+                return res.data
+
+        out = asyncio.run(run())
+        self.assertFalse(out["ok"])
+        self.assertIn("outside allowed roots", out["error"])
+        self.assertTrue(os.path.exists(secret_failed))
+        self.assertTrue(os.path.exists(secret_done))
 
 
 if __name__ == "__main__":

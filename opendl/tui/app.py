@@ -61,6 +61,8 @@ _THEMES = {
 }
 _THEME_LIST = list(_THEMES.keys())
 _BACKENDS = ["auto", "http", "aria2", "ytdlp", "qbittorrent"]
+_PROXY_MODES = ["system", "direct", "custom"]
+_DUP_POLICIES = ["smart", "resume", "skip", "rename", "overwrite"]
 _CSUM_TYPES = ["sha256", "sha1", "md5", "sha512"]
 _FILTERS = ("all", "active", "queued", "paused", "failed", "completed")
 _SORTS = ("created_desc", "created_asc", "priority", "progress", "speed", "size", "status", "name")
@@ -177,6 +179,8 @@ def _settings_rows(mgr, state: _TuiState, cfg: dict) -> list[dict]:
         {"key": "speed_limit", "label": "Global Speed Limit", "val": _human(cfg.get("speed_limit", 0)) + "/s" if cfg.get("speed_limit") else "unlimited", "kind": "form"},
         {"key": "default_connections", "label": "Default Connections", "val": str(cfg.get("default_connections", 4)), "kind": "num"},
         {"key": "backend", "label": "Default Backend", "val": str(cfg.get("backend", "auto")), "kind": "cycle"},
+        {"key": "proxy_mode", "label": "Proxy Mode", "val": str(cfg.get("proxy_mode", "system")) + (f" ({cfg.get('proxy_url')})" if cfg.get("proxy_mode") == "custom" and cfg.get("proxy_url") else ""), "kind": "cycle"},
+        {"key": "duplicate_policy", "label": "Duplicate URL Policy", "val": str(cfg.get("duplicate_policy", "smart")), "kind": "cycle"},
         {"key": "download_dir", "label": "Download Directory", "val": str(cfg.get("download_dir", ".")), "kind": "form"},
         {"key": "auto_categorize", "label": "Auto Categorize", "val": "ON" if cfg.get("auto_categorize", True) else "OFF", "kind": "toggle"},
         {"key": "tui_theme", "label": "TUI Theme", "val": str(state.theme_override or cfg.get("tui_theme", "magenta")), "kind": "cycle"},
@@ -861,19 +865,19 @@ def build_rich_renderable(
             fbar_cur_w += pw
 
         compact = pane_width < 84
-        bar_w = 7 if compact else (8 if wide_split and width < 130 else 11)
+        bar_w = 5 if compact else (8 if wide_split and width < 130 else 11)
         prog_col_w = bar_w + 7
         table = Table(
             expand=True, header_style=f"bold {theme}", box=box.SIMPLE,
             padding=(0, 1), collapse_padding=True, pad_edge=False, show_lines=False,
         )
-        table.add_column("", width=2, no_wrap=True)
-        table.add_column("ID", style="dim", width=8, no_wrap=True)
-        table.add_column("File", ratio=1, min_width=18, overflow="ellipsis", no_wrap=True)
-        table.add_column("Status", width=11, no_wrap=True)
+        table.add_column("", width=1 if compact else 2, no_wrap=True)
+        table.add_column("ID", style="dim", width=6 if compact else 8, no_wrap=True)
+        table.add_column("File", ratio=1, min_width=14 if compact else 18, overflow="ellipsis", no_wrap=True)
+        table.add_column("Status", width=10 if compact else 11, no_wrap=True)
         table.add_column("Progress", width=prog_col_w, no_wrap=True)
-        table.add_column("Speed", width=8, justify="right", no_wrap=True)
-        table.add_column("Size", width=7, justify="right", no_wrap=True)
+        table.add_column("Speed", width=7 if compact else 8, justify="right", no_wrap=True)
+        table.add_column("Size", width=6 if compact else 7, justify="right", no_wrap=True)
         show_eta = (width >= 132) or (not wide_split and pane_width >= 88)
         if show_eta:
             table.add_column("ETA", width=7, justify="right", no_wrap=True)
@@ -1168,16 +1172,23 @@ def _start_stop_local_web(mgr, state: _TuiState) -> None:
             state.web_server.server_close()
         except Exception:
             pass
+        try:
+            from ..web.daemon import remove_daemon_info
+            if getattr(mgr, "db_path", None):
+                remove_daemon_info(mgr.db_path, only_pid=os.getpid())
+        except Exception:
+            pass
         state.web_server = None
         state.web_url = None
         state.notify("Web Dashboard stopped")
         return
     try:
-        from http.server import ThreadingHTTPServer
-        from ..web.daemon import _make_handler, ensure_token
+        from ..web.daemon import _ReuseThreadingHTTPServer, _make_handler, ensure_token, write_daemon_info
         tok = ensure_token(mgr)
-        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(mgr, tok))
+        httpd = _ReuseThreadingHTTPServer(("127.0.0.1", 0), _make_handler(mgr, tok))
         port = httpd.server_address[1]
+        if getattr(mgr, "db_path", None):
+            write_daemon_info(mgr, "127.0.0.1", port, "http")
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         state.web_server = httpd
         state.web_url = f"http://127.0.0.1:{port}/?token={tok}"
@@ -1308,6 +1319,8 @@ def _execute_command(mgr, state: _TuiState, cmd: str, data: dict) -> None:
         fname = str(data.get("filename") or "").strip() or None
         csum = str(data.get("checksum") or "").strip() or None
         added = 0
+        resumed = 0
+        existing_cnt = 0
         for u in urls:
             kw = dict(
                 queue=data.get("queue") or "default",
@@ -1320,10 +1333,25 @@ def _execute_command(mgr, state: _TuiState, cmd: str, data: dict) -> None:
                 checksum=csum if len(urls) == 1 else None,
                 checksum_type=data.get("checksum_type") or "sha256",
                 meta=meta,
+                on_duplicate="policy",
             )
-            mgr.add(u, **kw)
-            added += 1
-        state.notify(f"queued {added} download(s){' [Sequential 1-by-1]' if data.get('sequential') else ''}")
+            job = mgr.add(u, **kw)
+            act = getattr(job, "_duplicate_action", "queued")
+            if act == "resumed":
+                resumed += 1
+            elif getattr(job, "_duplicate", False):
+                existing_cnt += 1
+            else:
+                added += 1
+        parts = []
+        if added:
+            parts.append(f"queued {added}")
+        if resumed:
+            parts.append(f"resumed {resumed}")
+        if existing_cnt:
+            parts.append(f"existing {existing_cnt}")
+        summary = ", ".join(parts) or "processed 0"
+        state.notify(f"{summary} download(s){' [Sequential 1-by-1]' if data.get('sequential') else ''}")
     elif cmd == "submit_edit_job":
         jid = data.get("job_id")
         if jid and hasattr(mgr, "update_job"):
@@ -1391,6 +1419,9 @@ def _execute_command(mgr, state: _TuiState, cmd: str, data: dict) -> None:
             if key == "speed_limit":
                 mgr.update_config(speed_limit=parse_bytes(val))
                 state.notify(f"global speed limit = {val}")
+            elif key == "proxy_url":
+                mgr.update_config(proxy_mode="custom", proxy_url=str(val or "").strip())
+                state.notify(f"custom proxy = {val}")
             elif key == "download_dir":
                 kw = {"download_dir": str(val or "").strip()}
                 if "auto_categorize" in data:
@@ -1455,6 +1486,28 @@ def _handle_settings_key(mgr, state: _TuiState, key: str) -> bool:
             if hasattr(mgr, "update_config"):
                 mgr.update_config(backend=nxt)
             state.notify(f"backend = {nxt}")
+        elif sk == "proxy_mode":
+            if key in ("\r", "\n"):
+                state.modal = ModalState(
+                    kind="form", action_id="submit_setting", title="Custom Proxy URL",
+                    subtitle="Leave blank or use system/direct mode via Left/Right.",
+                    payload={"setting_key": "proxy_url"},
+                    fields=[FormField("value", "Proxy URL", "text", str(cfg.get("proxy_url") or ""), placeholder="socks5://127.0.0.1:20315 or http://127.0.0.1:8080")],
+                )
+            else:
+                cur = str(cfg.get("proxy_mode", "system"))
+                idx = _PROXY_MODES.index(cur) if cur in _PROXY_MODES else 0
+                nxt = _PROXY_MODES[(idx + delta) % len(_PROXY_MODES)]
+                if hasattr(mgr, "update_config"):
+                    mgr.update_config(proxy_mode=nxt)
+                state.notify(f"proxy_mode = {nxt}")
+        elif sk == "duplicate_policy":
+            cur = str(cfg.get("duplicate_policy", "smart"))
+            idx = _DUP_POLICIES.index(cur) if cur in _DUP_POLICIES else 0
+            nxt = _DUP_POLICIES[(idx + delta) % len(_DUP_POLICIES)]
+            if hasattr(mgr, "update_config"):
+                mgr.update_config(duplicate_policy=nxt)
+            state.notify(f"duplicate_policy = {nxt}")
         elif sk == "auto_categorize":
             nxt = not bool(cfg.get("auto_categorize", True))
             if hasattr(mgr, "update_config"):
@@ -2388,6 +2441,12 @@ def run_tui(mgr, interval: float = 1.0):
                     state.web_server.server_close()
                 except Exception:
                     pass
+                try:
+                    from ..web.daemon import remove_daemon_info
+                    if getattr(mgr, "db_path", None):
+                        remove_daemon_info(mgr.db_path, only_pid=os.getpid())
+                except Exception:
+                    pass
         return
 
     with _RawStdin(mouse=False):
@@ -2417,6 +2476,12 @@ def run_tui(mgr, interval: float = 1.0):
                 try:
                     state.web_server.shutdown()
                     state.web_server.server_close()
+                except Exception:
+                    pass
+                try:
+                    from ..web.daemon import remove_daemon_info
+                    if getattr(mgr, "db_path", None):
+                        remove_daemon_info(mgr.db_path, only_pid=os.getpid())
                 except Exception:
                     pass
 

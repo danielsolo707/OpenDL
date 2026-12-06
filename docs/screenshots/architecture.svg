@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 340" width="920" height="340">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#080c16"/>
+      <stop offset="100%" stop-color="#0e1629"/>
+    </linearGradient>
+    <linearGradient id="card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1b2644"/>
+      <stop offset="100%" stop-color="#10172b"/>
+    </linearGradient>
+    <linearGradient id="core" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2c3775"/>
+      <stop offset="50%" stop-color="#143a4d"/>
+      <stop offset="100%" stop-color="#194238"/>
+    </linearGradient>
+    <filter id="sh" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+  <rect width="920" height="340" rx="22" fill="url(#bg)"/>
+  <text x="36" y="42" fill="#eef2ff" font-family="system-ui,sans-serif" font-size="20" font-weight="700">Open<tspan fill="#8d9bff">DL</tspan> Architecture</text>
+  <text x="218" y="42" fill="#8ca0cc" font-family="system-ui,sans-serif" font-size="13">Unified Download Manager for Humans &amp; AI Agents</text>
+
+  <!-- Layer 1: Surfaces -->
+  <g filter="url(#sh)" font-family="system-ui,sans-serif">
+    <rect x="36" y="68" width="195" height="68" rx="16" fill="url(#card)" stroke="#8d9bff" stroke-opacity="0.35"/>
+    <text x="54" y="96" fill="#eaf0ff" font-size="14" font-weight="700">CLI (opendl)</text>
+    <text x="54" y="117" fill="#9fb2d9" font-size="11.5">Scriptable · Batch · JSON</text>
+
+    <rect x="252" y="68" width="195" height="68" rx="16" fill="url(#card)" stroke="#38e8df" stroke-opacity="0.35"/>
+    <text x="270" y="96" fill="#eaf0ff" font-size="14" font-weight="700">TUI Control Center</text>
+    <text x="270" y="117" fill="#9fb2d9" font-size="11.5">Rich Split View · Mouse</text>
+
+    <rect x="468" y="68" width="195" height="68" rx="16" fill="url(#card)" stroke="#c084fc" stroke-opacity="0.35"/>
+    <text x="486" y="96" fill="#eaf0ff" font-size="14" font-weight="700">Sea Glass Web UI</text>
+    <text x="486" y="117" fill="#9fb2d9" font-size="11.5">6 Themes · Live Chunks</text>
+
+    <rect x="684" y="68" width="200" height="68" rx="16" fill="url(#card)" stroke="#34d399" stroke-opacity="0.4"/>
+    <text x="702" y="96" fill="#eaf0ff" font-size="14" font-weight="700">MCP Server (28 Tools)</text>
+    <text x="702" y="117" fill="#9fb2d9" font-size="11.5">SSRF Guard · Root Sandbox</text>
+  </g>
+
+  <!-- Connector Arrows -->
+  <g stroke="#5b73a8" stroke-width="2" opacity="0.7">
+    <line x1="133" y1="136" x2="133" y2="164"/>
+    <line x1="350" y1="136" x2="350" y2="164"/>
+    <line x1="565" y1="136" x2="565" y2="164"/>
+    <line x1="784" y1="136" x2="784" y2="164"/>
+    <line x1="250" y1="230" x2="250" y2="254"/>
+    <line x1="460" y1="230" x2="460" y2="254"/>
+    <line x1="670" y1="230" x2="670" y2="254"/>
+  </g>
+
+  <!-- Layer 2: Core -->
+  <g filter="url(#sh)" font-family="system-ui,sans-serif">
+    <rect x="36" y="164" width="848" height="66" rx="18" fill="url(#core)" stroke="#67e8f9" stroke-opacity="0.4"/>
+    <text x="58" y="193" fill="#ffffff" font-size="15" font-weight="700">Pure-Stdlib DownloadManager Core + SQLite WAL Store</text>
+    <text x="58" y="214" fill="#cde8f5" font-size="12">Token-Bucket Rate Limiter · Queues · Scheduler · SHA-256 Checksum · Auto-Categorize · Webhooks &amp; Hooks</text>
+  </g>
+
+  <!-- Layer 3: Engines -->
+  <g filter="url(#sh)" font-family="system-ui,sans-serif">
+    <rect x="36" y="254" width="200" height="58" rx="15" fill="url(#card)" stroke="#38e8df" stroke-opacity="0.3"/>
+    <text x="54" y="280" fill="#67e8f9" font-size="13.5" font-weight="700">HTTP(S) Engine</text>
+    <text x="54" y="299" fill="#9fb2d9" font-size="11">Segmented · Resume · Mirrors</text>
+
+    <rect x="252" y="254" width="200" height="58" rx="15" fill="url(#card)" stroke="#fbbf24" stroke-opacity="0.3"/>
+    <text x="270" y="280" fill="#fde68a" font-size="13.5" font-weight="700">aria2c Backend</text>
+    <text x="270" y="299" fill="#9fb2d9" font-size="11">BitTorrent · Magnet · FTP</text>
+
+    <rect x="468" y="254" width="200" height="58" rx="15" fill="url(#card)" stroke="#fb7185" stroke-opacity="0.3"/>
+    <text x="486" y="280" fill="#fda4af" font-size="13.5" font-weight="700">yt-dlp Backend</text>
+    <text x="486" y="299" fill="#9fb2d9" font-size="11">Video &amp; Audio Extraction</text>
+
+    <rect x="684" y="254" width="200" height="58" rx="15" fill="url(#card)" stroke="#34d399" stroke-opacity="0.3"/>
+    <text x="702" y="280" fill="#6ee7b7" font-size="13.5" font-weight="700">qBittorrent</text>
+    <text x="702" y="299" fill="#9fb2d9" font-size="11">WebUI API Integration</text>
+  </g>
+</svg>

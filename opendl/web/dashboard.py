@@ -7,34 +7,19 @@ DASHBOARD_HTML = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>OpenDL — Sea Glass Control Center</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
-/* ═════════════ Registered custom properties for smooth theme, depth & glow animation ═════════════ */
-@property --a    { syntax:'<color>';  inherits:false; initial-value:#161e34; }
-@property --b    { syntax:'<color>';  inherits:false; initial-value:#0c1121; }
-@property --ink  { syntax:'<color>';  inherits:false; initial-value:#eaf0ff; }
-@property --acc  { syntax:'<color>';  inherits:true;  initial-value:#8a9bff; }
-@property --d    { syntax:'<number>'; inherits:false; initial-value:1; }
-@property --glow { syntax:'<number>'; inherits:false; initial-value:0; }
-
+/* ═════════════ Motion, Depth & GPU-Friendly Variables ═════════════ */
 :root {
   --spring-snap:linear(0, 0.0256, 0.0908, 0.181, 0.2845, 0.3924, 0.4982, 0.5973, 0.687, 0.7657, 0.8327, 0.8883, 0.933, 0.9679, 0.9942, 1.0131, 1.0258, 1.0336, 1.0375, 1.0384, 1.0372, 1.0346, 1.031, 1.027, 1.0228, 1.0188, 1.015, 1.0116, 1.0087, 1.0061, 1.0041, 1.0024, 1.0011, 1.0001, 0.9994, 0.999, 1);
   --spring-pop:linear(0, 0.0528, 0.1847, 0.3595, 0.5471, 0.7252, 0.8787, 0.9995, 1.0851, 1.1372, 1.1604, 1.1608, 1.145, 1.1194, 1.0894, 1.0591, 1.0319, 1.0094, 0.9925, 0.9813, 0.9752, 0.9734, 0.9748, 0.9783, 0.9829, 0.9879, 0.9926, 0.9967, 0.9999, 1.0022, 1.0036, 1.0043, 1.0043, 1.0039, 1.0032, 1.0024, 1);
   --spring-soft:linear(0, 0.018, 0.064, 0.1284, 0.2036, 0.2839, 0.3651, 0.4441, 0.5189, 0.5882, 0.6513, 0.7078, 0.7577, 0.8013, 0.8389, 0.871, 0.8981, 0.9207, 0.9395, 0.9548, 0.9672, 0.9771, 0.9848, 0.9908, 0.9954, 0.9988, 1.0013, 1.0029, 1.004, 1.0047, 1.005, 1.005, 1.0049, 1.0046, 1.0043, 1.0039, 1);
   --spring-wob:linear(0, 0.0907, 0.311, 0.5851, 0.8503, 1.0638, 1.204, 1.2683, 1.2678, 1.2215, 1.1507, 1.0747, 1.0081, 0.9596, 0.9321, 0.9243, 0.9318, 0.9488, 0.9696, 0.9895, 1.0055, 1.0158, 1.0204, 1.0202, 1.0165, 1.0111, 1.0054, 1.0004, 0.9968, 0.9948, 0.9943, 0.9949, 0.9962, 0.9978, 0.9993, 1.0005, 1);
-  --t-snap:.36s; --t-pop:.56s; --t-soft:.46s; --t-wob:.62s;
+  --t-snap:.26s; --t-pop:.34s; --t-soft:.30s; --t-wob:.40s;
   --out:cubic-bezier(.16,1,.3,1); --in:cubic-bezier(.5,0,.75,0); --io:cubic-bezier(.65,0,.35,1);
 
   --bg:#070a12;
   --bg-glow:rgba(105,118,255,.13);
   --bg-glow2:rgba(34,211,238,.08);
-  --fx:50vw; --fy:30vh;
-
-  /* 3-layer SVG procedural frost: crystalline sparkle · tumbled tooth · soft cloud mottling */
-  --grain-w:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='1.28' numOctaves='2' seed='13' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 3.6 0 0 0 -2.45'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
-  --grain-d:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.88' numOctaves='2' seed='7' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 .06 0 .9 0 0 -.55'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
-  --grain-m:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='480' height='480'%3E%3Cfilter id='n' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.013' numOctaves='3' seed='4' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .85 0 0 0 0 .92 0 0 0 0 1 1.4 0 0 0 -.62'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
 }
 @supports not (transition-timing-function:linear(0,1)){
   :root{
@@ -52,55 +37,50 @@ DASHBOARD_HTML = r"""<!doctype html>
 *::-webkit-scrollbar-thumb:hover{background:var(--sb-thumb-hi, rgba(165,190,255,.38))}
 *::-webkit-scrollbar-corner{background:transparent}
 .sidebar::-webkit-scrollbar{width:3px}
-html,body{height:100%}
+html,body{height:100%;width:100%;background:var(--bg)}
+:root:fullscreen,html:fullscreen{background:var(--bg)}
 body{
   background:var(--bg);
   color:var(--surf-i, #eaf0ff);
-  font-family:'DM Sans',system-ui,-apple-system,'Segoe UI',sans-serif;
+  font-family:'Segoe UI Variable','Segoe UI',system-ui,-apple-system,BlinkMacSystemFont,sans-serif;
   -webkit-font-smoothing:antialiased;
   overflow:hidden;
-  transition:background .78s var(--io), color .48s var(--io);
+  transition:background .32s var(--io), color .24s var(--io);
 }
 body::before{
   content:''; position:fixed; inset:0; pointer-events:none; z-index:0;
   background:
     radial-gradient(ellipse 65% 55% at 15% 10%, var(--bg-glow), transparent 72%),
     radial-gradient(ellipse 58% 52% at 86% 88%, var(--bg-glow2), transparent 70%);
-  transition:background .78s var(--io), opacity .6s var(--io);
 }
 
-/* Lunar Pointer Spotlight Veil + Bloom */
+/* GPU-Composited Pointer Spotlight (Zero Paint Cost on Move) */
 #spotlight-veil{
   position:fixed; inset:0; pointer-events:none; z-index:44; opacity:0;
-  background:radial-gradient(circle 340px at var(--fx) var(--fy),
-    rgba(255,255,255,0) 0%,
-    rgba(10,16,32,.08) 42%,
-    rgba(3,6,14,.56) 100%);
-  transition:opacity .52s var(--out);
+  background:radial-gradient(circle at center, rgba(10,16,32,0) 35%, rgba(3,6,14,.42) 100%);
+  transition:opacity .28s var(--out);
 }
 #spotlight-bloom{
-  position:fixed; inset:0; pointer-events:none; z-index:45; opacity:0;
-  mix-blend-mode:screen;
-  background:radial-gradient(circle 340px at var(--fx) var(--fy), rgba(185,215,255,.18), rgba(110,165,255,.05) 46%, transparent 72%);
-  transition:opacity .45s var(--out);
+  position:fixed; top:0; left:0; width:640px; height:640px; margin:-320px 0 0 -320px;
+  border-radius:50%; pointer-events:none; z-index:45; opacity:0; display:none;
+  transform:translate3d(50vw, 30vh, 0);
+  background:radial-gradient(circle, rgba(185,215,255,.17), rgba(110,165,255,.045) 48%, transparent 72%);
+  transition:opacity .25s var(--out);
 }
 body.spotlight-on #spotlight-veil,
 body.spotlight-on #spotlight-bloom{opacity:1}
+body.spotlight-on #spotlight-bloom{display:block;will-change:transform,opacity}
 body.theme-light #spotlight-veil{
-  background:radial-gradient(circle 320px at var(--fx) var(--fy),
-    rgba(255,244,218,0) 0%,
-    rgba(36,24,18,.34) 70%,
-    rgba(22,15,12,.62) 100%);
+  background:radial-gradient(circle at center, rgba(255,244,218,0) 40%, rgba(22,15,12,.34) 100%);
 }
 body.theme-light #spotlight-bloom{
-  mix-blend-mode:soft-light;
-  background:radial-gradient(circle 260px at var(--fx) var(--fy), rgba(255,246,214,.8), rgba(255,226,170,.2) 48%, transparent 74%);
+  background:radial-gradient(circle, rgba(255,246,214,.42), rgba(255,226,170,.12) 48%, transparent 74%);
 }
 
 button,input,select,textarea{font:inherit;color:inherit}
 button{border:0;background:none;cursor:pointer;touch-action:manipulation}
 button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--ind-acc);outline-offset:2px}
-.mono{font-family:'JetBrains Mono',ui-monospace,SFMono-Regular,monospace;font-variant-numeric:tabular-nums}
+.mono{font-family:'Cascadia Mono','Consolas',ui-monospace,SFMono-Regular,monospace;font-variant-numeric:tabular-nums}
 svg.i{width:17px;height:17px;flex:none;fill:currentColor;overflow:visible;transition:scale var(--t-pop) var(--spring-pop),rotate var(--t-pop) var(--spring-pop)}
 
 /* ═════════════ Palette Slots ═════════════ */
@@ -112,68 +92,62 @@ svg.i{width:17px;height:17px;flex:none;fill:currentColor;overflow:visible;transi
 .c-emerald { --a:var(--eme-a);  --b:var(--eme-b);  --ink:var(--eme-i);  --acc:var(--eme-acc); }
 .c-coral   { --a:var(--cor-a);  --b:var(--cor-b);  --ink:var(--cor-i);  --acc:var(--cor-acc); }
 
-/* ═════════════ SEA GLASS MATERIAL (8 Pillars: Dark + Light Adaptive) ═════════════ */
+/* ═════════════ SEA GLASS MATERIAL (Fast Composited Dark + Light Adaptive) ═════════════ */
 .glass{
   position:relative; isolation:isolate;
-  --sx:5; --sy:9; --d:1; --r:20px; --s:.35; --td:0s; --glow:0; --i:0;
-  scale:1; translate:0 0;
-  border-radius:
-    calc(var(--r)*(1 + .06*var(--s))) calc(var(--r)*(1 - .06*var(--s))) calc(var(--r)*(1 + .06*var(--s))) calc(var(--r)*(1 - .06*var(--s)))
-    / calc(var(--r)*(1 - .05*var(--s))) calc(var(--r)*(1 + .05*var(--s))) calc(var(--r)*(1 - .05*var(--s))) calc(var(--r)*(1 + .05*var(--s)));
+  --r:20px; --s:.35; --i:0;
+  border-radius:var(--r);
+  border:1px solid var(--rim-soft, rgba(255,255,255,.10));
   background:
-    radial-gradient(ellipse 62% 84% at calc(28% - var(--sx)*1.4%) calc(6% - var(--sy)*.55%),
-      rgba(255,255,255,calc(var(--spec-base, .15) + var(--glow)*.16)), rgba(255,255,255,0) 64%),
-    radial-gradient(ellipse 105% 130% at 50% 35%,
-      rgba(220,235,255,var(--haze-base, .055)), rgba(255,255,255,0) 70%),
-    linear-gradient(168deg, var(--a) 0%, var(--b) 100%);
-  color:var(--ink);
+    radial-gradient(ellipse 80% 70% at 24% 8%, rgba(255,255,255,var(--spec-base, .12)), rgba(255,255,255,0) 64%),
+    linear-gradient(168deg, var(--a, #161e34) 0%, var(--b, #0c1121) 100%);
+  color:var(--ink, #eaf0ff);
   box-shadow:
-    calc(var(--sx)*var(--d)*.3px) calc(var(--sy)*var(--d)*.36px) 3px var(--sh-contact, rgba(0,0,0,.5)),
-    calc(var(--sx)*var(--d)*1px)  calc(var(--sy)*var(--d)*1px)   14px -3px var(--sh-mid, rgba(0,0,0,.55)),
-    calc(var(--sx)*var(--d)*2px)  calc(var(--sy)*var(--d)*2.1px) 32px -8px var(--sh-far, rgba(0,0,0,.48)),
-    0 calc(9px*var(--d)) 24px -10px color-mix(in srgb, var(--acc) calc(32% + var(--glow)*20%), transparent),
-    inset calc(var(--sx)*-.2px) calc(var(--sy)*-.22px) 2px var(--rim-hi, rgba(255,255,255,.25)),
-    inset calc(var(--sx)*-.8px) calc(var(--sy)*-.9px) 12px var(--rim-soft, rgba(255,255,255,.07)),
-    inset calc(var(--sx)*.42px) calc(var(--sy)*.65px) 10px -2px var(--rim-dark, rgba(0,0,0,.45));
+    0 8px 24px -6px var(--sh-mid, rgba(0,0,0,.48)),
+    inset 0 1px 0 var(--rim-hi, rgba(255,255,255,.18));
   transition:
-    --a .68s var(--io) var(--td), --b .68s var(--io) var(--td),
-    --ink .68s var(--io) var(--td), --acc .68s var(--io) var(--td),
-    --glow .3s var(--out), --d var(--t-soft) var(--spring-soft),
-    scale var(--t-pop) var(--spring-pop), translate var(--t-pop) var(--spring-pop);
-}
-.glass::after{
-  content:''; position:absolute; inset:0; border-radius:inherit; pointer-events:none; z-index:0;
-  background-image:var(--grain-w),var(--grain-d),var(--grain-m);
-  opacity:var(--grain-op, .32); mix-blend-mode:overlay;
+    background-color .28s var(--io),
+    border-color .22s var(--io),
+    transform var(--t-pop) var(--spring-pop),
+    scale var(--t-pop) var(--spring-pop);
 }
 .glass > *{position:relative;z-index:2}
 
-button.glass:hover{scale:1.026;translate:0 -1.5px;--d:1.34;--glow:.65}
-button.glass:active{scale:.97 .93;translate:0 1px;--d:.45;transition:scale .1s var(--out),translate .1s var(--out),--d .1s var(--out)}
+button.glass:hover{
+  transform:translateY(-1.5px);
+  border-color:color-mix(in srgb, var(--acc) 42%, var(--rim-hi, rgba(255,255,255,.25)));
+  box-shadow:
+    0 12px 28px -8px var(--sh-mid, rgba(0,0,0,.55)),
+    0 0 16px -4px color-mix(in srgb, var(--acc) 35%, transparent),
+    inset 0 1px 0 var(--rim-hi, rgba(255,255,255,.26));
+}
+button.glass:active{transform:translateY(1px) scale(.97);transition:transform .08s var(--out)}
 
 .ripple-ring{
   position:absolute; border-radius:50%; pointer-events:none; z-index:1;
-  background:radial-gradient(circle, rgba(255,255,255,.38) 0%, rgba(255,255,255,.08) 46%, transparent 72%);
+  background:radial-gradient(circle, rgba(255,255,255,.34) 0%, rgba(255,255,255,.06) 46%, transparent 72%);
   transform:translate(-50%,-50%) scale(0); opacity:.9;
-  animation:causticRipple .58s var(--out) forwards;
+  animation:causticRipple .48s var(--out) forwards;
 }
-@keyframes causticRipple{to{transform:translate(-50%,-50%) scale(2.8);opacity:0}}
+@keyframes causticRipple{to{transform:translate(-50%,-50%) scale(2.4);opacity:0}}
 
 @keyframes inflate{
-  from{opacity:0;scale:.94 .9;translate:0 16px}
-  to{opacity:1;scale:1;translate:0 0}
+  from{opacity:1;transform:translate3d(0,4px,0)}
+  to{opacity:1;transform:translate3d(0,0,0)}
 }
 .boot-inflate{
-  animation:inflate var(--t-pop) var(--spring-pop) backwards;
-  animation-delay:calc(var(--i,0) * 55ms + 40ms);
+  animation:inflate .18s var(--out) backwards;
 }
 
-/* ═════════════ App Shell: Sidebar + Focused Workspace ═════════════ */
+/* ═════════════ App Shell: Full-Bleed Workspace ═════════════ */
 .shell{
-  position:relative; z-index:2; height:100vh; width:100%;
-  display:grid; grid-template-columns:228px minmax(0,1fr); gap:14px;
-  padding:14px; max-width:1520px; margin:0 auto;
+  position:relative; z-index:2; height:100vh; height:100dvh; width:100%;
+  display:grid; grid-template-columns:228px minmax(0,1fr); gap:12px;
+  padding:12px; max-width:none; margin:0;
   transition:grid-template-columns var(--t-soft) var(--spring-soft);
+}
+:fullscreen .shell, :-webkit-full-screen .shell{
+  width:100vw; height:100vh; height:100dvh; max-width:none; padding:10px; gap:10px;
 }
 body.sb-collapsed .shell{grid-template-columns:68px minmax(0,1fr)}
 
@@ -340,16 +314,16 @@ body.sb-collapsed .sb-foot-btn{width:42px;height:36px;flex:none;padding:0}
 
 /* Downloads Table — Clean, Breathable Hero */
 .dl-scroll{flex:1; overflow:auto}
-.dl-table{width:100%; border-collapse:collapse; min-width:760px}
+.dl-table{width:100%; border-collapse:collapse; min-width:680px}
 .dl-table th{
   position:sticky; top:0; z-index:4; text-align:left;
-  padding:13px 16px; font-size:11px; font-weight:700; letter-spacing:.09em;
-  opacity:.58; background:var(--table-head, rgba(12,17,32,.92)); backdrop-filter:blur(8px);
+  padding:12px 14px; font-size:11px; font-weight:700; letter-spacing:.09em;
+  opacity:.72; background:var(--table-head, rgba(12,17,32,.96));
   border-bottom:1px solid var(--border-sub, rgba(255,255,255,.07));
 }
 .dl-table td.mono{white-space:nowrap}
 .dl-table td{
-  padding:13px 16px; border-bottom:1px solid var(--border-row, rgba(255,255,255,.05));
+  padding:12px 14px; border-bottom:1px solid var(--border-row, rgba(255,255,255,.05));
   vertical-align:middle; font-size:13.5px;
 }
 .dl-row{cursor:pointer; transition:background .18s}
@@ -533,16 +507,16 @@ body.theme-light .field select option{background:#f5f6f3;color:#1f2740}
 /* ═════════════ Modals & Slide-Over Inspector ═════════════ */
 .modal-wrap{
   position:fixed;inset:0;z-index:70;display:grid;place-items:center;padding:16px;
-  background:rgba(2,4,10,.62);backdrop-filter:blur(6px);
-  opacity:0;pointer-events:none;transition:opacity .26s;
+  background:rgba(2,4,10,.72);
+  opacity:0;pointer-events:none;transition:opacity .22s;
 }
 .modal-wrap.open{opacity:1;pointer-events:auto}
 .modal{
   width:min(580px,100%);max-height:92vh;overflow-y:auto;padding:22px 24px;--r:26px;--s:.25;
-  scale:.92;translate:0 16px;
-  transition:scale var(--t-pop) var(--spring-pop), translate var(--t-pop) var(--spring-pop);
+  transform:scale(.94) translate3d(0,12px,0);
+  transition:transform var(--t-pop) var(--spring-pop);
 }
-.modal-wrap.open .modal{scale:1;translate:0 0}
+.modal-wrap.open .modal{transform:scale(1) translate3d(0,0,0)}
 .seg-tabs{
   display:inline-flex;padding:3px;border-radius:12px;gap:3px;margin-bottom:14px;
   background:var(--inset-bg, rgba(4,7,16,.55)); border:1px solid var(--border-sub, rgba(255,255,255,.08));
@@ -553,16 +527,16 @@ body.theme-light .field select option{background:#f5f6f3;color:#1f2740}
 .seg-tab.active{background:var(--ind-acc);color:#060912;opacity:1}
 
 .drawer-backdrop{
-  position:fixed;inset:0;background:rgba(2,4,10,.55);backdrop-filter:blur(4px);
-  z-index:60;opacity:0;pointer-events:none;transition:opacity .28s;
+  position:fixed;inset:0;background:rgba(2,4,10,.64);
+  z-index:60;opacity:0;pointer-events:none;transition:opacity .22s;
 }
 .drawer-backdrop.open{opacity:1;pointer-events:auto}
 .drawer{
   position:fixed;top:16px;right:16px;bottom:16px;width:min(440px,calc(100vw - 32px));
   z-index:61;padding:22px;--r:26px;--s:.25;overflow-y:auto;
-  translate:calc(100% + 32px) 0; transition:translate var(--t-snap) var(--spring-snap);
+  transform:translate3d(calc(100% + 36px),0,0); transition:transform var(--t-snap) var(--spring-snap);
 }
-.drawer.open{translate:0 0}
+.drawer.open{transform:translate3d(0,0,0)}
 .chunk-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(32px,1fr));gap:6px;margin:10px 0 14px}
 .chunk{height:24px;border-radius:7px;background:var(--pill-bg, rgba(255,255,255,.07));overflow:hidden;position:relative}
 .chunk > i{position:absolute;inset:0;width:var(--w,0%);background:linear-gradient(90deg,var(--ind-acc),var(--cya-acc));transition:width .35s linear}
@@ -579,26 +553,60 @@ body.theme-light .field select option{background:#f5f6f3;color:#1f2740}
 .toast{
   position:fixed;left:50%;bottom:22px;z-index:85;height:44px;padding:0 16px 0 18px;
   --r:22px;--s:.3;display:flex;align-items:center;gap:14px;font-size:13.5px;font-weight:600;
-  opacity:0;pointer-events:none;scale:.86;translate:-50% 24px;
-  transition:translate .24s var(--in),scale .24s var(--in),opacity .2s;
+  opacity:0;pointer-events:none;transform:translate3d(-50%,24px,0) scale(.86);
+  transition:transform .22s var(--in),opacity .18s;
 }
 .toast.show{
-  opacity:1;pointer-events:auto;scale:1;translate:-50% 0;
-  transition:translate var(--t-pop) var(--spring-pop),scale var(--t-pop) var(--spring-pop),opacity .15s;
+  opacity:1;pointer-events:auto;transform:translate3d(-50%,0,0) scale(1);
+  transition:transform var(--t-pop) var(--spring-pop),opacity .15s;
 }
 .toast button{color:var(--cya-acc);font-weight:700;padding:4px 8px;border-radius:8px}
 
-/* Responsive Mobile Drawer Sidebar */
+/* Responsive Mobile Drawer Sidebar & Adaptive Columns */
+.mobile-scrim{display:none;position:fixed;inset:0;background:rgba(2,4,10,.56);z-index:64}
+.mobile-sb-close{display:none}
+@media (max-width:1360px){
+  .top-toolbar{padding:11px 14px;gap:10px}
+  .tb-right{gap:6px}
+  .search-box{width:175px}
+  .search-box:focus-within{width:205px}
+  .tb-btn{padding:0 10px;font-size:12px}
+}
 @media (max-width:920px){
-  .shell{grid-template-columns:1fr;padding:12px}
+  .shell{grid-template-columns:1fr;padding:10px;gap:10px}
   .sidebar{
     position:fixed;left:12px;top:12px;bottom:12px;width:276px;z-index:65;
-    translate:calc(-100% - 24px) 0; transition:translate var(--t-snap) var(--spring-snap);
+    transform:translate3d(calc(-100% - 36px),0,0); transition:transform var(--t-snap) var(--spring-snap);
   }
-  .sidebar.mobile-open{translate:0 0}
+  .sidebar.boot-inflate{animation:none!important}
+  .sidebar.mobile-open{transform:translate3d(0,0,0)}
+  .mobile-scrim.open{display:block}
+  .mobile-sb-close{display:grid;flex:none}
   .mobile-menu-btn{display:grid}
-  .search-box{width:170px}
-  .search-box:focus-within{width:205px}
+  .search-box{width:165px}
+  .search-box:focus-within{width:195px}
+  .dl-table{min-width:560px}
+}
+@media (max-width:640px){
+  .shell{padding:8px;gap:8px}
+  .top-toolbar{padding:10px 12px;gap:8px}
+  .tb-right{width:100%;justify-content:flex-start;gap:5px}
+  .search-box,.search-box:focus-within{width:100%;flex:1 1 100%}
+  .tb-btn{height:32px;padding:0 9px;font-size:11.5px}
+  .dl-table{min-width:0;width:100%;table-layout:fixed}
+  .dl-table th,.dl-table td{padding:8px 5px;font-size:11.5px}
+  .dl-table th:nth-child(2),.dl-table td:nth-child(2){width:82px}
+  .dl-table th:nth-child(3),.dl-table td:nth-child(3){width:76px}
+  .dl-table th:nth-child(4),.dl-table td:nth-child(4),
+  .dl-table th:nth-child(5),.dl-table td:nth-child(5),
+  .dl-table th:nth-child(6),.dl-table td:nth-child(6){display:none}
+  .dl-table th:nth-child(7),.dl-table td:nth-child(7){width:84px}
+  .file-cell{max-width:none;gap:7px}
+  .file-ico{width:26px;height:26px;border-radius:8px}
+  .prog-cell{width:auto}
+  .status-pill{padding:3px 7px;font-size:10.5px}
+  .row-acts{gap:2px;flex-wrap:wrap}
+  .ico-btn{width:24px;height:24px;border-radius:7px}
 }
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{transition-duration:.01s!important;transition-delay:0s!important;animation:none!important}
@@ -639,21 +647,25 @@ body.theme-light .field select option{background:#f5f6f3;color:#1f2740}
   <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 22q-3.475-.875-5.738-3.988T4 11.1V5l8-3 8 3v6.1q0 3.8-2.263 6.913T12 22zm-1.05-6.6 5.65-5.65-1.4-1.4-4.25 4.25-2.1-2.1-1.4 1.4 3.5 3.5z"/></symbol>
   <symbol id="i-key" viewBox="0 0 24 24"><path d="M7 14q-1.65 0-2.825-1.175T3 10q0-1.65 1.175-2.825T7 6q1.3 0 2.313.738T10.75 8.6L11 9h10v4h-2v2h-3v-2h-5l-.25.4q-.425 1.125-1.438 1.863T7 14zm0-2q.825 0 1.413-.588T9 10q0-.825-.588-1.413T7 8q-.825 0-1.413.588T5 10q0 .825.588 1.413T7 12z"/></symbol>
   <symbol id="i-sweep" viewBox="0 0 24 24"><path d="M15 16h4v2h-4v-2zm0-8h7v2h-7V8zm0 4h6v2h-6v-2zM3 18c0 1.1.9 2 2 2h6c1.1 0 2-.9 2-2V8H3v10zM14 5h-3l-1-1H6L5 5H2v2h12V5z"/></symbol>
+  <symbol id="i-fullscreen" viewBox="0 0 24 24"><path d="M5 19v-5h2v3h3v2H5zm10 0v-2h3v-3h2v5h-5zM5 10V5h5v2H7v3H5zm13 0V7h-3V5h5v5h-2z"/></symbol>
+  <symbol id="i-fullscreen-exit" viewBox="0 0 24 24"><path d="M8 19v-3H5v-2h5v5H8zm6 0v-5h5v2h-3v3h-2zM5 10V8h3V5h2v5H5zm9 0V5h2v3h3v2h-5z"/></symbol>
 </svg>
 
 <div id="spotlight-veil" aria-hidden="true"></div>
 <div id="spotlight-bloom" aria-hidden="true"></div>
 
 <div class="shell">
+  <div class="mobile-scrim" id="mobileScrim"></div>
   <!-- ═════════════ Slim Collapsible Left Sidebar ═════════════ -->
   <aside class="glass c-surface sidebar boot-inflate" id="sidebar">
-    <div class="sb-brand">
+    <div class="sb-brand" style="justify-content:space-between;gap:6px">
       <button class="sb-logo" id="brandLogoBtn" title="Click OpenDL to collapse or expand sidebar ([)" aria-label="Toggle sidebar">
         <div class="sb-brand-text" style="text-align:left;padding:2px 4px">
           <div class="brand-title"><span class="wm-open">Open</span><span>DL</span></div>
           <div class="brand-meta"><span class="status-dot warn" id="connDot"></span><span id="connTxt">Connecting…</span></div>
         </div>
       </button>
+      <button class="ico-btn mobile-sb-close" id="mobileSbCloseBtn" type="button" aria-label="Close sidebar"><svg class="i"><use href="#i-close"/></svg></button>
     </div>
 
     <button class="glass c-indigo sb-add" id="openAddBtn" title="New Download (N)">
@@ -781,13 +793,14 @@ body.theme-light .field select option{background:#f5f6f3;color:#1f2740}
       <div class="tb-right">
         <div class="search-box" id="searchBox">
           <svg class="i" style="width:15px;height:15px;opacity:.55"><use href="#i-search"/></svg>
-          <input id="filterInput" type="search" placeholder="Search files, URLs, queues...">
+          <input id="filterInput" type="search" placeholder="Search downloads…">
           <span class="kbd mono" style="opacity:.45">/</span>
         </div>
         <button class="glass c-surface tb-btn" id="pauseAllBtn" title="Pause all active & queued"><svg class="i"><use href="#i-pause"/></svg><span>Pause All</span></button>
         <button class="glass c-emerald tb-btn" id="resumeAllBtn" title="Resume paused/failed"><svg class="i"><use href="#i-play"/></svg><span>Resume</span></button>
         <button class="glass c-coral tb-btn" id="cancelAllBtn" title="Cancel all active/queued/paused"><svg class="i"><use href="#i-stop"/></svg><span>Cancel All</span></button>
         <button class="glass c-surface tb-btn" id="purgeDoneBtn" title="Clear finished downloads"><svg class="i"><use href="#i-sweep"/></svg><span>Purge</span></button>
+        <button class="glass c-surface tb-btn" id="fullscreenBtn" title="Toggle Fullscreen (F)" aria-label="Toggle fullscreen"><svg class="i"><use id="fsIco" href="#i-fullscreen"/></svg></button>
       </div>
     </header>
 
@@ -942,6 +955,36 @@ body.theme-light .field select option{background:#f5f6f3;color:#1f2740}
                 <div><div class="set-row-lbl">Auto-Categorize Downloads</div><div class="set-row-sub">Sort into Video, Archive, Program, Document…</div></div>
                 <button class="switch on" id="swAutoCat" aria-label="Toggle auto categorize"></button>
               </div>
+              <div class="set-row">
+                <div><div class="set-row-lbl">Duplicate URL Policy</div><div class="set-row-sub">Smart FDM-style resume/skip or rename/overwrite</div></div>
+                <div class="field" style="width:158px">
+                  <select id="dupPolicySel">
+                    <option value="smart">smart (FDM)</option>
+                    <option value="resume">resume existing</option>
+                    <option value="skip">skip duplicate</option>
+                    <option value="rename">rename file</option>
+                    <option value="overwrite">overwrite</option>
+                    <option value="error">reject error</option>
+                  </select>
+                </div>
+              </div>
+              <div class="set-row">
+                <div><div class="set-row-lbl">Proxy Mode</div><div class="set-row-sub">System SOCKS5/HTTP, direct, or custom proxy</div></div>
+                <div class="field" style="width:158px">
+                  <select id="proxyModeSel">
+                    <option value="system">system</option>
+                    <option value="direct">direct (no proxy)</option>
+                    <option value="custom">custom URL</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field" id="proxyUrlRow">
+                <label for="proxyUrlInput">Custom Proxy URL</label>
+                <div style="display:flex;gap:8px">
+                  <input id="proxyUrlInput" class="mono" type="text" placeholder="socks5://127.0.0.1:20315 or http://..." style="flex:1;min-width:0">
+                  <button class="glass c-cyan tb-btn" id="saveProxyBtn" type="button" style="height:36px">Apply</button>
+                </div>
+              </div>
             </div>
 
             <!-- Per-Domain Rate Limits & Auth -->
@@ -982,6 +1025,7 @@ body.theme-light .field select option{background:#f5f6f3;color:#1f2740}
                       <button class="glass c-surface tb-btn" id="toggleTokVisBtn" type="button">Show</button>
                       <button class="glass c-indigo tb-btn" id="applyTokenBtn" type="button">Apply</button>
                       <button class="glass c-cyan tb-btn" id="copyTokenBtn" type="button"><svg class="i"><use href="#i-copy"/></svg>Copy</button>
+                      <button class="glass c-coral tb-btn" id="rotateTokenBtn" type="button" title="Generate and save a new daemon token">Rotate</button>
                     </div>
                   </div>
                   <div class="set-row">
@@ -1090,6 +1134,18 @@ body.theme-light .field select option{background:#f5f6f3;color:#1f2740}
       <div class="field">
         <label for="optPriority">Priority</label>
         <input id="optPriority" class="mono" type="number" value="0">
+      </div>
+      <div class="field">
+        <label for="optOnDup">On Duplicate URL</label>
+        <select id="optOnDup">
+          <option value="policy">policy (global default)</option>
+          <option value="smart">smart (FDM resume/skip)</option>
+          <option value="resume">resume existing</option>
+          <option value="skip">skip existing</option>
+          <option value="rename">rename copy</option>
+          <option value="overwrite">overwrite</option>
+          <option value="error">reject error</option>
+        </select>
       </div>
       <div class="field">
         <label for="optCategory">Category</label>
@@ -1487,6 +1543,7 @@ const state = {
   config: {
     download_dir: '', db: '', max_concurrent: 4, default_connections: 4,
     backend: 'auto', speed_limit: 0, auto_categorize: true,
+    proxy_mode: 'system', proxy_url: '', duplicate_policy: 'smart',
     domain_limits: {}, domain_auth: {}, aria2c_available: false, ytdlp_available: false, version: '-'
   },
   throughput: new Array(48).fill(0),
@@ -1540,27 +1597,11 @@ function setConnState(mode, text){
   }
 }
 
-/* ═════════════ Theme System with True Radial Wave Ripple ═════════════ */
-let tdTimer = null;
+/* ═════════════ Theme System (Fast Variable Update) ═════════════ */
 function applyTheme(idx, ripple=false, originEl=null){
   state.themeIdx = idx;
   localStorage.setItem('opendl_sg_theme', String(idx));
   const T = THEMES[idx], s = root.style;
-  if(ripple && !reduce){
-    const src = (originEl || $('#quickThemeBtn')).getBoundingClientRect();
-    const ox = src.left + src.width / 2, oy = src.top + src.height / 2;
-    const els = $$('.glass');
-    let maxd = 1;
-    const dists = els.map(el => {
-      const r = el.getBoundingClientRect();
-      const d = Math.hypot((r.left + r.width/2) - ox, (r.top + r.height/2) - oy);
-      if(d > maxd) maxd = d;
-      return {el, d};
-    });
-    dists.forEach(o => o.el.style.setProperty('--td', ((o.d / maxd) * 440).toFixed(0) + 'ms'));
-    clearTimeout(tdTimer);
-    tdTimer = setTimeout(() => els.forEach(el => el.style.setProperty('--td', '0ms')), 1300);
-  }
   document.body.classList.toggle('theme-light', !!T.light);
   s.setProperty('--bg', T.bg);
   s.setProperty('--bg-glow', T.glow);
@@ -1572,22 +1613,22 @@ function applyTheme(idx, ripple=false, originEl=null){
     s.setProperty(`--${k}-acc`, T[k][3]);
   });
   if(T.light){
-    s.setProperty('--spec-base', '.65'); s.setProperty('--haze-base', '.38'); s.setProperty('--grain-op', '.44');
-    s.setProperty('--sh-contact', 'rgba(30,40,65,.14)'); s.setProperty('--sh-mid', 'rgba(30,40,65,.16)'); s.setProperty('--sh-far', 'rgba(30,40,65,.12)');
-    s.setProperty('--rim-hi', 'rgba(255,255,255,.92)'); s.setProperty('--rim-soft', 'rgba(255,255,255,.48)'); s.setProperty('--rim-dark', 'rgba(60,75,110,.14)');
+    s.setProperty('--spec-base', '.55'); s.setProperty('--haze-base', '.32');
+    s.setProperty('--sh-mid', 'rgba(30,40,65,.16)');
+    s.setProperty('--rim-hi', 'rgba(255,255,255,.90)'); s.setProperty('--rim-soft', 'rgba(60,75,110,.16)');
     s.setProperty('--inset-bg', 'rgba(255,255,255,.55)'); s.setProperty('--input-bg', 'rgba(255,255,255,.82)');
     s.setProperty('--border-sub', 'rgba(30,40,70,.12)'); s.setProperty('--border-row', 'rgba(30,40,70,.08)');
     s.setProperty('--pill-bg', 'rgba(30,40,70,.08)'); s.setProperty('--row-hover', 'rgba(30,40,70,.06)');
-    s.setProperty('--table-head', 'rgba(242,243,240,.92)');
+    s.setProperty('--table-head', 'rgba(242,243,240,.96)');
     s.setProperty('--sb-thumb', 'rgba(40,55,95,.22)'); s.setProperty('--sb-thumb-hi', 'rgba(40,55,95,.42)');
   } else {
-    s.setProperty('--spec-base', '.15'); s.setProperty('--haze-base', '.055'); s.setProperty('--grain-op', '.32');
-    s.setProperty('--sh-contact', 'rgba(0,0,0,.5)'); s.setProperty('--sh-mid', 'rgba(0,0,0,.55)'); s.setProperty('--sh-far', 'rgba(0,0,0,.48)');
-    s.setProperty('--rim-hi', 'rgba(255,255,255,.25)'); s.setProperty('--rim-soft', 'rgba(255,255,255,.07)'); s.setProperty('--rim-dark', 'rgba(0,0,0,.45)');
+    s.setProperty('--spec-base', '.12'); s.setProperty('--haze-base', '.05');
+    s.setProperty('--sh-mid', 'rgba(0,0,0,.52)');
+    s.setProperty('--rim-hi', 'rgba(255,255,255,.20)'); s.setProperty('--rim-soft', 'rgba(255,255,255,.09)');
     s.setProperty('--inset-bg', 'rgba(4,7,16,.48)'); s.setProperty('--input-bg', 'rgba(3,6,14,.64)');
     s.setProperty('--border-sub', 'rgba(255,255,255,.09)'); s.setProperty('--border-row', 'rgba(255,255,255,.05)');
     s.setProperty('--pill-bg', 'rgba(255,255,255,.07)'); s.setProperty('--row-hover', 'rgba(255,255,255,.05)');
-    s.setProperty('--table-head', 'rgba(12,17,32,.92)');
+    s.setProperty('--table-head', 'rgba(12,17,32,.96)');
     s.setProperty('--sb-thumb', 'rgba(165,190,255,.18)'); s.setProperty('--sb-thumb-hi', 'rgba(165,190,255,.38)');
   }
   $('#themeShort').textContent = T.name.split(' ')[0];
@@ -1606,52 +1647,22 @@ function renderThemeGrid(){
     </button>`).join('');
 }
 
-/* ═════════════ Pointer Lighting + Spotlight Proximity Glow + Caustic Ripple ═════════════ */
-let glassList = [], px = null, py = null, aiming = false, pend = false;
-function refreshGlass(){
-  glassList = $$('.glass').map(el => {
-    const r = el.getBoundingClientRect();
-    return {el, cx: r.left + r.width/2, cy: r.top + r.height/2, sx: 5, sy: 9, tx: 5, ty: 9};
-  });
-}
-function aim(){
-  const ddx = 0.48, ddy = 0.88;
-  for(const g of glassList){
-    let dx = ddx, dy = ddy, mag = 10;
-    if(px !== null){
-      const vx = g.cx - px, vy = g.cy - py, len = Math.hypot(vx, vy) || 1;
-      const influence = state.spotlight ? 0.90 : 0.62;
-      const w = Math.min(1, len / (state.spotlight ? 130 : 210)) * influence;
-      dx = ddx + (vx/len - ddx) * w; dy = ddy + (vy/len - ddy) * w;
-      const n = Math.hypot(dx, dy) || 1; dx /= n; dy /= n;
-      mag = state.spotlight ? (9.5 + 7.5 * Math.min(1, len / 540)) : (9 + 4 * Math.min(1, len / 700));
-      if(state.spotlight){
-        const prox = Math.max(0, 1 - len / 340);
-        g.el.style.setProperty('--glow', (prox * 0.95).toFixed(2));
-      } else if(!g.el.matches(':hover')){
-        g.el.style.setProperty('--glow', '0');
-      }
-    }
-    g.tx = dx * mag; g.ty = dy * mag;
-  }
-  if(!aiming){ aiming = true; requestAnimationFrame(lightTick); }
-}
-function lightTick(){
-  let moving = false;
-  for(const g of glassList){
-    g.sx += (g.tx - g.sx) * 0.14; g.sy += (g.ty - g.sy) * 0.14;
-    if(Math.abs(g.tx - g.sx) > 0.03 || Math.abs(g.ty - g.sy) > 0.03) moving = true;
-    g.el.style.setProperty('--sx', g.sx.toFixed(2)); g.el.style.setProperty('--sy', g.sy.toFixed(2));
-  }
-  if(moving) requestAnimationFrame(lightTick); else aiming = false;
-}
+/* ═════════════ GPU-Composited Spotlight & Caustic Ripple ═════════════ */
+const bloomEl = $('#spotlight-bloom');
+let spX = null, spY = null, spPend = false;
 addEventListener('pointermove', e => {
-  px = e.clientX; py = e.clientY;
-  root.style.setProperty('--fx', px + 'px'); root.style.setProperty('--fy', py + 'px');
-  if(!pend){ pend = true; requestAnimationFrame(()=>{ pend = false; aim(); }); }
-});
-document.documentElement.addEventListener('pointerleave', () => { px = null; py = null; aim(); });
-addEventListener('resize', refreshGlass);
+  if(!state.spotlight) return;
+  spX = e.clientX; spY = e.clientY;
+  if(!spPend){
+    spPend = true;
+    requestAnimationFrame(() => {
+      spPend = false;
+      if(spX !== null && state.spotlight && bloomEl){
+        bloomEl.style.transform = `translate3d(${spX}px,${spY}px,0)`;
+      }
+    });
+  }
+}, {passive:true});
 document.addEventListener('pointerdown', e => {
   const btn = e.target.closest('button.glass');
   if(!btn || reduce) return;
@@ -1660,7 +1671,7 @@ document.addEventListener('pointerdown', e => {
   const sz = Math.max(r.width, r.height) * 0.72;
   ring.style.width = sz + 'px'; ring.style.height = sz + 'px';
   ring.style.left = (e.clientX - r.left) + 'px'; ring.style.top = (e.clientY - r.top) + 'px';
-  btn.appendChild(ring); setTimeout(()=>ring.remove(), 600);
+  btn.appendChild(ring); setTimeout(()=>ring.remove(), 500);
 });
 
 /* ═════════════ Toast & Confirm Modal ═════════════ */
@@ -2051,6 +2062,13 @@ function renderSettings(){
   $('#backendAvailSub').textContent = `aria2c: ${c.aria2c_available ? 'ready' : 'missing'} · yt-dlp: ${c.ytdlp_available ? 'ready' : 'missing'}`;
   $('#defDirInput').value = c.download_dir || '';
   $('#swAutoCat').classList.toggle('on', !!c.auto_categorize);
+  if($('#dupPolicySel')) $('#dupPolicySel').value = c.duplicate_policy || 'smart';
+  if($('#proxyModeSel')){
+    const pm = c.proxy_mode || 'system';
+    $('#proxyModeSel').value = pm;
+    $('#proxyUrlRow').style.display = pm === 'custom' ? 'flex' : 'none';
+  }
+  if($('#proxyUrlInput')) $('#proxyUrlInput').value = c.proxy_url || '';
   $('#swSpotlight').classList.toggle('on', state.spotlight);
   $('#swAudio').classList.toggle('on', SFX.isEnabled());
   $('#swConn').classList.toggle('on', state.polling);
@@ -2152,9 +2170,9 @@ function navigate(view, filter=null){
   $('#resumeAllBtn').style.display = isDl ? 'inline-flex' : 'none';
   $('#cancelAllBtn').style.display = isDl ? 'inline-flex' : 'none';
   $('#purgeDoneBtn').style.display = isDl ? 'inline-flex' : 'none';
-  $('#sidebar').classList.remove('mobile-open');
+  setMobileMenu(false);
   updateHeaderMeta();
-  if(view === 'downloads') renderDownloads();
+  if(view === 'downloads'){ renderDownloads(); ensureWaveLoop(); }
   else if(view === 'queues') refreshQueues();
   else if(view === 'schedules') refreshSchedules();
   else if(view === 'events') refreshEvents();
@@ -2166,15 +2184,20 @@ $$('.nav-item, #navSettingsBtn').forEach(b => b.addEventListener('click', () => 
   navigate(b.dataset.nav, b.dataset.filter || null);
 }));
 
+function setMobileMenu(open){
+  $('#sidebar').classList.toggle('mobile-open', !!open);
+  if($('#mobileScrim')) $('#mobileScrim').classList.toggle('open', !!open);
+}
 function toggleSidebarCollapse(){
   const collapsed = document.body.classList.toggle('sb-collapsed');
   localStorage.setItem('opendl_sb_collapsed', collapsed ? '1' : '0');
   SFX.tap(collapsed ? 500 : 640);
-  setTimeout(refreshGlass, 450);
 }
 if(localStorage.getItem('opendl_sb_collapsed') === '1') document.body.classList.add('sb-collapsed');
 $('#brandLogoBtn').addEventListener('click', toggleSidebarCollapse);
-$('#mobileMenuBtn').addEventListener('click', () => { SFX.tap(540); $('#sidebar').classList.toggle('mobile-open'); });
+$('#mobileMenuBtn').addEventListener('click', () => { SFX.tap(540); setMobileMenu(!$('#sidebar').classList.contains('mobile-open')); });
+if($('#mobileScrim')) $('#mobileScrim').addEventListener('click', () => setMobileMenu(false));
+if($('#mobileSbCloseBtn')) $('#mobileSbCloseBtn').addEventListener('click', () => { SFX.tap(480); setMobileMenu(false); });
 
 function openAddModal(){
   SFX.tap(640);
@@ -2218,6 +2241,7 @@ async function submitAddDownload(){
     queue: $('#optQueue').value || 'default',
     connections: Math.max(1, parseInt($('#optSegs').value, 10) || 4),
     speed_limit: Math.max(0, parseInt($('#optLimit').value, 10) || 0),
+    on_duplicate: ($('#optOnDup') && $('#optOnDup').value) || 'policy',
     meta: {origin:'human', actor:'web-ui'}
   };
   const out = $('#optDir').value.trim();
@@ -2244,9 +2268,32 @@ async function submitAddDownload(){
     closeModal('addModal');
     navigate('downloads', 'all');
     await pollNow();
-    const added = (res.data || [])[0];
+    const items = res.data || [];
+    const added = items[0];
+    let msg;
+    if(items.length > 1){
+      const nRes = items.filter(x => x.duplicate && (x.duplicate_action === 'resumed' || x.duplicate_action === 'resumed_existing')).length;
+      const nSkip = items.filter(x => x.duplicate && x.duplicate_action !== 'resumed' && x.duplicate_action !== 'resumed_existing').length;
+      const nNew = items.length - nRes - nSkip;
+      const parts = [];
+      if(nNew) parts.push(`queued ${nNew}`);
+      if(nRes) parts.push(`resumed ${nRes}`);
+      if(nSkip) parts.push(`skipped ${nSkip}`);
+      msg = parts.join(', ') || `Processed ${items.length} downloads`;
+    } else {
+      msg = `Queued ${added ? (added.filename || 'download') : 'download'}`;
+      if(added && added.duplicate){
+        const act = added.duplicate_action || 'existing';
+        const lbl = added.filename || added.id;
+        if(act === 'resumed' || act === 'resumed_existing' || act === 'retrying_existing') msg = `Resuming existing: ${lbl}`;
+        else if(act === 'existing_active' || act === 'existing_queued' || act === 'already_active' || act === 'already_queued') msg = `Already in queue: ${lbl}`;
+        else if(act === 'already_completed' || act.startsWith('existing_') || act.startsWith('skipped_')) msg = `Already exists (skipped): ${lbl}`;
+        else if(act === 'renamed_duplicate') msg = `Renamed duplicate: ${lbl}`;
+        else if(act === 'overwrote_existing') msg = `Overwriting: ${lbl}`;
+      }
+    }
     toast(
-      urls.length === 1 ? `Queued ${added ? (added.filename || 'download') : 'download'}` : `Queued ${urls.length} downloads`,
+      msg,
       added ? 'Inspect' : 'OK',
       added ? () => openInspector(added.id) : null
     );
@@ -2639,7 +2686,6 @@ function applySpotlight(on){
   localStorage.setItem('opendl_spotlight', state.spotlight ? '1' : '0');
   document.body.classList.toggle('spotlight-on', state.spotlight);
   $('#swSpotlight').classList.toggle('on', state.spotlight);
-  aim();
 }
 $('#swSpotlight').addEventListener('click', () => { applySpotlight(!state.spotlight); SFX.tap(620); });
 $('#swAudio').addEventListener('click', e => {
@@ -2701,6 +2747,22 @@ $('#saveDirBtn').addEventListener('click', () => {
   if(d){ SFX.tap(640); updateConfig({download_dir: d}, 'Save directory updated'); }
 });
 $('#swAutoCat').addEventListener('click', () => { SFX.tap(600); updateConfig({auto_categorize: !state.config.auto_categorize}, null); });
+if($('#dupPolicySel')) $('#dupPolicySel').addEventListener('change', e => {
+  SFX.tap(600); updateConfig({duplicate_policy: e.target.value}, `Duplicate policy: ${e.target.value}`);
+});
+if($('#proxyModeSel')) $('#proxyModeSel').addEventListener('change', e => {
+  const pm = e.target.value;
+  if($('#proxyUrlRow')) $('#proxyUrlRow').style.display = pm === 'custom' ? 'flex' : 'none';
+  SFX.tap(600);
+  const patch = {proxy_mode: pm};
+  if(pm === 'custom' && $('#proxyUrlInput')) patch.proxy_url = $('#proxyUrlInput').value.trim();
+  updateConfig(patch, `Proxy mode: ${pm}`);
+});
+if($('#saveProxyBtn')) $('#saveProxyBtn').addEventListener('click', () => {
+  const pu = $('#proxyUrlInput') ? $('#proxyUrlInput').value.trim() : '';
+  SFX.tap(640);
+  updateConfig({proxy_mode: 'custom', proxy_url: pu}, pu ? `Proxy set to ${pu}` : 'Custom proxy cleared');
+});
 
 /* Domain Rules */
 $('#domainRuleForm').addEventListener('submit', async e => {
@@ -2766,6 +2828,26 @@ $('#toggleTokVisBtn').addEventListener('click', () => {
   $('#toggleTokVisBtn').textContent = show ? 'Hide' : 'Show';
 });
 $('#copyTokenBtn').addEventListener('click', () => copyText($('#tokenInput').value || TOKEN, 'Bearer token'));
+let tokenRotating = false;
+$('#rotateTokenBtn').addEventListener('click', async () => {
+  if(tokenRotating) return;
+  tokenRotating = true;
+  try {
+    const r = await api('/api/token_rotate', {});
+    if (r && r.token) {
+      TOKEN = r.token;
+      try { localStorage.setItem('opendl_token', r.token); } catch (_) {}
+      $('#tokenInput').value = r.token;
+      if (typeof renderMcpSnippet === 'function') renderMcpSnippet();
+      SFX.chime();
+      toast('Bearer token rotated & saved');
+    }
+  } catch (e) { toast(e.message || 'Rotate failed'); }
+  finally {
+    tokenRotating = false;
+    if(state.polling) pollNow();
+  }
+});
 $('#mcpModeGroup').addEventListener('click', e => {
   const b = e.target.closest('[data-mcpmode]'); if(!b) return;
   state.mcpMode = b.dataset.mcpmode;
@@ -2792,18 +2874,41 @@ $('#stopDaemonBtn').addEventListener('click', () => {
   });
 });
 
+function updateFullscreenUI(){
+  const fs = !!(document.fullscreenElement || document.webkitFullscreenElement);
+  const ico = $('#fsIco');
+  if(ico) ico.setAttribute('href', fs ? '#i-fullscreen-exit' : '#i-fullscreen');
+  const btn = $('#fullscreenBtn');
+  if(btn) btn.setAttribute('title', fs ? 'Exit Fullscreen (F)' : 'Toggle Fullscreen (F)');
+}
+function toggleFullscreen(){
+  SFX.tap(620);
+  const docEl = document.documentElement;
+  if(!(document.fullscreenElement || document.webkitFullscreenElement)){
+    const fn = docEl.requestFullscreen || docEl.webkitRequestFullscreen;
+    if(fn) Promise.resolve(fn.call(docEl)).catch(()=>{});
+  } else {
+    const fn = document.exitFullscreen || document.webkitExitFullscreen;
+    if(fn) Promise.resolve(fn.call(document)).catch(()=>{});
+  }
+}
+if($('#fullscreenBtn')) $('#fullscreenBtn').addEventListener('click', toggleFullscreen);
+document.addEventListener('fullscreenchange', updateFullscreenUI);
+document.addEventListener('webkitfullscreenchange', updateFullscreenUI);
+
 /* Keyboard Shortcuts */
 addEventListener('keydown', e => {
   if(e.key === 'Escape'){
     ['addModal','queueModal','schedModal','authModal','confirmModal'].forEach(closeModal);
     closeInspector();
-    $('#sidebar').classList.remove('mobile-open');
+    setMobileMenu(false);
   }
   const tag = document.activeElement ? document.activeElement.tagName : '';
   if(tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
   if(e.key === 'n' || e.key === 'N'){ e.preventDefault(); openAddModal(); }
   else if(e.key === 'g' || e.key === 'G'){ cycleTheme(); }
   else if(e.key === 's' || e.key === 'S'){ SFX.tap(580); navigate('settings'); }
+  else if(e.key === 'f' || e.key === 'F'){ e.preventDefault(); toggleFullscreen(); }
   else if(e.key === '[' || e.key === 'b' || e.key === 'B'){ toggleSidebarCollapse(); }
   else if(e.key === '/'){ e.preventDefault(); navigate('downloads', state.statusFilter); $('#filterInput').focus(); }
 });
@@ -2834,17 +2939,24 @@ async function refreshConfig(){
   }catch(_){}
 }
 
-let pollingInFlight = false;
+let pollingInFlight = false, lastPollSig = '';
+function _snapSig(stats, jobs){
+  const s = `${stats.total||0}:${stats.active||0}:${stats.queued||0}:${stats.paused||0}:${stats.completed||0}:${stats.failed||0}:${stats.canceled||0}:${stats.downloading_bytes_per_sec||0}:${stats.max_concurrent||0}`;
+  const j = jobs.map(x => `${x.id}:${x.status}:${x.downloaded}:${x.total}:${x.speed}:${x.error||''}:${x.filename||''}:${x.connections}:${x.queue||''}:${x.priority||0}:${x.backend||''}:${x.category||''}:${x.speed_limit||0}`).join('|');
+  return s + '||' + j;
+}
 async function pollNow(){
-  if(!state.polling || pollingInFlight) return;
+  if(!state.polling || pollingInFlight || tokenRotating) return;
   pollingInFlight = true;
   try{
-    const calls = [api('/api/ls'), api('/api/status')];
-    if(state.selectedId) calls.push(api('/api/jobs/' + encodeURIComponent(state.selectedId)));
-    const [ls, st, det] = await Promise.all(calls);
+    const qs = state.selectedId ? ('?job_id=' + encodeURIComponent(state.selectedId)) : '';
+    const snap = await api('/api/snapshot' + qs);
+    const data = (snap && snap.ok && snap.data) ? snap.data : null;
+    if(!data) return;
     setConnState('ok', 'Daemon live');
-    state.stats = st.data || state.stats;
-    state.jobs = (ls.data || []).slice().sort((a, b) => (b.created || 0) - (a.created || 0));
+    state.stats = data.stats || state.stats;
+    state.jobs = (data.jobs || []).slice().sort((a, b) => (b.created || 0) - (a.created || 0));
+    if(data.config) Object.assign(state.config, data.config);
 
     const nowPerf = performance.now();
     const dtSec = Math.min(5, Math.max(0.05, (nowPerf - state.lastPollAt) / 1000));
@@ -2852,17 +2964,29 @@ async function pollNow(){
     const spd = Number(state.stats.downloading_bytes_per_sec) || 0;
     state.sessionBytes += spd * dtSec;
     if(spd > state.peakSpeed) state.peakSpeed = spd;
+    const prevSpd = state.throughput[state.throughput.length - 1] || 0;
     state.throughput.push(spd);
     if(state.throughput.length > 48) state.throughput.shift();
 
-    renderCounts();
-    renderSpark();
-    if(state.activeView === 'downloads') renderDownloads();
-    else if(state.activeView === 'queues') renderQueues();
+    const sig = _snapSig(state.stats, state.jobs);
+    const changed = sig !== lastPollSig;
+    lastPollSig = sig;
 
-    if(det && det.ok && det.data && state.selectedId === det.data.id){
-      state.selectedDetail = det.data;
-      renderInspectorData(det.data);
+    if(changed){
+      renderCounts();
+      if(state.activeView === 'downloads') renderDownloads();
+      else if(state.activeView === 'queues') renderQueues();
+    }
+    if(changed || spd > 0 || prevSpd > 0){
+      renderSpark();
+    }
+    ensureWaveLoop();
+
+    if(data.selected && state.selectedId === data.selected.id){
+      state.selectedDetail = data.selected;
+      renderInspectorData(data.selected);
+    } else if(state.selectedId && !data.selected && !state.jobs.some(x => x.id === state.selectedId)){
+      closeInspector();
     }
   }catch(e){
     setConnState(e.code === 401 ? 'auth' : 'offline', e.message);
@@ -2895,23 +3019,40 @@ function schedulePoll(){
     schedulePoll();
   }, delay);
 }
-document.addEventListener('visibilitychange', () => { if(!document.hidden && state.polling) pollNow(); });
+document.addEventListener('visibilitychange', () => {
+  ensureWaveLoop();
+  if(!document.hidden && state.polling) pollNow();
+});
 
+let waveRafId = null;
+function _shouldRunWave(){
+  return !reduce && state.activeView === 'downloads' && !document.hidden && state.jobs.some(j => j.status === 'active');
+}
+function ensureWaveLoop(){
+  if(_shouldRunWave()){
+    if(waveRafId === null) waveRafId = requestAnimationFrame(animWave);
+  } else if(waveRafId !== null){
+    cancelAnimationFrame(waveRafId);
+    waveRafId = null;
+  }
+}
 function animWave(){
-  if(!reduce && state.activeView === 'downloads' && !document.hidden){
-    wavePhase -= 0.14;
-    for(const j of state.jobs){
-      if(j.status === 'active'){
-        const target = Math.min(100, Math.max(0, Number(j.progress) || 0));
-        const cur = state.visualPct.get(j.id) ?? target;
-        const next = cur + (target - cur) * 0.18;
-        state.visualPct.set(j.id, next);
-        const path = document.querySelector(`.dl-wave[data-wid="${CSS.escape(j.id)}"]`);
-        if(path) path.setAttribute('d', wavePath(next, true));
-      }
+  if(!_shouldRunWave()){
+    waveRafId = null;
+    return;
+  }
+  wavePhase -= 0.14;
+  for(const j of state.jobs){
+    if(j.status === 'active'){
+      const target = Math.min(100, Math.max(0, Number(j.progress) || 0));
+      const cur = state.visualPct.get(j.id) ?? target;
+      const next = cur + (target - cur) * 0.18;
+      state.visualPct.set(j.id, next);
+      const path = document.querySelector(`.dl-wave[data-wid="${CSS.escape(j.id)}"]`);
+      if(path) path.setAttribute('d', wavePath(next, true));
     }
   }
-  requestAnimationFrame(animWave);
+  waveRafId = requestAnimationFrame(animWave);
 }
 
 /* ═════════════ Boot ═════════════ */
@@ -2921,9 +3062,7 @@ $('#swAudio').classList.toggle('on', SFX.isEnabled());
 renderCounts();
 renderSpark();
 renderMcpSnippet();
-setTimeout(refreshGlass, 100);
-pollAll().then(schedulePoll);
-requestAnimationFrame(animWave);
+pollAll().then(() => { schedulePoll(); ensureWaveLoop(); });
 </script>
 </body>
 </html>

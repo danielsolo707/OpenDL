@@ -6,13 +6,15 @@ not a separate local DownloadManager.
 from __future__ import annotations
 
 import json
+import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Optional
 
 from ..core.model import Status
-from ..core.net import urlopen_safe
+from ..core.net import is_loopback_url, urlopen_safe
 
 
 class _RemoteStore:
@@ -61,6 +63,8 @@ class _JobView:
         self.category = d.get("category")
         self.error = d.get("error")
         self.meta = d.get("meta", {})
+        self._duplicate = bool(d.get("duplicate", False))
+        self._duplicate_action = str(d.get("duplicate_action", "queued"))
 
     def to_dict(self):
         return dict(self._d)
@@ -85,8 +89,9 @@ class RemoteMgr:
             url, data=body, headers=headers,
             method=method or ("POST" if data is not None else "GET"),
         )
+        ssl_ctx = ssl._create_unverified_context() if (url.startswith("https://") and is_loopback_url(url)) else None
         try:
-            with urlopen_safe(req, timeout=15) as resp:
+            with urlopen_safe(req, timeout=15, ssl_context=ssl_ctx) as resp:
                 raw = resp.read().decode()
                 return json.loads(raw) if raw.strip().startswith(("{", "[")) else {"ok": True}
         except urllib.error.HTTPError as e:
@@ -237,6 +242,25 @@ class RemoteMgr:
 
     def purge_completed(self, remove_files: bool = False) -> int:
         return int(self._post("/api/purge_completed", {"remove_files": remove_files}).get("count", 0))
+
+    def snapshot(self, job_id: Optional[str] = None) -> dict:
+        qs = f"?job_id={urllib.parse.quote(job_id)}" if job_id else ""
+        return self._get("/api/snapshot" + qs).get("data", {})
+
+    def wait(self, job_ids: Optional[list] = None, timeout: Optional[float] = None) -> bool:
+        end = None if timeout is None else time.time() + timeout
+        ids = set(job_ids) if job_ids else None
+        while True:
+            jobs = self.list()
+            if ids is not None:
+                jobs = [j for j in jobs if j.id in ids]
+            pending = [j for j in jobs if j.status in (Status.QUEUED, Status.ACTIVE)]
+            if not pending:
+                final = [j for j in jobs if ids is None or j.id in ids]
+                return all(j.status == Status.COMPLETED for j in final)
+            if end is not None and time.time() > end:
+                return False
+            time.sleep(0.25)
 
     def stop(self):
         pass

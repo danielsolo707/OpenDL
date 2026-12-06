@@ -21,7 +21,7 @@ from opendl.extras import (
     parse_manifest, post_process, service_plan, sort_mirrors_fastest, verify_with_manifest,
 )
 
-from .rangeserver import start_server
+from tests.rangeserver import start_server
 
 
 def _mkfile(path, data=b"hello"):

@@ -20,7 +20,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from opendl.core import DownloadManager
-from opendl.engine.http import DownloadError, HttpEngine, file_checksum, validate_checksum_type
+from opendl.engine.http import DownloadError, HttpEngine, _retry_delay, file_checksum, validate_checksum_type
 from opendl.core.model import Job, Schedule, Status
 from opendl.core.probe import probe
 from opendl.core.scheduler import should_fire
@@ -789,6 +789,17 @@ class TestAuditFixes(_Temp):
         self.assertEqual(buf.getvalue().strip(), "my-daemon-tok")
         self.assertFalse(os.path.exists(os.path.join(util_dir, "opendl.db")))
 
+        db_tok_dir = os.path.join(self.tmp, "db_tok")
+        os.makedirs(db_tok_dir)
+        with open(os.path.join(db_tok_dir, "opendl.token"), "w", encoding="utf-8") as f:
+            f.write("db-dir-tok")
+        buf_db = io.StringIO()
+        with contextlib.redirect_stdout(buf_db):
+            rc_db = main(["--db", os.path.join(db_tok_dir, "custom.db"), "token"])
+        self.assertEqual(rc_db, 0)
+        self.assertEqual(buf_db.getvalue().strip(), "db-dir-tok")
+        self.assertFalse(os.path.exists(os.path.join(db_tok_dir, "custom.db")))
+
         db = os.path.join(self.tmp, "log.db")
         st = Store(db)
         from opendl.core.model import Event
@@ -811,6 +822,939 @@ class TestAuditFixes(_Temp):
                     raw = _f.read()
                 self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"BOM found in {p}")
                 ast.parse(raw.decode("utf-8"), filename=p)
+
+
+    def test_single_manager_dispatch_lock_per_db(self):
+        dl = tempfile.mkdtemp(prefix="opendl-lock-")
+        db = os.path.join(dl, "t.db")
+        m1 = DownloadManager(download_dir=dl, db_path=db)
+        m2 = DownloadManager(download_dir=dl, db_path=db)
+        try:
+            m1.start()
+            with self.assertRaises(RuntimeError):
+                m2.start()
+            m1.stop()
+            m2.start()
+            m2.stop()
+        finally:
+            try:
+                m1.stop()
+            except Exception:
+                pass
+            try:
+                m2.stop()
+            except Exception:
+                pass
+            m1.store.close()
+            m2.store.close()
+            shutil.rmtree(dl, ignore_errors=True)
+
+    def test_retry_delay_is_longer_for_transient_tls_errors(self):
+        class SSLEOFError(Exception):
+            pass
+
+        self.assertGreaterEqual(_retry_delay(0, SSLEOFError()), 2.0)
+        self.assertLessEqual(_retry_delay(2, ValueError("bad value")), 3.0)
+
+
+class TestEngineOverhaulAndNetworkRegressions(_Temp):
+    """Regressions for v2 spans, redirect header stripping, pause/concurrency, proxy tunneling, duplicates, and CLI/daemon."""
+
+    def test_http_module_imports_cleanly_in_fresh_process(self):
+        import subprocess
+        import sys
+        p = subprocess.run(
+            [sys.executable, "-c", "import opendl.engine.http; print('ok')"],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("ok", p.stdout)
+
+    def test_cross_origin_redirect_strips_sensitive_headers_across_probe_and_engines(self):
+        from unittest import mock
+        from opendl.extras.integrations import DomainAuth
+        from opendl.engine.aria2 import Aria2Engine
+        from opendl.engine.ytdlp import YtDlpEngine
+
+        target_seen = []
+        src_seen = []
+
+        class TargetH(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_HEAD(self):
+                target_seen.append({k.lower(): v for k, v in self.headers.items()})
+                self.send_response(200)
+                self.send_header("Content-Length", "11")
+                self.end_headers()
+
+            def do_GET(self):
+                target_seen.append({k.lower(): v for k, v in self.headers.items()})
+                body = b"hello world"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        t_srv, t_port = _serve(TargetH)
+        self.addCleanup(t_srv.server_close)
+        self.addCleanup(t_srv.shutdown)
+
+        class SrcH(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _redir(self):
+                src_seen.append({k.lower(): v for k, v in self.headers.items()})
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{t_port}/final.bin")
+                self.end_headers()
+
+            do_HEAD = _redir
+            do_GET = _redir
+
+        s_srv, s_port = _serve(SrcH)
+        self.addCleanup(s_srv.server_close)
+        self.addCleanup(s_srv.shutdown)
+
+        auth = DomainAuth()
+        auth.add_basic("localhost", "u", "p")
+        auth.add_cookie("localhost", "sid=secret")
+
+        info = probe(f"http://localhost:{s_port}/file.bin", auth=auth)
+        self.assertEqual(info.size, 11)
+        self.assertTrue(src_seen[0].get("authorization"))
+        self.assertEqual(src_seen[0].get("cookie"), "sid=secret")
+        # Cross-origin (localhost -> 127.0.0.1) MUST strip both Authorization and Cookie
+        self.assertNotIn("authorization", target_seen[0])
+        self.assertNotIn("cookie", target_seen[0])
+
+        target_seen.clear()
+        dest = os.path.join(self.tmp, "out.bin")
+        HttpEngine().download(
+            f"http://localhost:{s_port}/file.bin",
+            dest, connections=1, auth=auth,
+        )
+        with open(dest, "rb") as f:
+            self.assertEqual(f.read(), b"hello world")
+        self.assertFalse(any("authorization" in h or "cookie" in h for h in target_seen))
+
+        # Aria2Engine and YtDlpEngine must strip origin Authorization/Cookie when redirect crosses origins
+        from opendl.core.probe import ProbeInfo
+        fake_dest = os.path.join(self.tmp, "a2.bin")
+        with open(fake_dest, "wb") as f:
+            f.write(b"123")
+        rpc_calls = []
+
+        class FakeProc:
+            returncode = 0
+            stdout = io.BytesIO(b"")
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+
+        def fake_rpc(_self, _p, _s, method, params):
+            rpc_calls.append((method, params))
+            if method == "aria2.getVersion":
+                return {"version": "1"}
+            if method == "aria2.addUri":
+                return "gid1"
+            if method == "aria2.tellStatus":
+                return {"status": "complete", "completedLength": "3", "totalLength": "3", "downloadSpeed": "0"}
+            return "OK"
+
+        with mock.patch("shutil.which", return_value="mock-bin"), \
+             mock.patch("opendl.engine.aria2.probe", return_value=ProbeInfo(url=f"http://localhost:{s_port}/file.bin", final_url=f"http://other.example:{t_port}/x", size=11)), \
+             mock.patch("opendl.engine.aria2.subprocess.Popen", return_value=FakeProc()), \
+             mock.patch.object(Aria2Engine, "_rpc", fake_rpc):
+            Aria2Engine().download(
+                f"http://localhost:{s_port}/file.bin",
+                fake_dest, auth=auth,
+                headers={"Authorization": "Bearer secret", "Cookie": "sid=secret"},
+                redirect_guard=lambda u: True,
+            )
+            add_opts = [p[1] for m, p in rpc_calls if m == "aria2.addUri"][0]
+            flat_args = json.dumps(add_opts)
+            self.assertNotIn("sid=secret", flat_args)
+            self.assertNotIn("Basic ", flat_args)
+            self.assertNotIn("Bearer secret", flat_args)
+
+        seen_yt_cmds = []
+
+        def fake_yt_popen(cmd, **kw):
+            seen_yt_cmds.append(list(cmd))
+            class _Stop(RuntimeError):
+                pass
+            raise _Stop("inspected")
+
+        with mock.patch("shutil.which", return_value="mock-bin"), \
+             mock.patch("opendl.engine.ytdlp.probe", return_value=ProbeInfo(url=f"http://localhost:{s_port}/file.bin", final_url=f"http://other.example:{t_port}/x", size=11)), \
+             mock.patch("opendl.engine.ytdlp.subprocess.Popen", fake_yt_popen):
+            with self.assertRaises(RuntimeError):
+                YtDlpEngine().download(
+                    f"http://localhost:{s_port}/file.bin",
+                    os.path.join(self.tmp, "yt.bin"),
+                    auth=auth,
+                    headers={"Authorization": "Bearer secret", "Cookie": "sid=secret"},
+                    redirect_guard=lambda u: True,
+                )
+            flat_yt = " ".join(seen_yt_cmds[0])
+            self.assertNotIn("sid=secret", flat_yt)
+            self.assertNotIn("Basic ", flat_yt)
+            self.assertNotIn("Bearer secret", flat_yt)
+
+    def test_redirect_preserves_v2_partial_resume_and_416_finalizes_complete_single_stream(self):
+        payload = os.urandom(65536)
+
+        class RedirRangeH(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_HEAD(self):
+                if self.path == "/alias":
+                    self.send_response(302)
+                    self.send_header("Location", "/real.bin")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("ETag", '"r1"')
+                self.end_headers()
+
+            def do_GET(self):
+                if self.path == "/alias":
+                    self.send_response(302)
+                    self.send_header("Location", "/real.bin")
+                    self.end_headers()
+                    return
+                rng = self.headers.get("Range")
+                if rng:
+                    s_str, e_str = rng.replace("bytes=", "").split("-")
+                    s = int(s_str)
+                    e = int(e_str) if e_str else len(payload) - 1
+                    chunk = payload[s:e + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {s}-{e}/{len(payload)}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.send_header("ETag", '"r1"')
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        srv, port = _serve(RedirRangeH)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        dest = os.path.join(self.tmp, "redir.bin")
+        # Seed partial pre-allocated v1 .part with total=0 (like legacy paused redirects)
+        with open(dest + ".part", "wb") as f:
+            f.write(payload[:16384])
+        with open(dest + ".opendl", "w", encoding="utf-8") as f:
+            json.dump({"url": f"http://127.0.0.1:{port}/alias", "total": 0, "etag": None}, f)
+
+        HttpEngine().download(
+            f"http://127.0.0.1:{port}/alias",
+            dest, connections=4,
+        )
+        with open(dest, "rb") as f:
+            self.assertEqual(f.read(), payload)
+
+        # Single-stream HTTP 416 when .part is already complete (no Content-Length) must finalize cleanly!
+        body2 = b"complete-unknown-length-payload" * 20
+
+        class Only416H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_HEAD(self):
+                self.send_response(200)
+                self.end_headers()
+
+            def do_GET(self):
+                if self.headers.get("Range") == f"bytes={len(body2)}-":
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{len(body2)}")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body2)
+
+        srv2, port2 = _serve(Only416H)
+        self.addCleanup(srv2.server_close)
+        self.addCleanup(srv2.shutdown)
+
+        dest2 = os.path.join(self.tmp, "single416.bin")
+        with open(dest2 + ".part", "wb") as f:
+            f.write(body2)
+        with open(dest2 + ".opendl", "w", encoding="utf-8") as f:
+            json.dump({"url": f"http://127.0.0.1:{port2}/s.bin", "total": 0, "etag": None}, f)
+        HttpEngine().download(f"http://127.0.0.1:{port2}/s.bin", dest2, connections=1)
+        with open(dest2, "rb") as f:
+            self.assertEqual(f.read(), body2)
+        self.assertFalse(os.path.exists(dest2 + ".part"))
+
+    def test_v2_spans_rebalance_when_connections_change_on_resume(self):
+        from tests.rangeserver import start_server
+        src_dir = os.path.join(self.tmp, "www")
+        dl_dir = os.path.join(self.tmp, "dl")
+        os.makedirs(src_dir)
+        os.makedirs(dl_dir)
+        data = os.urandom(256 * 1024)
+        with open(os.path.join(src_dir, "rebal.bin"), "wb") as f:
+            f.write(data)
+        httpd, port = start_server(src_dir)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        dest = os.path.join(dl_dir, "rebal.bin")
+        # Seed preallocated .part with 2 partial spans written out of 256 KiB
+        with open(dest + ".part", "wb") as f:
+            f.truncate(len(data))
+            f.seek(0)
+            f.write(data[:40000])
+            f.seek(131072)
+            f.write(data[131072:170000])
+        with open(dest + ".opendl", "w", encoding="utf-8") as f:
+            json.dump({
+                "version": 2,
+                "url": f"http://127.0.0.1:{port}/rebal.bin",
+                "total": len(data),
+                "etag": None,
+                "spans": [[0, 40000, 131071], [131072, 170000 - 131072, len(data) - 1]],
+            }, f)
+
+        # Resume with 8 connections -> should split the remaining gaps into 8 spans and finish byte-identical
+        HttpEngine().download(
+            f"http://127.0.0.1:{port}/rebal.bin",
+            dest, connections=8,
+        )
+        with open(dest, "rb") as f:
+            self.assertEqual(f.read(), data)
+
+    def test_pause_closes_slow_stream_frees_slot_and_resume_respects_max_concurrent(self):
+        stop_srv = threading.Event()
+        self.addCleanup(stop_srv.set)
+
+        class TrickleH(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "1048576")
+                self.end_headers()
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "1048576")
+                self.end_headers()
+                try:
+                    if "/fast.bin" in self.path:
+                        self.wfile.write(b"x" * 1024)
+                        return
+                    for _ in range(200):
+                        if stop_srv.is_set():
+                            break
+                        self.wfile.write(b"a" * 4096)
+                        self.wfile.flush()
+                        time.sleep(0.05)
+                except OSError:
+                    pass
+
+        class FastOrTrickleH(TrickleH):
+            def do_HEAD(self):
+                self.send_response(200)
+                sz = "1024" if "/fast.bin" in self.path else "1048576"
+                self.send_header("Content-Length", sz)
+                self.end_headers()
+
+        srv, port = _serve(FastOrTrickleH)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        mgr = DownloadManager(download_dir=self.tmp, db_path=os.path.join(self.tmp, "conc.db"),
+                              max_concurrent=1, default_connections=1, auto_categorize=False)
+        self.addCleanup(mgr.store.close)
+        self.addCleanup(mgr.stop)
+        mgr.start()
+
+        j1 = mgr.add(f"http://127.0.0.1:{port}/slow1.bin")
+        j2 = mgr.add(f"http://127.0.0.1:{port}/slow2.bin")
+        # Wait until j1 is active
+        t0 = time.time()
+        while (mgr.get(j1.id).status != Status.ACTIVE) and time.time() - t0 < 5:
+            time.sleep(0.02)
+        self.assertEqual(mgr.get(j1.id).status, Status.ACTIVE)
+
+        # Pause j1 -> socket must close rapidly, slot freed, j2 becomes ACTIVE
+        t_pause = time.time()
+        self.assertTrue(mgr.pause(j1.id))
+        while (mgr.get(j1.id).status != Status.PAUSED or mgr.get(j2.id).status != Status.ACTIVE) and time.time() - t_pause < 5:
+            time.sleep(0.03)
+        self.assertLess(time.time() - t_pause, 3.0)
+        self.assertEqual(mgr.get(j1.id).status, Status.PAUSED)
+        self.assertEqual(mgr.get(j2.id).status, Status.ACTIVE)
+
+        # Resume j1 while j2 holds the single slot (max_concurrent=1) -> j1 MUST wait in QUEUED
+        self.assertTrue(mgr.resume(j1.id))
+        time.sleep(0.25)
+        self.assertEqual(mgr.get(j1.id).status, Status.QUEUED)
+        self.assertEqual(mgr.stats()["active"], 1)
+        mgr.pause(j1.id)
+        mgr.pause(j2.id)
+
+    def test_socks5_and_http_proxy_tunneling_plus_loopback_bypass(self):
+        from unittest import mock
+        from opendl.core.net import resolve_proxy_for
+
+        # 1) Windows socks4/socks system proxy resolution + loopback bypass
+        with mock.patch("urllib.request.getproxies", return_value={
+            "socks": "socks://127.0.0.1:20315",
+            "http": "socks4://127.0.0.1:20315",
+            "https": "socks4://127.0.0.1:20315",
+        }):
+            self.assertEqual(resolve_proxy_for("https://example.com/a.bin", proxy_mode="system"), "socks5://127.0.0.1:20315")
+            self.assertIsNone(resolve_proxy_for("http://127.0.0.1:8080/a.bin", proxy_mode="system"))
+            self.assertIsNone(resolve_proxy_for("https://example.com/a.bin", proxy_mode="direct"))
+
+        # 2) Real local origin HTTP server + local SOCKS5 (ATYP=0x03) + local HTTP CONNECT proxy
+        from tests.rangeserver import start_server
+        www = os.path.join(self.tmp, "www")
+        os.makedirs(www)
+        payload = b"proxy-payload-" * 2048
+        with open(os.path.join(www, "proxied.bin"), "wb") as f:
+            f.write(payload)
+        origin_httpd, origin_port = start_server(www)
+        self.addCleanup(origin_httpd.server_close)
+        self.addCleanup(origin_httpd.shutdown)
+
+        socks5_hits = []
+        stop_proxies = threading.Event()
+        self.addCleanup(stop_proxies.set)
+
+        def _relay(a: socket.socket, b: socket.socket):
+            import select
+            try:
+                while not stop_proxies.is_set():
+                    r, _, _ = select.select([a, b], [], [], 0.1)
+                    if not r:
+                        continue
+                    for s in r:
+                        data = s.recv(16384)
+                        if not data:
+                            return
+                        (b if s is a else a).sendall(data)
+            except OSError:
+                pass
+            finally:
+                for s in (a, b):
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+
+        # Mock SOCKS5 server (supports ATYP=0x03 domain name mapping remote.test -> 127.0.0.1)
+        s5_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s5_sock.bind(("127.0.0.1", 0))
+        s5_sock.listen(16)
+        s5_port = s5_sock.getsockname()[1]
+        self.addCleanup(s5_sock.close)
+
+        def _s5_accept():
+            s5_sock.settimeout(0.2)
+            while not stop_proxies.is_set():
+                try:
+                    cli, _ = s5_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+
+                def _handle_s5(c=cli):
+                    try:
+                        ver, nmethods = c.recv(2)
+                        c.recv(nmethods)
+                        c.sendall(b"\x05\x00")
+                        hdr = c.recv(4)
+                        if len(hdr) < 4 or hdr[3] != 3:
+                            c.close()
+                            return
+                        dlen = c.recv(1)[0]
+                        dhost = c.recv(dlen).decode("ascii")
+                        dport = int.from_bytes(c.recv(2), "big")
+                        socks5_hits.append((dhost, dport))
+                        target_host = "127.0.0.1" if dhost == "remote.test" else dhost
+                        up = socket.create_connection((target_host, dport), timeout=3)
+                        c.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+                        _relay(c, up)
+                    except OSError:
+                        c.close()
+
+                threading.Thread(target=_handle_s5, daemon=True).start()
+
+        threading.Thread(target=_s5_accept, daemon=True).start()
+
+        # Download via HttpEngine with custom SOCKS5 proxy and multi-segment connections=3
+        dest_s5 = os.path.join(self.tmp, "via_s5.bin")
+        HttpEngine().download(
+            f"http://remote.test:{origin_port}/proxied.bin",
+            dest_s5,
+            connections=3,
+            proxy_mode="custom",
+            proxy_url=f"socks5://127.0.0.1:{s5_port}",
+        )
+        with open(dest_s5, "rb") as f:
+            self.assertEqual(f.read(), payload)
+        self.assertGreaterEqual(len(socks5_hits), 1)
+        self.assertEqual(socks5_hits[0], ("remote.test", origin_port))
+
+        # Mock HTTP forwarding proxy server
+        http_proxy_hits = []
+        hp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        hp_sock.bind(("127.0.0.1", 0))
+        hp_sock.listen(16)
+        hp_port = hp_sock.getsockname()[1]
+        self.addCleanup(hp_sock.close)
+
+        def _hp_accept():
+            hp_sock.settimeout(0.2)
+            while not stop_proxies.is_set():
+                try:
+                    cli, _ = hp_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+
+                def _handle_hp(c=cli):
+                    try:
+                        req_line = b""
+                        while b"\r\n\r\n" not in req_line:
+                            chunk = c.recv(4096)
+                            if not chunk:
+                                c.close()
+                                return
+                            req_line += chunk
+                        first = req_line.split(b"\r\n", 1)[0].decode("latin1")
+                        method, target, _ = first.split(" ", 2)
+                        http_proxy_hits.append((method, target))
+                        # Handle absolute-form HTTP proxy request OR CONNECT tunnel
+                        if method.upper() == "CONNECT":
+                            h, p_s = target.rsplit(":", 1)
+                            up = socket.create_connection(("127.0.0.1" if h == "remote.test" else h, int(p_s)), timeout=3)
+                            c.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            _relay(c, up)
+                        else:
+                            from urllib.parse import urlparse as _up
+                            u = _up(target)
+                            up = socket.create_connection(("127.0.0.1" if u.hostname == "remote.test" else u.hostname, u.port or 80), timeout=3)
+                            rel_path = (u.path or "/") + (("?" + u.query) if u.query else "")
+                            rest = req_line.split(b"\r\n", 1)[1]
+                            up.sendall(f"{method} {rel_path} HTTP/1.1\r\n".encode("latin1") + rest)
+                            _relay(c, up)
+                    except OSError:
+                        c.close()
+
+                threading.Thread(target=_handle_hp, daemon=True).start()
+
+        threading.Thread(target=_hp_accept, daemon=True).start()
+        dest_hp = os.path.join(self.tmp, "via_http_proxy.bin")
+        HttpEngine().download(
+            f"http://remote.test:{origin_port}/proxied.bin",
+            dest_hp,
+            connections=2,
+            proxy_mode="custom",
+            proxy_url=f"http://127.0.0.1:{hp_port}",
+        )
+        with open(dest_hp, "rb") as f:
+            self.assertEqual(f.read(), payload)
+        self.assertGreaterEqual(len(http_proxy_hits), 1)
+
+    def test_duplicate_url_policies_smart_resume_skip_rename_overwrite_error(self):
+        mgr = DownloadManager(download_dir=self.tmp, db_path=os.path.join(self.tmp, "dup.db"), auto_categorize=False)
+        self.addCleanup(mgr.store.close)
+        url = "https://cdn.example.com/archive.zip#frag"
+        url_same = "HTTPS://CDN.EXAMPLE.COM:443/archive.zip"
+
+        # 1) Queued job + smart -> returns existing queued job
+        j1 = mgr.add(url, on_duplicate="policy")
+        j2 = mgr.add(url_same, on_duplicate="policy")
+        self.assertEqual(j1.id, j2.id)
+        self.assertTrue(getattr(j2, "_duplicate", False))
+
+        # 2) Paused job + smart -> resumes existing
+        mgr.pause(j1.id)
+        self.assertEqual(mgr.get(j1.id).status, Status.PAUSED)
+        j3 = mgr.add(url_same, on_duplicate="smart")
+        self.assertEqual(j3.id, j1.id)
+        self.assertEqual(j3.status, Status.QUEUED)
+        self.assertEqual(getattr(j3, "_duplicate_action", ""), "resumed")
+
+        # 3) Completed job WITH file on disk -> smart skips, error raises, rename adds new job, overwrite replaces
+        j3.status = Status.COMPLETED
+        with open(j3.dest, "wb") as f:
+            f.write(b"done")
+        mgr.store.upsert_job(j3)
+
+        j_skip = mgr.add(url_same, on_duplicate="smart")
+        self.assertEqual(j_skip.id, j3.id)
+        self.assertEqual(getattr(j_skip, "_duplicate_action", ""), "already_completed")
+
+        with self.assertRaises(DownloadError):
+            mgr.add(url_same, on_duplicate="error")
+
+        j_ren = mgr.add(url_same, on_duplicate="rename")
+        self.assertNotEqual(j_ren.id, j3.id)
+
+        # Delete j3 file from disk -> smart removes stale completed entry and re-queues fresh job
+        os.remove(j3.dest)
+        mgr.remove(j_ren.id, purge=False)
+        j_readd = mgr.add(url_same, on_duplicate="smart")
+        self.assertEqual(j_readd.status, Status.QUEUED)
+
+    def test_cli_mcp_arg_forwarding_and_daemon_discovery_and_stop(self):
+        from opendl.cli import main
+        from opendl.web.daemon import _ReuseThreadingHTTPServer, _make_handler, write_daemon_info, remove_daemon_info, discover_running_daemon
+        from unittest import mock
+
+        # Verify `opendl mcp --root ...` forwards cleanly without argparse choking on MCP flags
+        with mock.patch("opendl.mcp.server.main", return_value=0) as mocked_mcp:
+            rc = main(["mcp", "--root", self.tmp, "--protocol", "legacy"])
+            self.assertEqual(rc, 0)
+            mocked_mcp.assert_called_once_with(["--root", self.tmp, "--protocol", "legacy"])
+
+        # Real daemon lifecycle via discover_running_daemon + `opendl server status` + `opendl server stop`
+        db = os.path.join(self.tmp, "cli-daemon.db")
+        mgr = DownloadManager(download_dir=self.tmp, db_path=db, auto_categorize=False)
+        self.addCleanup(mgr.store.close)
+        self.addCleanup(mgr.stop)
+        mgr.start()
+        httpd = _ReuseThreadingHTTPServer(("127.0.0.1", 0), _make_handler(mgr, "cli-tok-123"))
+        port = httpd.server_address[1]
+        from opendl.web.daemon import ensure_token
+        ensure_token(mgr, "cli-tok-123")
+        write_daemon_info(mgr, "127.0.0.1", port, "http")
+        srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        srv_thread.start()
+        self.addCleanup(remove_daemon_info, db)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        info = discover_running_daemon(db)
+        self.assertIsNotNone(info)
+        self.assertEqual(info["port"], port)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc_st = main(["--db", db, "server", "status", "--json"])
+        self.assertEqual(rc_st, 0)
+        self.assertEqual(json.loads(buf.getvalue())["port"], port)
+
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            rc_stop = main(["--db", db, "server", "stop"])
+        self.assertEqual(rc_stop, 0)
+        self.assertIn("stopped", buf2.getvalue().lower())
+
+    def test_pause_during_slow_probe_does_not_clobber_status_and_settings_rev_syncs(self):
+        class SlowProbeH(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_HEAD(self):
+                time.sleep(0.25)
+                self.send_response(200)
+                self.send_header("Content-Length", "65536")
+                self.send_header("Content-Disposition", 'attachment; filename="resolved_name.bin"')
+                self.end_headers()
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "65536")
+                self.end_headers()
+                self.wfile.write(b"z" * 65536)
+
+        srv, port = _serve(SlowProbeH)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        db = os.path.join(self.tmp, "probe_race.db")
+        mgr = DownloadManager(download_dir=self.tmp, db_path=db, max_concurrent=1,
+                              default_connections=1, auto_categorize=False)
+        self.addCleanup(mgr.store.close)
+        self.addCleanup(mgr.stop)
+        mgr.start()
+
+        j1 = mgr.add(f"http://127.0.0.1:{port}/initial.bin")
+        t0 = time.time()
+        while mgr.get(j1.id).status != Status.ACTIVE and time.time() - t0 < 5:
+            time.sleep(0.01)
+        self.assertEqual(mgr.get(j1.id).status, Status.ACTIVE)
+
+        # Pause while HEAD probe is in-flight, then immediately resume before probe returns
+        self.assertTrue(mgr.pause(j1.id))
+        self.assertEqual(mgr.get(j1.id).status, Status.PAUSED)
+        # Keep slot occupied with a second job? No: test that pause alone isn't overwritten back to ACTIVE!
+        time.sleep(0.45)
+        self.assertEqual(mgr.get(j1.id).status, Status.PAUSED)
+
+        # Cross-process settings revision sync check
+        mgr2 = DownloadManager(download_dir=self.tmp, db_path=db, auto_categorize=False)
+        self.addCleanup(mgr2.store.close)
+        mgr2.update_config(proxy_mode="direct", duplicate_policy="skip", speed_limit=123456, max_concurrent=3)
+        mgr._sync_config_from_store()
+        self.assertEqual(mgr.proxy_mode, "direct")
+        self.assertEqual(mgr.duplicate_policy, "skip")
+        self.assertEqual(mgr.speed_limit, 123456)
+        self.assertEqual(mgr.max_concurrent, 3)
+
+    def test_blocking_kw_engine_pause_resume_does_not_deadlock(self):
+        class BlockingKwEngine:
+            name = "blocking_kw"
+
+            def download(self, url, dest, **kw):
+                pe = kw["pause_event"]
+                se = kw["stop_event"]
+                for _ in range(15):
+                    if se.is_set():
+                        raise DownloadError("canceled")
+                    while pe.is_set():
+                        time.sleep(0.02)
+                        if se.is_set():
+                            raise DownloadError("canceled")
+                    time.sleep(0.01)
+                with open(dest, "wb") as f:
+                    f.write(b"ok")
+                return dest
+
+        mgr = DownloadManager(download_dir=self.tmp, db_path=os.path.join(self.tmp, "kw.db"),
+                              max_concurrent=1, auto_categorize=False)
+        self.addCleanup(mgr.store.close)
+        self.addCleanup(mgr.stop)
+        mgr._pick_engine = lambda j: BlockingKwEngine()
+        mgr.start()
+
+        j = mgr.add("http://example.invalid/kw.bin")
+        t0 = time.time()
+        while mgr.get(j.id).status != Status.ACTIVE and time.time() - t0 < 3:
+            time.sleep(0.01)
+        self.assertEqual(mgr.get(j.id).status, Status.ACTIVE)
+        self.assertTrue(mgr.pause(j.id))
+        time.sleep(0.08)
+        self.assertTrue(mgr.resume(j.id))
+        self.assertTrue(mgr.wait([j.id], timeout=5))
+        self.assertEqual(mgr.get(j.id).status, Status.COMPLETED)
+
+    def test_capped_206_and_fast_sibling_abort_and_probe_retry(self):
+        payload = os.urandom(300_000)
+
+        class Capped206H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+
+            def do_GET(self):
+                rng = self.headers.get("Range")
+                if rng:
+                    s_s, e_s = rng.replace("bytes=", "").split("-")
+                    s = int(s_s)
+                    req_e = int(e_s) if e_s else len(payload) - 1
+                    e = min(req_e, s + 65535, len(payload) - 1)
+                    chunk = payload[s : e + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {s}-{e}/{len(payload)}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+        srv, port = _serve(Capped206H)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        dest = os.path.join(self.tmp, "capped.bin")
+        HttpEngine().download(f"http://127.0.0.1:{port}/c.bin", dest, connections=2, retries=1)
+        with open(dest, "rb") as f:
+            self.assertEqual(f.read(), payload)
+
+        # Sibling fast abort when one span permanently 404s while another streams slowly
+        class OneBadSpanH(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "524288")
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+
+            def do_GET(self):
+                rng = self.headers.get("Range") or ""
+                if "bytes=0-" in rng:
+                    self.send_response(206)
+                    self.send_header("Content-Range", "bytes 0-262143/524288")
+                    self.send_header("Content-Length", "262144")
+                    self.end_headers()
+                    for _ in range(30):
+                        try:
+                            self.wfile.write(b"a" * 8192)
+                            self.wfile.flush()
+                            time.sleep(0.1)
+                        except OSError:
+                            break
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        srv2, port2 = _serve(OneBadSpanH)
+        self.addCleanup(srv2.server_close)
+        self.addCleanup(srv2.shutdown)
+        t_s = time.time()
+        with self.assertRaises(DownloadError):
+            HttpEngine().download(f"http://127.0.0.1:{port2}/bad.bin", os.path.join(self.tmp, "bad.bin"),
+                                  connections=2, retries=0)
+        self.assertLess(time.time() - t_s, 1.5)
+
+        # Transient probe error retries once and succeeds
+        calls = [0]
+
+        class FlakyProbeH(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_HEAD(self):
+                calls[0] += 1
+                if calls[0] == 1:
+                    self.close_connection = True
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", "12345")
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+
+            def do_GET(self):
+                calls[0] += 1
+                if calls[0] <= 2:
+                    self.close_connection = True
+                    return
+                self.send_response(206)
+                self.send_header("Content-Range", "bytes 0-0/12345")
+                self.send_header("Content-Length", "1")
+                self.end_headers()
+                self.wfile.write(b"x")
+
+        srv3, port3 = _serve(FlakyProbeH)
+        self.addCleanup(srv3.server_close)
+        self.addCleanup(srv3.shutdown)
+        pinfo = probe(f"http://127.0.0.1:{port3}/flaky.bin", retries=1)
+        self.assertEqual(pinfo.size, 12345)
+        self.assertTrue(pinfo.supports_ranges)
+
+    def test_mirror_failover_drops_stale_probe_info(self):
+        class PrimaryH(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "12")
+                self.end_headers()
+
+            def do_GET(self):
+                self.send_response(500)
+                self.end_headers()
+
+        class MirrorH(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "12")
+                self.end_headers()
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "12")
+                self.end_headers()
+                self.wfile.write(b"mirror-works")
+
+        s1, p1 = _serve(PrimaryH)
+        s2, p2 = _serve(MirrorH)
+        self.addCleanup(s1.server_close); self.addCleanup(s1.shutdown)
+        self.addCleanup(s2.server_close); self.addCleanup(s2.shutdown)
+
+        mgr = DownloadManager(download_dir=self.tmp, db_path=os.path.join(self.tmp, "mir.db"), auto_categorize=False)
+        self.addCleanup(mgr.store.close)
+        self.addCleanup(mgr.stop)
+        mgr.start()
+        j = mgr.add(f"http://127.0.0.1:{p1}/f.bin", mirrors=[f"http://127.0.0.1:{p2}/f.bin"], retries=0)
+        self.assertTrue(mgr.wait([j.id], timeout=10))
+        got = mgr.get(j.id)
+        self.assertEqual(got.status, Status.COMPLETED)
+        with open(got.dest, "rb") as f:
+            self.assertEqual(f.read(), b"mirror-works")
+
+    def test_remote_add_dest_dir_and_duplicate_attrs_plus_passive_web(self):
+        from opendl.web.daemon import _ReuseThreadingHTTPServer, _make_handler
+        from opendl.web.remote import RemoteMgr
+
+        dl1 = os.path.join(self.tmp, "dl1")
+        dl2 = os.path.join(self.tmp, "dl2")
+        os.makedirs(dl1)
+        os.makedirs(dl2)
+        m = DownloadManager(download_dir=dl1, db_path=os.path.join(self.tmp, "rem.db"), auto_categorize=False)
+        self.addCleanup(m.store.close)
+        srv = _ReuseThreadingHTTPServer(("127.0.0.1", 0), _make_handler(m, "tok"))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close); self.addCleanup(srv.shutdown)
+
+        rm = RemoteMgr(f"http://127.0.0.1:{srv.server_address[1]}", token="tok")
+        j1 = rm.add("http://example.invalid/item.bin", dest_dir=dl2, on_duplicate="policy")
+        self.assertEqual(os.path.dirname(j1.dest), os.path.abspath(dl2))
+        self.assertFalse(j1._duplicate)
+        j2 = rm.add("http://example.invalid/item.bin", dest_dir=dl2, on_duplicate="policy")
+        self.assertEqual(j2.id, j1.id)
+        self.assertTrue(j2._duplicate)
+
+        # `opendl web` / `opendl server start` must attach passively without crashing if MCP holds lock
+        from opendl.cli import main as cli_main
+        db_shared = os.path.join(self.tmp, "shared_cli.db")
+        m_mcp = DownloadManager(download_dir=dl1, db_path=db_shared)
+        m_mcp.start()
+        self.addCleanup(m_mcp.store.close)
+        self.addCleanup(m_mcp.stop)
+
+        from unittest import mock
+        called = []
+        with mock.patch("opendl.web.daemon.serve", side_effect=lambda mgr, **kw: called.append(mgr._passive)):
+            rc = cli_main(["--db", db_shared, "-o", dl1, "web", "--port", "0"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(called, [True])
 
 
 if __name__ == "__main__":

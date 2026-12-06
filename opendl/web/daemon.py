@@ -7,24 +7,172 @@ import os
 import secrets
 import ssl
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
 from .. import __version__
 from ..core import DownloadManager, aria2c_available, ytdlp_available
 from ..core.model import Queue, Schedule, Status
+from ..core.net import urlopen_safe
 
 _TOKEN_FILE = "opendl.token"
 MAX_BODY = 1024 * 1024  # 1 MiB is plenty for JSON commands
+_FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+    '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
+    '<stop offset="0%" stop-color="#8a9bff"/><stop offset="100%" stop-color="#38e8df"/>'
+    '</linearGradient></defs>'
+    '<rect width="32" height="32" rx="8" fill="#0b1224"/>'
+    '<path d="M16 6v13m0 0l-5-5m5 5l5-5M8 23h16" stroke="url(#g)" '
+    'stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>'
+    '</svg>'
+).encode("utf-8")
 
 
 class _BadRequest(ValueError):
     pass
 
 
+class _ReuseThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def _opt_int(val, default: Optional[int] = 0) -> Optional[int]:
+    if val is None or val == "":
+        return default
+    return int(val)
+
+
 def _token_path(mgr: DownloadManager) -> str:
     base = os.path.dirname(os.path.abspath(mgr.db_path)) if getattr(mgr, "db_path", None) else mgr.download_dir
     return os.path.join(base, _TOKEN_FILE)
+
+
+def daemon_info_path(db_path: str) -> str:
+    return os.path.abspath(db_path) + ".daemon.json"
+
+
+def is_pid_alive(pid: int) -> bool:
+    if not pid or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x1000, False, int(pid))
+            if not h:
+                return k32.GetLastError() == 5  # ACCESS_DENIED -> exists
+            try:
+                code = ctypes.c_uint32()
+                if k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return code.value == 259  # STILL_ACTIVE
+                return True
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            pass
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def write_daemon_info(mgr: DownloadManager, host: str, port: int, scheme: str) -> str:
+    path = daemon_info_path(mgr.db_path)
+    connect_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    if ":" in connect_host and not connect_host.startswith("["):
+        connect_host = f"[{connect_host}]"
+    payload = {
+        "pid": os.getpid(),
+        "host": host,
+        "port": int(port),
+        "scheme": scheme,
+        "url": f"{scheme}://{connect_host}:{int(port)}",
+        "db_path": os.path.abspath(mgr.db_path),
+        "token_path": _token_path(mgr),
+        "started_at": time.time(),
+    }
+    tmp = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+    return path
+
+
+def remove_daemon_info(db_path: str, only_pid: Optional[int] = None) -> None:
+    path = daemon_info_path(db_path)
+    if not os.path.exists(path):
+        return
+    if only_pid is not None:
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if int(data.get("pid") or 0) != int(only_pid):
+                return
+        except Exception:
+            pass
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def discover_running_daemon(db_path: str) -> Optional[dict]:
+    path = daemon_info_path(db_path)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            info = json.load(f)
+    except Exception:
+        return None
+    pid = int(info.get("pid") or 0)
+    if not is_pid_alive(pid):
+        remove_daemon_info(db_path, only_pid=pid or None)
+        return None
+    url = str(info.get("url") or "").rstrip("/")
+    if not url:
+        return None
+    tok = None
+    tok_path = info.get("token_path")
+    if tok_path and os.path.isfile(tok_path):
+        try:
+            with open(tok_path, encoding="utf-8") as f:
+                tok = f.read().strip() or None
+        except OSError:
+            pass
+    ssl_ctx = ssl._create_unverified_context() if url.startswith("https://") else None
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(
+        f"{url}/api/version",
+        headers={"Authorization": f"Bearer {tok}"} if tok else {},
+    )
+    try:
+        with urlopen_safe(req, timeout=1.5, ssl_context=ssl_ctx) as r:
+            if r.status == 200:
+                return {**info, "token": tok}
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            return {**info, "token": tok}
+    except Exception:
+        return None
+    return None
 
 
 def read_token(mgr: DownloadManager) -> str | None:
@@ -74,12 +222,24 @@ def _job_with_segments(job) -> dict:
     if dest:
         meta_path = dest + ".opendl"
         parts_dir = dest + ".opendl-parts"
+        part_path = dest + ".part"
         try:
-            if os.path.isfile(meta_path) and os.path.isdir(parts_dir):
+            if os.path.isfile(meta_path):
                 with open(meta_path, encoding="utf-8") as f:
                     meta = json.load(f)
-                segs = meta.get("segments")
-                if isinstance(segs, list) and segs:
+                if isinstance(meta, dict) and meta.get("version") == 2 and isinstance(meta.get("spans"), list) and meta["spans"]:
+                    out = []
+                    for sp in meta["spans"]:
+                        if not isinstance(sp, (list, tuple)) or len(sp) != 3:
+                            continue
+                        s, done, e = int(sp[0]), int(sp[1]), int(sp[2])
+                        want = max(1, e - s + 1)
+                        out.append(round(min(100.0, max(0.0, done) * 100.0 / want), 1))
+                    if out:
+                        d["segments"] = out
+                        return d
+                segs = meta.get("segments") if isinstance(meta, dict) else None
+                if isinstance(segs, list) and segs and os.path.isdir(parts_dir):
                     out = []
                     for idx, bounds in enumerate(segs):
                         if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
@@ -92,6 +252,10 @@ def _job_with_segments(job) -> dict:
                     if out:
                         d["segments"] = out
                         return d
+            if os.path.isfile(part_path) and (d.get("total") or 0) > 0:
+                have = os.path.getsize(part_path)
+                d["segments"] = [round(min(100.0, have * 100.0 / int(d["total"])), 1)]
+                return d
         except Exception:
             pass
     pct = round(min(100.0, max(0.0, float(d.get("progress") or 0.0))), 1)
@@ -104,60 +268,76 @@ def serve(mgr: DownloadManager, host: str = "127.0.0.1", port: int = 1700,
           keyfile: str | None = None):
     token = ensure_token(mgr, token)
     scheme = "https" if certfile else "http"
-    # Never print the secret itself; it lives in a 0600 file.
-    print(f"OpenDL daemon listening on {scheme}://{host}:{port}")
-    print(f"token file: {_token_path(mgr)}")
     handler_cls = _make_handler(mgr, token)
-    httpd = ThreadingHTTPServer((host, port), handler_cls)
+    httpd = _ReuseThreadingHTTPServer((host, port), handler_cls)
+    actual_port = httpd.server_address[1]
     if certfile:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(certfile, keyfile or None)
         httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    write_daemon_info(mgr, host, actual_port, scheme)
+    # Never print the secret itself; it lives in a 0600 file.
+    print(f"OpenDL daemon listening on {scheme}://{host}:{actual_port}")
+    print(f"token file: {_token_path(mgr)}")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        remove_daemon_info(mgr.db_path, only_pid=os.getpid())
         mgr.stop()
         httpd.server_close()
 
 
 def _make_handler(mgr: DownloadManager, token: str):
+    token_box = [token]
+    token_lock = threading.Lock()
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):  # quiet
             pass
 
+        def handle_one_request(self):
+            try:
+                super().handle_one_request()
+            except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError, OSError):
+                self.close_connection = True
+
         def _auth_ok(self) -> bool:
+            with token_lock:
+                cur_tok = token_box[0]
             auth = self.headers.get("Authorization", "")
-            if hmac.compare_digest(auth, f"Bearer {token}"):
+            if hmac.compare_digest(auth, f"Bearer {cur_tok}"):
                 return True
             q = parse_qs(urlparse(self.path).query)
             supplied = (q.get("token") or [""])[0]
-            return bool(supplied) and hmac.compare_digest(supplied, token)
+            return bool(supplied) and hmac.compare_digest(supplied, cur_tok)
 
         def _security_headers(self):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "SAMEORIGIN")
+            self.send_header("Referrer-Policy", "no-referrer")
+
+        def _send_bytes(self, body: bytes, content_type: str, code: int = 200, cache_control: str = "no-store"):
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Cache-Control", cache_control)
+                self.send_header("Content-Length", str(len(body)))
+                self._security_headers()
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+            except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError, OSError):
+                self.close_connection = True
 
         def _send_html(self, html: str, code=200):
-            body = html.encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self._security_headers()
-            self.end_headers()
-            self.wfile.write(body)
+            self._send_bytes(html.encode("utf-8"), "text/html; charset=utf-8", code=code, cache_control="no-store")
 
         def _send(self, obj, code=200):
-            body = json.dumps(obj, ensure_ascii=False).encode()
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self._security_headers()
-            self.end_headers()
-            self.wfile.write(body)
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(body, "application/json", code=code, cache_control="no-store")
 
         def _body(self) -> dict:
             try:
@@ -181,6 +361,9 @@ def _make_handler(mgr: DownloadManager, token: str):
         def do_GET(self):
             parsed = urlparse(self.path)
             path = parsed.path
+            if path == "/favicon.ico":
+                self._send_bytes(_FAVICON_SVG, "image/svg+xml", code=200, cache_control="public, max-age=86400")
+                return
             if path in ("/", "/dashboard"):
                 from .dashboard import DASHBOARD_HTML
                 self._send_html(DASHBOARD_HTML)
@@ -200,12 +383,7 @@ def _make_handler(mgr: DownloadManager, token: str):
                     f"opendl_canceled {s['canceled']}\n"
                     f"opendl_downloading_bytes_per_second {s['downloading_bytes_per_sec']}\n"
                 ).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain")
-                self.send_header("Content-Length", str(len(body)))
-                self._security_headers()
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_bytes(body, "text/plain", code=200)
                 return
             try:
                 qs = parse_qs(parsed.query)
@@ -215,6 +393,24 @@ def _make_handler(mgr: DownloadManager, token: str):
                     cfg = mgr.get_config()
                     cfg["version"] = __version__
                     self._send({"ok": True, "data": cfg})
+                elif path == "/api/snapshot":
+                    sel_id = (qs.get("job_id") or [None])[0]
+                    sel_job = mgr.get(sel_id) if sel_id else None
+                    self._send({
+                        "ok": True,
+                        "data": {
+                            "stats": mgr.stats(),
+                            "jobs": [j.to_dict() for j in mgr.list()],
+                            "selected": _job_with_segments(sel_job) if sel_job else None,
+                            "config": {
+                                "max_concurrent": mgr.max_concurrent,
+                                "speed_limit": mgr.speed_limit,
+                                "default_connections": mgr.default_connections,
+                                "proxy_mode": getattr(mgr, "proxy_mode", "system"),
+                                "duplicate_policy": getattr(mgr, "duplicate_policy", "smart"),
+                            },
+                        },
+                    })
                 elif path in ("/api/ls", "/api/list"):
                     status = (qs.get("status") or [None])[0]
                     queue = (qs.get("queue") or [None])[0]
@@ -241,6 +437,8 @@ def _make_handler(mgr: DownloadManager, token: str):
                     self._send({"ok": True, "data": [q.__dict__ for q in mgr.list_queues()]})
                 else:
                     self._send({"ok": False, "error": "not found"}, 404)
+            except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
             except Exception as e:  # noqa
                 self._send({"ok": False, "error": str(e)}, 500)
 
@@ -281,26 +479,35 @@ def _make_handler(mgr: DownloadManager, token: str):
                     if body.get("aria2_args") and isinstance(body.get("aria2_args"), list):
                         meta["aria2_args"] = [str(a) for a in body["aria2_args"]]
 
+                    conns_val = _opt_int(body.get("connections"), None)
+                    on_dup = body.get("on_duplicate") or "policy"
                     jobs = [
                         mgr.add(
                             u,
                             filename=body.get("filename"),
-                            queue=str(body.get("queue", "default")),
-                            priority=int(body.get("priority", 0)),
-                            connections=int(body["connections"]) if body.get("connections") else None,
-                            speed_limit=max(0, int(body.get("speed_limit", 0))),
+                            queue=str(body.get("queue") or "default"),
+                            priority=_opt_int(body.get("priority"), 0) or 0,
+                            connections=conns_val,
+                            speed_limit=max(0, _opt_int(body.get("speed_limit"), 0) or 0),
                             backend=body.get("backend"),
                             checksum=body.get("checksum"),
-                            checksum_type=str(body.get("checksum_type", "sha256")),
-                            retries=max(0, int(body.get("retries", 3))),
+                            checksum_type=str(body.get("checksum_type") or "sha256"),
+                            retries=max(0, _opt_int(body.get("retries"), 3) if body.get("retries") is not None else 3),
                             category=body.get("category"),
-                            dest_dir=body.get("output"),
+                            dest_dir=body.get("output") or body.get("dest_dir"),
                             mirrors=body.get("mirrors") if isinstance(body.get("mirrors"), list) else None,
                             meta=meta or None,
+                            on_duplicate=on_dup,
                         )
                         for u in urls
                     ]
-                    self._send({"ok": True, "data": [j.to_dict() for j in jobs]})
+                    out_jobs = []
+                    for j in jobs:
+                        jd = j.to_dict()
+                        jd["duplicate"] = bool(getattr(j, "_duplicate", False))
+                        jd["duplicate_action"] = getattr(j, "_duplicate_action", "queued")
+                        out_jobs.append(jd)
+                    self._send({"ok": True, "data": out_jobs})
                 elif path == "/api/pause":
                     jid = body.get("id")
                     if not jid:
@@ -340,9 +547,9 @@ def _make_handler(mgr: DownloadManager, token: str):
                     jid = body.get("id")
                     if not jid:
                         raise _BadRequest("id is required")
-                    self._send({"ok": mgr.set_limit(str(jid), int(body.get("bytes_per_sec", 0)))})
+                    self._send({"ok": mgr.set_limit(str(jid), _opt_int(body.get("bytes_per_sec"), 0) or 0)})
                 elif path == "/api/concurrency":
-                    n = mgr.set_max_concurrent(int(body.get("value", mgr.max_concurrent)))
+                    n = mgr.set_max_concurrent(_opt_int(body.get("value"), mgr.max_concurrent) or mgr.max_concurrent)
                     self._send({"ok": True, "max_concurrent": n})
                 elif path == "/api/refresh":
                     jid = body.get("id")
@@ -355,9 +562,9 @@ def _make_handler(mgr: DownloadManager, token: str):
                         raise _BadRequest("name is required")
                     mgr.add_queue(Queue(
                         name=str(name),
-                        concurrency=max(1, int(body.get("concurrency", 4))),
-                        priority=int(body.get("priority", 0)),
-                        speed_limit=max(0, int(body.get("speed_limit", 0))),
+                        concurrency=max(1, _opt_int(body.get("concurrency"), 4) or 4),
+                        priority=_opt_int(body.get("priority"), 0) or 0,
+                        speed_limit=max(0, _opt_int(body.get("speed_limit"), 0) or 0),
                         default_dir=body.get("default_dir") or None,
                         on_success=body.get("on_success") or None,
                         on_stop=body.get("on_stop") or None,
@@ -377,6 +584,10 @@ def _make_handler(mgr: DownloadManager, token: str):
                         auto_categorize=body.get("auto_categorize"),
                         download_dir=body.get("download_dir"),
                         tui_theme=body.get("tui_theme"),
+                        proxy_mode=body.get("proxy_mode"),
+                        proxy_url=body.get("proxy_url"),
+                        duplicate_policy=body.get("duplicate_policy"),
+                        user_agent=body.get("user_agent"),
                     )
                     self._send({"ok": True, "data": cfg})
                 elif path == "/api/job_edit":
@@ -403,7 +614,7 @@ def _make_handler(mgr: DownloadManager, token: str):
                     dom = body.get("domain")
                     if not dom:
                         raise _BadRequest("domain is required")
-                    limits = mgr.set_domain_limit(str(dom), int(body.get("rate", 0)))
+                    limits = mgr.set_domain_limit(str(dom), _opt_int(body.get("rate"), 0) or 0)
                     self._send({"ok": True, "data": limits})
                 elif path == "/api/domain_auth":
                     dom = body.get("domain")
@@ -442,6 +653,11 @@ def _make_handler(mgr: DownloadManager, token: str):
                         raise _BadRequest("id is required")
                     mgr.remove_schedule(str(sid))
                     self._send({"ok": True})
+                elif path == "/api/token_rotate":
+                    new_tok = ensure_token(mgr, secrets.token_hex(18))
+                    with token_lock:
+                        token_box[0] = new_tok
+                    self._send({"ok": True, "token": new_tok})
                 elif path == "/api/stop":
                     self._send({"ok": True})
                     threading.Thread(target=_shutdown, args=(self.server,), daemon=True).start()
@@ -449,6 +665,8 @@ def _make_handler(mgr: DownloadManager, token: str):
                     self._send({"ok": False, "error": "not found"}, 404)
             except (_BadRequest, ValueError, TypeError) as e:
                 self._send({"ok": False, "error": str(e)}, 400)
+            except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
             except Exception as e:  # noqa
                 self._send({"ok": False, "error": str(e)}, 500)
 

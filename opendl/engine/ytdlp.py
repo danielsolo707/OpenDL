@@ -9,9 +9,9 @@ import subprocess
 import threading
 import time
 
-from ..core.net import is_loopback_url
-from ..core.probe import probe
-from .http import DownloadError
+from ..core.errors import DownloadError
+from ..core.net import is_loopback_url, resolve_proxy_for
+from ..core.probe import _origin_of, _strip_sensitive_headers, probe
 
 _SIZE_UNITS = {
     "B": 1, "KIB": 1024, "MIB": 1024 ** 2, "GIB": 1024 ** 3, "TIB": 1024 ** 4,
@@ -48,22 +48,25 @@ class YtDlpEngine:
     def download(self, url, dest, *, connections=4, speed_limit=0, retries=3, headers=None,
                  progress=None, stop_event=None, pause_event=None, checksum_type="sha256",
                  checksum=None, timeout=30, redirect_guard=None, domain_limiter=None,
-                 auth=None, limiter=None) -> str:
+                 auth=None, limiter=None, proxy_mode="system", proxy_url=None) -> str:
         if not shutil.which(self.binary):
             raise DownloadError("yt-dlp not found; pip install yt-dlp or use backend=http")
         base_headers = dict(headers or {})
+        initial_url = url
         if redirect_guard is not None and url.lower().startswith(("http://", "https://")):
             info = probe(url, headers=base_headers, timeout=min(timeout, 15),
-                         redirect_guard=redirect_guard, auth=auth)
+                         redirect_guard=redirect_guard, auth=auth,
+                         proxy_mode=proxy_mode, proxy_url=proxy_url)
             if info.blocked_redirect:
                 raise DownloadError(f"blocked redirect: {info.blocked_redirect}")
             if info.final_url:
                 url = info.final_url
 
+        eff_base = _strip_sensitive_headers(base_headers) if _origin_of(url) != _origin_of(initial_url) else base_headers
         if auth is not None and hasattr(auth, "headers_for"):
-            headers = auth.headers_for(url, base_headers)
+            headers = auth.headers_for(url, eff_base)
         else:
-            headers = base_headers
+            headers = eff_base
 
         dest_abs = os.path.abspath(dest)
         out_dir = os.path.dirname(dest_abs) or "."
@@ -78,10 +81,13 @@ class YtDlpEngine:
         ]
         if is_loopback_url(url):
             args += ["--proxy", ""]
-        elif auth is not None and hasattr(auth, "proxy_for"):
-            px = auth.proxy_for(url)
+        else:
+            explicit_px = auth.proxy_for(url) if (auth is not None and hasattr(auth, "proxy_for")) else None
+            px = resolve_proxy_for(url, explicit_proxy=explicit_px, proxy_mode=proxy_mode, proxy_url=proxy_url)
             if px:
                 args += ["--proxy", px]
+            elif (proxy_mode or "system").lower() == "direct":
+                args += ["--proxy", ""]
         if speed_limit:
             args += ["--limit-rate", str(int(speed_limit))]
         for k, v in (headers or {}).items():

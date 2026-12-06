@@ -7,8 +7,29 @@ import sqlite3
 import threading
 import time
 from typing import Optional
+from urllib.parse import urlparse, urlunparse
 
 from .model import Event, Job, Queue, Schedule, Status
+
+
+def normalize_url_key(url: str) -> str:
+    """Canonical key for duplicate-URL detection across CLI, Web, and MCP."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    p = urlparse(raw)
+    scheme = p.scheme.lower()
+    if scheme in ("http", "https"):
+        host = (p.hostname or "").lower()
+        port = p.port
+        if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+            port = None
+        netloc = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        if port is not None:
+            netloc = f"{netloc}:{port}"
+        path = p.path or "/"
+        return urlunparse((scheme, netloc, path, p.params, p.query, ""))
+    return raw
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -117,6 +138,19 @@ class Store:
         with self.lock:
             r = self.db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
         return self._job_from_row(r) if r else None
+
+    def find_jobs_by_url(self, url: str) -> list:
+        """Return matching jobs for `url` (exact or canonical URL key), newest first."""
+        key = normalize_url_key(url)
+        if not key:
+            return []
+        with self.lock:
+            rows = self.db.execute("SELECT * FROM jobs ORDER BY created DESC").fetchall()
+        out = []
+        for r in rows:
+            if r["url"] == url or normalize_url_key(r["url"]) == key:
+                out.append(self._job_from_row(r))
+        return out
 
     def list_jobs(self, status: Optional[str] = None, queue: Optional[str] = None) -> list:
         q = "SELECT * FROM jobs"
@@ -321,7 +355,12 @@ class Store:
 
     # ---------- job/queue/schedule helpers & settings ----------
     def update_job_fields(self, job_id: str, **fields) -> bool:
-        allowed = {"url", "priority", "queue", "connections", "speed_limit", "backend", "category", "filename", "dest"}
+        allowed = {
+            "url", "priority", "queue", "connections", "speed_limit",
+            "backend", "category", "filename", "dest",
+            "total", "downloaded", "speed", "started", "finished",
+            "error", "worker", "heartbeat",
+        }
         sets, args = [], []
         for k, v in fields.items():
             if k in allowed:
@@ -367,6 +406,13 @@ class Store:
                 (key, json.dumps(value)),
             )
             self.db.commit()
+
+    def bump_settings_rev(self) -> int:
+        with self.lock:
+            cur = self.get_setting("_settings_rev", 0)
+            nxt = (int(cur) if isinstance(cur, (int, float)) else 0) + 1
+            self.set_setting("_settings_rev", nxt)
+            return nxt
 
     def list_settings(self) -> dict:
         with self.lock:

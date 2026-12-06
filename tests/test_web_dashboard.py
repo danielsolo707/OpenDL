@@ -115,5 +115,97 @@ class TestWebDashboardAndDaemon(unittest.TestCase):
             self.assertEqual(j.meta.get("actor"), "opendl-mcp")
 
 
+    def test_token_rotate_and_referrer_policy(self):
+        with urlopen_safe(f"{self.base}/", timeout=5) as r:
+            self.assertEqual(r.headers.get("Referrer-Policy"), "no-referrer")
+        st, res = self._call("/api/token_rotate", {})
+        self.assertEqual(st, 200)
+        self.assertTrue(res["ok"])
+        new_tok = res["token"]
+        self.assertTrue(len(new_tok) >= 32)
+        self.assertNotEqual(new_tok, "tok-secret")
+        # Old token must now be rejected
+        req_old = urllib.request.Request(
+            f"{self.base}/api/version",
+            headers={"Authorization": "Bearer tok-secret"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urlopen_safe(req_old, timeout=5)
+        self.assertEqual(ctx.exception.code, 401)
+        # New token must succeed
+        req_new = urllib.request.Request(
+            f"{self.base}/api/version",
+            headers={"Authorization": f"Bearer {new_tok}"},
+        )
+        with urlopen_safe(req_new, timeout=5) as r2:
+            self.assertEqual(r2.status, 200)
+
+    def test_safety_blocks_non_http_torrent_scheme(self):
+        from opendl.mcp.safety import UnsafeUrl, validate_url
+        with self.assertRaises(UnsafeUrl):
+            validate_url("gopher://example.com/evil.torrent", allow_torrent=True, allow_private=True)
+        with self.assertRaises(UnsafeUrl):
+            validate_url("ftp://example.com/evil.torrent", allow_torrent=True, allow_private=True)
+        self.assertTrue(validate_url("magnet:?xt=urn:btih:1234", allow_torrent=True).startswith("magnet:"))
+
+    def test_favicon_snapshot_nullable_add_config_and_dashboard_optimizations(self):
+        # Unauthenticated /favicon.ico returns 200 SVG
+        with urlopen_safe(f"{self.base}/favicon.ico", timeout=5) as r:
+            self.assertEqual(r.status, 200)
+            self.assertIn("image/svg+xml", r.headers.get("Content-Type", ""))
+            self.assertIn(b"<svg", r.read())
+
+        # /api/add accepts nullable JSON fields cleanly
+        st, add_res = self._call("/api/add", {
+            "urls": ["http://example.invalid/null-fields.bin"],
+            "connections": None,
+            "priority": None,
+            "speed_limit": None,
+            "retries": None,
+            "on_duplicate": "smart",
+        })
+        self.assertEqual(st, 200)
+        self.assertTrue(add_res["ok"])
+        jid = add_res["data"][0]["id"]
+
+        # Duplicate add returns duplicate=True with smart policy
+        st2, dup_res = self._call("/api/add", {
+            "urls": ["http://example.invalid/null-fields.bin"],
+            "on_duplicate": "policy",
+        })
+        self.assertEqual(st2, 200)
+        self.assertTrue(dup_res["data"][0]["duplicate"])
+
+        # Single-request /api/snapshot returns stats, jobs, selected job, and config
+        st_s, snap = self._call(f"/api/snapshot?job_id={jid}")
+        self.assertEqual(st_s, 200)
+        self.assertEqual(snap["data"]["selected"]["id"], jid)
+        self.assertEqual(snap["data"]["config"]["duplicate_policy"], "smart")
+        self.assertEqual(snap["data"]["config"]["proxy_mode"], "system")
+
+        # Update proxy_mode and duplicate_policy via /api/config
+        st_c, cfg_res = self._call("/api/config", {
+            "proxy_mode": "direct",
+            "proxy_url": "",
+            "duplicate_policy": "resume",
+        })
+        self.assertEqual(st_c, 200)
+        self.assertEqual(cfg_res["data"]["proxy_mode"], "direct")
+        self.assertEqual(cfg_res["data"]["duplicate_policy"], "resume")
+
+        # Verify Web UI performance & fullscreen optimizations are present
+        self.assertNotIn("fonts.googleapis.com", DASHBOARD_HTML)
+        self.assertNotIn("feTurbulence", DASHBOARD_HTML)
+        self.assertNotIn("backdrop-filter:blur", DASHBOARD_HTML)
+        self.assertIn("fullscreenBtn", DASHBOARD_HTML)
+        self.assertIn("/api/snapshot", DASHBOARD_HTML)
+        self.assertIn("api('/api/token_rotate', {})", DASHBOARD_HTML)
+        self.assertIn("proxyModeSel", DASHBOARD_HTML)
+        self.assertIn("dupPolicySel", DASHBOARD_HTML)
+        self.assertIn("optOnDup", DASHBOARD_HTML)
+        self.assertIn("x.queue||''", DASHBOARD_HTML)
+        self.assertIn("@media (max-width:1360px)", DASHBOARD_HTML)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import os
 import re
+import socket
 from dataclasses import dataclass
 from typing import Optional
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse, unquote
 from urllib.request import Request, HTTPRedirectHandler
 
-from .net import build_safe_opener, ssl_context_for
+from .net import DEFAULT_USER_AGENT, build_safe_opener, ssl_context_for
 
 
 @dataclass
@@ -56,11 +57,43 @@ def _filename_from_headers(headers, url: str) -> Optional[str]:
     return None
 
 
+def _origin_of(url: str) -> tuple[str, str, int]:
+    p = urlparse(url)
+    scheme = (p.scheme or "http").lower()
+    host = (p.hostname or "").lower()
+    port = p.port or (443 if scheme == "https" else 80)
+    return scheme, host, port
+
+
+def _strip_sensitive_headers(hdrs: dict) -> dict:
+    return {k: v for k, v in hdrs.items() if k.lower() not in ("authorization", "cookie")}
+
+
+def _default_probe_headers(hdrs: dict) -> dict:
+    out = dict(hdrs)
+    low = {k.lower() for k in out}
+    if "user-agent" not in low:
+        out["User-Agent"] = DEFAULT_USER_AGENT
+    if "accept" not in low:
+        out["Accept"] = "*/*"
+    if "accept-encoding" not in low:
+        out["Accept-Encoding"] = "identity"
+    return out
+
+
+def _remove_header_ci(req: Request, name: str) -> None:
+    target = name.lower()
+    for d in (req.headers, req.unredirected_hdrs):
+        for k in [k for k in d if k.lower() == target]:
+            d.pop(k, None)
+
+
 class _SafeRedirectHandler(HTTPRedirectHandler):
     """Re-validate every redirect target; strip sensitive headers across origins."""
 
-    def __init__(self, guard=None, auth=None, base_headers: Optional[dict] = None):
+    def __init__(self, initial_url: str, guard=None, auth=None, base_headers: Optional[dict] = None):
         super().__init__()
+        self.initial_origin = _origin_of(initial_url)
         self.guard = guard
         self.auth = auth
         self.base_headers = dict(base_headers or {})
@@ -72,87 +105,149 @@ class _SafeRedirectHandler(HTTPRedirectHandler):
             raise HTTPError(newurl, code, "blocked redirect", headers, fp)
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is not None:
-            old_host = (urlparse(req.full_url).hostname or "").lower()
-            new_host = (urlparse(newurl).hostname or "").lower()
-            if old_host != new_host:
+            old_origin = _origin_of(req.full_url)
+            new_origin = _origin_of(newurl)
+            origin_changed = (old_origin != new_origin) or (new_origin != self.initial_origin)
+            if origin_changed:
                 # Never leak source-origin auth/cookies across cross-origin redirects.
-                for hname in ("Authorization", "Cookie"):
-                    new_req.remove_header(hname)
+                _remove_header_ci(new_req, "Authorization")
+                _remove_header_ci(new_req, "Cookie")
+                base = _strip_sensitive_headers(self.base_headers)
+            else:
+                base = dict(self.base_headers)
             if self.auth is not None and hasattr(self.auth, "headers_for"):
-                for k, v in self.auth.headers_for(newurl, self.base_headers).items():
+                for k, v in self.auth.headers_for(newurl, base).items():
                     new_req.add_unredirected_header(k, v)
         return new_req
 
 
-def probe(url: str, headers: Optional[dict] = None, timeout: int = 30,
-          redirect_guard=None, auth=None) -> ProbeInfo:
-    base_headers = dict(headers or {})
+def _is_hard_unreachable(exc: Exception) -> bool:
+    reason = exc.reason if isinstance(exc, URLError) else exc
+    return isinstance(reason, (ConnectionRefusedError, socket.gaierror))
+
+
+def _is_transient_probe_error(exc: Exception) -> bool:
+    if isinstance(exc, HTTPError):
+        return exc.code in (408, 429, 500, 502, 503, 504)
+    reason = exc.reason if isinstance(exc, URLError) else exc
+    if _is_hard_unreachable(exc):
+        return False
+    return isinstance(reason, (TimeoutError, socket.timeout, ConnectionResetError, ConnectionAbortedError, OSError)) or (
+        type(reason).__name__ in ("SSLEOFError", "SSLError", "RemoteDisconnected", "IncompleteRead", "ProtocolError")
+    )
+
+
+def probe(
+    url: str,
+    headers: Optional[dict] = None,
+    timeout: int = 30,
+    redirect_guard=None,
+    auth=None,
+    *,
+    proxy_mode: str = "system",
+    proxy_url: Optional[str] = None,
+    retries: int = 1,
+) -> ProbeInfo:
+    import time
+
+    base_headers = _default_probe_headers(dict(headers or {}))
     req_headers = auth.headers_for(url, base_headers) if (auth is not None and hasattr(auth, "headers_for")) else dict(base_headers)
     proxy = auth.proxy_for(url) if (auth is not None and hasattr(auth, "proxy_for")) else None
     ssl_ctx = ssl_context_for(auth, url)
     info = ProbeInfo(url=url, final_url=url)
-    redir_handler = _SafeRedirectHandler(redirect_guard, auth=auth, base_headers=base_headers)
-    opener = build_safe_opener(url, redir_handler, proxy=proxy, ssl_context=ssl_ctx)
+    max_attempts = 1 + max(0, int(retries))
 
-    # 1) HEAD
-    head_unreachable = False
-    try:
-        req = Request(url, method="HEAD", headers=req_headers)
-        with opener.open(req, timeout=timeout) as resp:
-            info.final_url = resp.geturl()
-            h = resp.headers
-            cl = h.get("Content-Length")
-            if cl and cl.isdigit():
-                info.size = int(cl)
-            ar = (h.get("Accept-Ranges") or "").lower()
-            info.supports_ranges = ar == "bytes"
-            info.content_type = h.get("Content-Type")
-            info.etag = h.get("ETag")
-            info.filename = _filename_from_headers(h, info.final_url)
-    except HTTPError:
-        if redir_handler.blocked_target:
-            info.blocked_redirect = redir_handler.blocked_target
-            return info
-    except Exception:
-        if redir_handler.blocked_target:
-            info.blocked_redirect = redir_handler.blocked_target
-            return info
-        head_unreachable = True
-
-    # 2) ranged GET probe if HEAD didn't give size/ranges (and host wasn't unreachable)
-    if not head_unreachable and (info.size < 0 or not info.supports_ranges):
-        redir_handler2 = _SafeRedirectHandler(redirect_guard, auth=auth, base_headers=base_headers)
-        opener2 = build_safe_opener(url, redir_handler2, proxy=proxy, ssl_context=ssl_ctx)
+    for attempt in range(max_attempts):
+        # 1) HEAD
+        head_unreachable = False
+        head_transient = False
+        got_head_http = False
+        redir_handler = _SafeRedirectHandler(url, redirect_guard, auth=auth, base_headers=base_headers)
+        opener = build_safe_opener(
+            url, redir_handler, proxy=proxy, ssl_context=ssl_ctx,
+            proxy_mode=proxy_mode, proxy_url=proxy_url,
+        )
         try:
-            req = Request(url, headers={**req_headers, "Range": "bytes=0-0"})
-            with opener2.open(req, timeout=timeout) as resp:
+            req = Request(url, method="HEAD", headers=req_headers)
+            with opener.open(req, timeout=timeout) as resp:
+                got_head_http = True
                 info.final_url = resp.geturl()
                 h = resp.headers
-                status = getattr(resp, "status", resp.getcode())
-                cr = h.get("Content-Range") or ""
-                if status == 206 and "/" in cr:
-                    total = cr.rsplit("/", 1)[-1].strip()
-                    # `bytes 0-0/*` means unknown total: the chunk length is NOT the size.
-                    if total.isdigit():
-                        info.size = int(total)
-                    info.supports_ranges = True
+                cl = h.get("Content-Length")
+                if cl and cl.isdigit():
+                    info.size = int(cl)
                 ar = (h.get("Accept-Ranges") or "").lower()
-                if ar == "bytes":
-                    info.supports_ranges = True
-                if info.size < 0 and status != 206:
-                    cl = h.get("Content-Length")
-                    if cl and cl.isdigit():
-                        info.size = int(cl)
-                if not info.content_type:
-                    info.content_type = h.get("Content-Type")
-                if not info.etag:
-                    info.etag = h.get("ETag")
-                if not info.filename:
-                    info.filename = _filename_from_headers(h, info.final_url)
-        except Exception:
-            if redir_handler2.blocked_target:
-                info.blocked_redirect = redir_handler2.blocked_target
+                info.supports_ranges = ar == "bytes"
+                info.content_type = h.get("Content-Type")
+                info.etag = h.get("ETag")
+                info.filename = _filename_from_headers(h, info.final_url)
+        except HTTPError as exc:
+            if redir_handler.blocked_target:
+                info.blocked_redirect = redir_handler.blocked_target
                 return info
+            got_head_http = not _is_transient_probe_error(exc)
+            head_transient = _is_transient_probe_error(exc)
+        except Exception as exc:
+            if redir_handler.blocked_target:
+                info.blocked_redirect = redir_handler.blocked_target
+                return info
+            head_unreachable = _is_hard_unreachable(exc)
+            head_transient = _is_transient_probe_error(exc)
+
+        # 2) ranged GET probe if HEAD didn't give size/ranges (and host wasn't hard-unreachable)
+        get_transient = False
+        got_get_http = False
+        if not head_unreachable and (info.size < 0 or not info.supports_ranges):
+            redir_handler2 = _SafeRedirectHandler(url, redirect_guard, auth=auth, base_headers=base_headers)
+            opener2 = build_safe_opener(
+                url, redir_handler2, proxy=proxy, ssl_context=ssl_ctx,
+                proxy_mode=proxy_mode, proxy_url=proxy_url,
+            )
+            try:
+                req = Request(url, headers={**req_headers, "Range": "bytes=0-0"})
+                with opener2.open(req, timeout=timeout) as resp:
+                    got_get_http = True
+                    info.final_url = resp.geturl()
+                    h = resp.headers
+                    status = getattr(resp, "status", resp.getcode())
+                    cr = h.get("Content-Range") or ""
+                    if status == 206 and "/" in cr:
+                        total = cr.rsplit("/", 1)[-1].strip()
+                        # `bytes 0-0/*` means unknown total: the chunk length is NOT the size.
+                        if total.isdigit():
+                            info.size = int(total)
+                        info.supports_ranges = True
+                    ar = (h.get("Accept-Ranges") or "").lower()
+                    if ar == "bytes":
+                        info.supports_ranges = True
+                    if info.size < 0 and status != 206:
+                        cl = h.get("Content-Length")
+                        if cl and cl.isdigit():
+                            info.size = int(cl)
+                    if not info.content_type:
+                        info.content_type = h.get("Content-Type")
+                    if not info.etag:
+                        info.etag = h.get("ETag")
+                    if not info.filename:
+                        info.filename = _filename_from_headers(h, info.final_url)
+            except HTTPError as exc:
+                if redir_handler2.blocked_target:
+                    info.blocked_redirect = redir_handler2.blocked_target
+                    return info
+                got_get_http = not _is_transient_probe_error(exc)
+                get_transient = _is_transient_probe_error(exc)
+            except Exception as exc:
+                if redir_handler2.blocked_target:
+                    info.blocked_redirect = redir_handler2.blocked_target
+                    return info
+                get_transient = _is_transient_probe_error(exc)
+
+        if info.size >= 0 and info.supports_ranges:
+            break
+        if got_head_http or got_get_http or head_unreachable or not (head_transient or get_transient):
+            break
+        if attempt + 1 < max_attempts:
+            time.sleep(0.4)
 
     if not info.filename:
         info.filename = sanitize_filename(urlparse(info.final_url).path.rsplit("/", 1)[-1] or "download")

@@ -15,6 +15,7 @@ from typing import Callable, Optional
 from urllib.parse import urlparse
 from urllib.request import Request
 
+from ..core.errors import DownloadPaused
 from ..core.net import urlopen_safe
 
 _ARCHIVE_SUFFIXES = (".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")
@@ -25,17 +26,34 @@ _ARCHIVE_SUFFIXES = (".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".t
 def download_with_mirrors(engine, urls, dest, **kw) -> str:
     """Try each mirror URL in order; return first success."""
     stop_event = kw.get("stop_event")
+    pause_event = kw.get("pause_event")
+    redirect_guard = kw.get("redirect_guard")
     last = None
+    first = True
     for u in urls:
         if not u:
             continue
         if stop_event is not None and stop_event.is_set():
             raise RuntimeError("canceled")
+        if kw.get("release_on_pause") and pause_event is not None and pause_event.is_set():
+            raise DownloadPaused("paused")
+        call_kw = dict(kw)
+        if not first:
+            # Never reuse probe_info (final_url/etag) from a previous failed mirror.
+            call_kw.pop("probe_info", None)
+            if redirect_guard is not None and not redirect_guard(u):
+                last = RuntimeError(f"blocked mirror url: {u}")
+                continue
+        first = False
         try:
-            return engine.download(u, dest, **kw)
+            return engine.download(u, dest, **call_kw)
+        except DownloadPaused:
+            raise
         except Exception as e:  # noqa
             if stop_event is not None and stop_event.is_set():
                 raise
+            if kw.get("release_on_pause") and pause_event is not None and pause_event.is_set():
+                raise DownloadPaused("paused") from e
             last = e
             for suf in (".part", ".opendl", ".opendl-parts"):
                 p = dest + suf

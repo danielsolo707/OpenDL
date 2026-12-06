@@ -9,6 +9,10 @@ dist/
 venv/
 # local data
 *.db
+*.db-shm
+*.db-wal
+*.worker.lock
+*.daemon.json
 *.sqlite3
 opendl.token
 *.token

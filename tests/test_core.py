@@ -24,7 +24,7 @@ from opendl.core.scheduler import should_fire
 from opendl.core.store import Store
 from opendl.tui import smoke
 
-from .rangeserver import start_server
+from tests.rangeserver import start_server
 
 
 def sha256(path):
@@ -211,7 +211,9 @@ class TestHttpEngine(_ServerMixin):
 class TestManager(_ServerMixin):
     def _mgr(self, **kw):
         dl = os.path.join(self.tmp, "dl"); os.makedirs(dl, exist_ok=True)
-        return DownloadManager(download_dir=dl, db_path=os.path.join(dl, "t.db"), **kw)
+        m = DownloadManager(download_dir=dl, db_path=os.path.join(dl, "t.db"), **kw)
+        self.addCleanup(m.store.close)
+        return m
 
     def test_queue_and_wait_and_categorize(self):
         p = os.path.join(self.www, "movie.mp4"); make_file(p, 200000); src_sha = sha256(p)

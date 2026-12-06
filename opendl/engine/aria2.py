@@ -11,9 +11,11 @@ import time
 import urllib.request
 import uuid
 
-from ..core.net import is_loopback_url, urlopen_safe
-from ..core.probe import probe
-from .http import DownloadError
+from urllib.parse import urlparse
+
+from ..core.errors import DownloadError
+from ..core.net import is_loopback_url, resolve_proxy_for, urlopen_safe
+from ..core.probe import _origin_of, _strip_sensitive_headers, probe
 
 _ARIA2_HASH = {"sha256": "sha-256", "sha1": "sha-1", "sha512": "sha-512", "md5": "md5"}
 
@@ -49,7 +51,8 @@ class Aria2Engine:
     def download(self, url, dest, *, connections=4, speed_limit=0, retries=3, headers=None,
                  progress=None, stop_event=None, pause_event=None, checksum_type="sha256",
                  checksum=None, timeout=30, redirect_guard=None, domain_limiter=None,
-                 auth=None, limiter=None, aria2_args=None) -> str:
+                 auth=None, limiter=None, aria2_args=None,
+                 proxy_mode="system", proxy_url=None) -> str:
         if not shutil.which(self.binary):
             raise DownloadError("aria2c not found; install aria2 or use backend=http")
         dest = os.path.abspath(dest)
@@ -57,20 +60,23 @@ class Aria2Engine:
         os.makedirs(out_dir, exist_ok=True)
         out_name = os.path.basename(dest)
         base_headers = dict(headers or {})
+        initial_url = url
 
         # Pre-check HTTP(S) redirects against redirect_guard (SSRF protection).
         if redirect_guard is not None and url.lower().startswith(("http://", "https://")):
             info = probe(url, headers=base_headers, timeout=min(timeout, 15),
-                         redirect_guard=redirect_guard, auth=auth)
+                         redirect_guard=redirect_guard, auth=auth,
+                         proxy_mode=proxy_mode, proxy_url=proxy_url)
             if info.blocked_redirect:
                 raise DownloadError(f"blocked redirect: {info.blocked_redirect}")
             if info.final_url:
                 url = info.final_url
 
+        eff_base = _strip_sensitive_headers(base_headers) if _origin_of(url) != _origin_of(initial_url) else base_headers
         if auth is not None and hasattr(auth, "headers_for"):
-            headers = auth.headers_for(url, base_headers)
+            headers = auth.headers_for(url, eff_base)
         else:
-            headers = base_headers
+            headers = eff_base
 
         is_magnet = url.lower().startswith("magnet:")
         is_torrent = is_magnet or url.lower().split("?", 1)[0].endswith(".torrent") or os.path.isfile(url)
@@ -80,16 +86,20 @@ class Aria2Engine:
             self.binary, "--enable-rpc=true", f"--rpc-listen-port={port}",
             f"--rpc-secret={secret}", "--rpc-listen-all=false", "--rpc-allow-origin-all=false",
             "--console-log-level=warn", f"--max-connection-per-server={connections}",
-            f"--split={connections}", f"--max-tries={retries}", f"--dir={out_dir}",
+            f"--split={connections}", f"--max-tries={max(1, 1 + max(0, int(retries)))}", f"--dir={out_dir}",
             "--file-allocation=none", "--continue=true",
             "--no-proxy=127.0.0.1,localhost,::1",
         ]
         if is_loopback_url(url):
             args.append("--all-proxy=")
-        elif auth is not None and hasattr(auth, "proxy_for"):
-            px = auth.proxy_for(url)
-            if px:
+        else:
+            explicit_px = auth.proxy_for(url) if (auth is not None and hasattr(auth, "proxy_for")) else None
+            px = resolve_proxy_for(url, explicit_proxy=explicit_px, proxy_mode=proxy_mode, proxy_url=proxy_url)
+            # aria2c only supports HTTP/HTTPS proxies in --all-proxy (not socks4/socks5).
+            if px and urlparse(px).scheme.lower() in ("http", "https"):
                 args.append(f"--all-proxy={px}")
+            elif (proxy_mode or "system").lower() == "direct":
+                args.append("--all-proxy=")
 
         if speed_limit:
             args.append(f"--max-download-limit={int(speed_limit)}")

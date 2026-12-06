@@ -1,6 +1,7 @@
 """DownloadManager: queue, concurrency, pause/resume/cancel, scheduling, hooks, categorization."""
 from __future__ import annotations
 
+import inspect
 import os
 import shutil
 import socket
@@ -8,11 +9,20 @@ import threading
 import time
 import uuid
 from typing import Optional
+
+try:  # POSIX advisory locking
+    import fcntl  # type: ignore
+except Exception:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore
+try:  # Windows advisory locking
+    import msvcrt  # type: ignore
+except Exception:  # pragma: no cover - non-Windows
+    msvcrt = None  # type: ignore
 from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
 
 from .categorize import categorize, category_dir
-from ..engine.http import DownloadError, HttpEngine, file_checksum, validate_checksum_type
+from .errors import DownloadError, DownloadPaused, file_checksum, validate_checksum_type
 from .hooks import run_hook
 from .model import Event, Job, Queue, Schedule, Status
 from .probe import detect_protocol, probe, sanitize_filename
@@ -21,6 +31,77 @@ from .scheduler import Scheduler
 from .store import Store
 
 CORE_PROTOCOLS = {"http", "https", "file"}
+VALID_PROXY_MODES = {"system", "direct", "custom"}
+VALID_DUPLICATE_POLICIES = {"smart", "resume", "skip", "rename", "overwrite", "error"}
+
+
+class _WorkerLock:
+    """OS-level lock so only one manager dispatches jobs for a given DB.
+
+    The lock is held for the lifetime of the manager and is released by the OS
+    if the process dies, preventing two MCP/TUI/CLI managers from claiming
+    different jobs from the same SQLite database at the same time.
+    """
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._fh = None
+        self._fallback = False
+
+    def acquire(self) -> None:
+        if fcntl is not None or msvcrt is not None:
+            fh = open(self.path, "a+b")
+            try:
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() == 0:  # msvcrt.locking needs at least one byte
+                    fh.write(b"\x00")
+                    fh.flush()
+                fh.seek(0)
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                fh.seek(0)
+                fh.truncate()
+                fh.write(str(os.getpid()).encode("ascii"))
+                fh.flush()
+                self._fh = fh
+            except Exception:
+                fh.close()
+                raise
+            return
+        # Exotic platform fallback: exclusive-create sentinel file.
+        fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, str(os.getpid()).encode("ascii"))
+        finally:
+            os.close(fd)
+        self._fallback = True
+
+    def release(self) -> None:
+        if self._fallback:
+            self._fallback = False
+            try:
+                os.unlink(self.path)
+            except OSError:
+                pass
+            return
+        fh = self._fh
+        if fh is None:
+            return
+        self._fh = None
+        try:
+            fh.seek(0)
+            if msvcrt is not None:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            elif fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
 
 
 def aria2c_available() -> bool:
@@ -114,6 +195,10 @@ class DownloadManager:
         auto_categorize: Optional[bool] = None,
         on_event=None,
         redirect_guard=None,
+        proxy_mode: Optional[str] = None,
+        proxy_url: Optional[str] = None,
+        duplicate_policy: Optional[str] = None,
+        user_agent: Optional[str] = None,
     ):
         explicit_dl = os.path.abspath(os.path.expanduser(download_dir)) if (download_dir is not None and str(download_dir).strip()) else None
         if db_path:
@@ -123,6 +208,7 @@ class DownloadManager:
         else:
             self.db_path = default_db_path()
         self.store = Store(self.db_path)
+        self._worker_lock = _WorkerLock(self.db_path + ".worker.lock")
 
         saved_dir = self.store.get_setting("download_dir", None)
         if explicit_dl:
@@ -148,17 +234,28 @@ class DownloadManager:
         saved_backend = self.store.get_setting("backend", "auto")
         saved_limit = self.store.get_setting("speed_limit", 0)
         saved_cat = self.store.get_setting("auto_categorize", True)
+        saved_pm = self.store.get_setting("proxy_mode", "system")
+        saved_pu = self.store.get_setting("proxy_url", "")
+        saved_dp = self.store.get_setting("duplicate_policy", "smart")
+        saved_ua = self.store.get_setting("user_agent", "")
 
         self.default_connections = max(1, int(default_connections if default_connections is not None else saved_conn))
         self.backend = str(backend if backend is not None else saved_backend)
         self.speed_limit = max(0, int(speed_limit if speed_limit is not None else saved_limit))
         self.auto_categorize = bool(auto_categorize if auto_categorize is not None else saved_cat)
+        pm = str(proxy_mode if proxy_mode is not None else saved_pm).strip().lower()
+        self.proxy_mode = pm if pm in VALID_PROXY_MODES else "system"
+        self.proxy_url = str(proxy_url if proxy_url is not None else (saved_pu or "")).strip()
+        dp = str(duplicate_policy if duplicate_policy is not None else saved_dp).strip().lower()
+        self.duplicate_policy = dp if dp in VALID_DUPLICATE_POLICIES else "smart"
+        self.user_agent = str(user_agent if user_agent is not None else (saved_ua or "")).strip()
         self.tui_theme = str(self.store.get_setting("tui_theme", os.environ.get("OPENDL_THEME", "magenta")))
         self.on_event = on_event
         self.redirect_guard = redirect_guard
 
         self._lock = threading.RLock()
         self._active: set = set()
+        self._releases_on_pause: set = set()
         self._pause_flags: dict = {}
         self._stop_flags: dict = {}
         self._explicit_cancels: set = set()
@@ -166,10 +263,14 @@ class DownloadManager:
         self._global_limiter = RateLimiter(self.speed_limit)
         self._removed: set = set()
         self._global_stop = threading.Event()
+        self._wake_event = threading.Event()
         self._dispatcher: Optional[threading.Thread] = None
         self._scheduler: Optional[Scheduler] = None
+        self._standby_thread: Optional[threading.Thread] = None
         self._started = False
+        self._passive = False
         self.worker_id = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+        self._seen_settings_rev: int = int(self.store.get_setting("_settings_rev", 0) or 0)
 
         self.domain_limiter = None
         self.auth = None
@@ -218,6 +319,7 @@ class DownloadManager:
         self.store.upsert_queue(q)
         if q.name == "default":
             self.max_concurrent = max(1, q.concurrency)
+        self._seen_settings_rev = self.store.bump_settings_rev()
         return q
 
     def list_queues(self) -> list:
@@ -277,6 +379,31 @@ class DownloadManager:
         self._emit("schedule.fired", queue=sched.queue, data=sched.to_dict())
 
     # ---------------- add ----------------
+    def _pick_duplicate_match(self, url: str, dest_dir: Optional[str]) -> Optional[Job]:
+        matches = self.store.find_jobs_by_url(url)
+        if not matches:
+            return None
+        if dest_dir:
+            norm_dir = os.path.normcase(os.path.abspath(os.path.expanduser(dest_dir)))
+            same_dir = [
+                j for j in matches
+                if j.dest and os.path.normcase(os.path.dirname(os.path.abspath(j.dest))) == norm_dir
+            ]
+            if same_dir:
+                matches = same_dir
+
+        def _score(j: Job):
+            if j.status in (Status.ACTIVE, Status.QUEUED):
+                return (0, 0, -j.downloaded, -(j.created or 0.0))
+            if j.status == Status.COMPLETED and j.dest and os.path.exists(j.dest):
+                return (1, 0, -j.downloaded, -(j.created or 0.0))
+            if j.status in (Status.PAUSED, Status.FAILED, Status.CANCELED):
+                has_part = 1 if (j.dest and (os.path.exists(j.dest + ".part") or os.path.exists(j.dest + ".opendl"))) else 0
+                return (2, -has_part, -j.downloaded, -(j.created or 0.0))
+            return (3, 0, -j.downloaded, -(j.created or 0.0))
+
+        return min(matches, key=_score)
+
     def add(
         self,
         url: str,
@@ -295,6 +422,7 @@ class DownloadManager:
         schedule_id: Optional[str] = None,
         meta: Optional[dict] = None,
         mirrors: Optional[list] = None,
+        on_duplicate: Optional[str] = None,
     ) -> Job:
         protocol = detect_protocol(url)
         if checksum:
@@ -305,24 +433,91 @@ class DownloadManager:
                 priority=priority, category=category, checksum=checksum,
                 checksum_type=checksum_type, meta=meta,
             )
-        info_filename = filename
-        size = 0
-        if protocol in CORE_PROTOCOLS:
+
+        if self.redirect_guard is not None and protocol in CORE_PROTOCOLS:
             try:
-                info = probe(url, timeout=3, redirect_guard=self.redirect_guard, auth=self.auth)
-                if info.blocked_redirect:
-                    raise DownloadError(f"blocked redirect: {info.blocked_redirect}")
-                if not info_filename:
-                    info_filename = info.filename
-                size = max(0, info.size)
+                if not self.redirect_guard(url):
+                    raise DownloadError(f"blocked url: {url}")
             except DownloadError:
                 raise
-            except Exception:
-                pass
+            except Exception as exc:
+                raise DownloadError(f"blocked url: {url}") from exc
+
+        if on_duplicate is None:
+            policy = "rename"
+        elif str(on_duplicate).strip().lower() == "policy":
+            policy = self.duplicate_policy
+        else:
+            policy = str(on_duplicate).strip().lower()
+        if policy not in VALID_DUPLICATE_POLICIES:
+            policy = "smart"
+
+        if policy != "rename":
+            with self._lock:
+                existing = self._pick_duplicate_match(url, dest_dir)
+                if existing is not None:
+                    if existing.status in (Status.ACTIVE, Status.QUEUED):
+                        if policy == "error":
+                            raise DownloadError(f"duplicate URL already {existing.status.value}: {url}")
+                        setattr(existing, "_duplicate", True)
+                        setattr(existing, "_duplicate_action", f"existing_{existing.status.value}")
+                        return existing
+                    if existing.status == Status.COMPLETED:
+                        file_exists = bool(existing.dest and os.path.exists(existing.dest))
+                        if file_exists:
+                            if policy == "error":
+                                raise DownloadError(f"duplicate URL already completed: {url}")
+                            if policy in ("smart", "skip", "resume"):
+                                setattr(existing, "_duplicate", True)
+                                setattr(existing, "_duplicate_action", "already_completed")
+                                return existing
+                            if policy == "overwrite":
+                                self.remove(existing.id, purge=True)
+                        elif policy == "overwrite":
+                            self.remove(existing.id, purge=False)
+                        elif policy in ("smart", "resume"):
+                            # File disappeared from disk; clean stale record or re-queue same ID
+                            self.remove(existing.id, purge=False)
+                        elif policy == "skip":
+                            setattr(existing, "_duplicate", True)
+                            setattr(existing, "_duplicate_action", "existing_completed_missing")
+                            return existing
+                    elif existing.status in (Status.PAUSED, Status.FAILED, Status.CANCELED):
+                        if policy == "error":
+                            raise DownloadError(f"duplicate URL already exists ({existing.status.value}): {url}")
+                        if policy in ("smart", "resume"):
+                            fields: dict = {}
+                            if connections is not None and int(connections) != existing.connections:
+                                fields["connections"] = max(1, int(connections))
+                            if speed_limit and int(speed_limit) != existing.speed_limit:
+                                fields["speed_limit"] = max(0, int(speed_limit))
+                            if queue and queue != "default" and queue != existing.queue:
+                                fields["queue"] = queue
+                            if priority and priority != existing.priority:
+                                fields["priority"] = int(priority)
+                            if backend and backend != "auto" and backend != existing.backend:
+                                fields["backend"] = backend
+                            if fields:
+                                self.store.update_job_fields(existing.id, **fields)
+                            self.resume(existing.id)
+                            resumed = self.get(existing.id) or existing
+                            setattr(resumed, "_duplicate", True)
+                            setattr(resumed, "_duplicate_action", "resumed")
+                            return resumed
+                        if policy == "skip":
+                            setattr(existing, "_duplicate", True)
+                            setattr(existing, "_duplicate_action", f"existing_{existing.status.value}")
+                            return existing
+                        if policy == "overwrite":
+                            self.remove(existing.id, purge=True)
+
+        explicit_fn = bool(filename and str(filename).strip())
+        info_filename = str(filename).strip() if explicit_fn else ""
         if not info_filename:
             path_name = os.path.basename(urlparse(url).path.rstrip("/"))
-            info_filename = sanitize_filename(path_name or "download")
-        info_filename = sanitize_filename(info_filename)
+            info_filename = sanitize_filename(unquote(path_name) or "download")
+        else:
+            info_filename = sanitize_filename(info_filename)
 
         q = self._queue(queue or "default")
         cat = category or (categorize(info_filename) if self.auto_categorize else None)
@@ -333,18 +528,50 @@ class DownloadManager:
             out_dir = base_dir
         os.makedirs(out_dir, exist_ok=True)
         with self._lock:
-            dest = self._unique_dest(out_dir, info_filename)
+            if policy == "overwrite":
+                dest = os.path.join(out_dir, info_filename)
+                # If an active/queued/paused job holds this dest, fall back to unique dest.
+                norm = os.path.normcase(os.path.abspath(dest))
+                conflict = any(
+                    j.dest and os.path.normcase(os.path.abspath(j.dest)) == norm
+                    and j.status in (Status.QUEUED, Status.ACTIVE, Status.PAUSED)
+                    for j in self.store.list_jobs()
+                )
+                if conflict:
+                    dest = self._unique_dest(out_dir, info_filename)
+                else:
+                    for p in (dest, dest + ".part", dest + ".opendl"):
+                        if os.path.isfile(p):
+                            try:
+                                os.remove(p)
+                            except OSError:
+                                pass
+                    if os.path.isdir(dest + ".opendl-parts"):
+                        shutil.rmtree(dest + ".opendl-parts", ignore_errors=True)
+            else:
+                dest = self._unique_dest(out_dir, info_filename)
+
+            job_meta = {**(meta or {}), **({"mirrors": mirrors} if mirrors else {})}
+            if explicit_fn:
+                job_meta["explicit_filename"] = True
+            if dest_dir:
+                job_meta["explicit_dest_dir"] = True
+            if category:
+                job_meta["explicit_category"] = True
             job = Job(
                 url=url, filename=os.path.basename(dest), dest=dest, status=Status.QUEUED,
                 priority=priority, queue=queue or "default", protocol=protocol,
-                backend=backend or self.backend, total=size,
-                connections=connections or self.default_connections,
+                backend=backend or self.backend, total=0,
+                connections=max(1, int(connections)) if connections else self.default_connections,
                 speed_limit=max(0, int(speed_limit)), retries=retries, checksum_type=checksum_type,
                 checksum=checksum, category=cat, schedule_id=schedule_id,
-                meta={**(meta or {}), **({"mirrors": mirrors} if mirrors else {})},
+                meta=job_meta,
             )
             self.store.upsert_job(job)
+            self._wake_event.set()
         self._emit("job.queued", job)
+        setattr(job, "_duplicate", False)
+        setattr(job, "_duplicate_action", "queued")
         return job
 
     def _add_local_file(
@@ -413,7 +640,7 @@ class DownloadManager:
         webhook = job_meta.get("webhook")
         if webhook:
             try:
-                from .extras import notify
+                from ..extras import notify
                 notify("completed", f"downloaded {job.filename}", webhook=webhook, job_id=job.id, dest=job.dest)
             except Exception:
                 pass
@@ -423,29 +650,75 @@ class DownloadManager:
         return [self.add(u, **kw) for u in urls if u and u.strip() and not u.strip().startswith("#")]
 
     # ---------------- lifecycle ----------------
-    def start(self) -> None:
+    def _start_dispatcher_locked(self) -> None:
+        self._started = True
+        self._passive = False
+        self._global_stop.clear()
+        self._wake_event.set()
+        recovered = self.store.recover_unfinished(self.worker_id, stale_after=300.0)
+        if recovered:
+            self._emit("recovered", data={"count": recovered})
+        self._dispatcher = threading.Thread(target=self._loop, daemon=True)
+        self._dispatcher.start()
+        self._scheduler = Scheduler(
+            get_schedules=lambda: self.store.list_schedules(enabled_only=True),
+            on_fire=self._on_schedule, tick=5.0,
+            get_last_fired=self.store.get_schedule_last_fired,
+            set_last_fired=self.store.set_schedule_last_fired,
+        )
+        self._scheduler.start()
+
+    def _standby_loop(self) -> None:
+        while not self._global_stop.is_set() and self._passive:
+            self._global_stop.wait(1.5)
+            if self._global_stop.is_set() or not self._passive:
+                return
+            with self._lock:
+                if self._started or not self._passive or self._global_stop.is_set():
+                    return
+                try:
+                    self._worker_lock.acquire()
+                except OSError:
+                    continue
+                try:
+                    self._start_dispatcher_locked()
+                    return
+                except Exception:
+                    self._started = False
+                    self._worker_lock.release()
+                    return
+
+    def start(self, *, allow_passive: bool = False) -> bool:
         with self._lock:
             if self._started:
-                return
-            self._started = True
-            self._global_stop.clear()
-            recovered = self.store.recover_unfinished(self.worker_id, stale_after=300.0)
-            if recovered:
-                self._emit("recovered", data={"count": recovered})
-            self._dispatcher = threading.Thread(target=self._loop, daemon=True)
-            self._dispatcher.start()
-            self._scheduler = Scheduler(
-                get_schedules=lambda: self.store.list_schedules(enabled_only=True),
-                on_fire=self._on_schedule, tick=5.0,
-                get_last_fired=self.store.get_schedule_last_fired,
-                set_last_fired=self.store.set_schedule_last_fired,
-            )
-            self._scheduler.start()
+                return True
+            try:
+                self._worker_lock.acquire()
+            except OSError as exc:
+                if not allow_passive:
+                    raise RuntimeError(
+                        f"another OpenDL manager is already dispatching jobs for {self.db_path}"
+                    ) from exc
+                self._passive = True
+                self._global_stop.clear()
+                if self._standby_thread is None or not self._standby_thread.is_alive():
+                    self._standby_thread = threading.Thread(target=self._standby_loop, daemon=True)
+                    self._standby_thread.start()
+                return False
+            try:
+                self._start_dispatcher_locked()
+            except Exception:
+                self._started = False
+                self._worker_lock.release()
+                raise
+            return True
 
     def stop(self) -> None:
         with self._lock:
             self._started = False
+            self._passive = False
             self._global_stop.set()
+            self._wake_event.set()
             ids = list(self._active)
             for jid in ids:
                 p = self._pause_flags.get(jid)
@@ -458,20 +731,65 @@ class DownloadManager:
             self._scheduler.stop()
         if self._dispatcher:
             self._dispatcher.join(timeout=5)
+        if self._standby_thread:
+            self._standby_thread.join(timeout=2)
         end = time.time() + 10
         while time.time() < end:
             with self._lock:
                 if not self._active:
                     break
-            time.sleep(0.1)
+            time.sleep(0.05)
+        self._worker_lock.release()
 
-    def _sync_active_jobs(self) -> None:
-        """Keep DB heartbeats alive and mirror cross-process pause/cancel flags."""
+    def _sync_config_from_store(self) -> None:
+        """Reload settings if another process (e.g. `opendl web` + `opendl-mcp`) updated them."""
+        try:
+            rev = int(self.store.get_setting("_settings_rev", 0) or 0)
+        except Exception:
+            return
+        if rev <= self._seen_settings_rev:
+            return
+        with self._lock:
+            self._seen_settings_rev = rev
+            default = self.store.get_queue("default")
+            if default is not None:
+                self.max_concurrent = max(1, int(default.concurrency))
+            s = self.store.list_settings()
+            if "speed_limit" in s:
+                self.speed_limit = max(0, int(s["speed_limit"] or 0))
+                self._global_limiter.set_rate(self.speed_limit)
+            if "default_connections" in s:
+                self.default_connections = max(1, int(s["default_connections"] or 4))
+            if "backend" in s and s["backend"]:
+                self.backend = str(s["backend"])
+            if "auto_categorize" in s:
+                self.auto_categorize = bool(s["auto_categorize"])
+            if "download_dir" in s and s["download_dir"]:
+                d = os.path.abspath(os.path.expanduser(str(s["download_dir"])))
+                os.makedirs(d, exist_ok=True)
+                self.download_dir = d
+            if "tui_theme" in s and s["tui_theme"]:
+                self.tui_theme = str(s["tui_theme"])
+            if "proxy_mode" in s and str(s["proxy_mode"]).lower() in VALID_PROXY_MODES:
+                self.proxy_mode = str(s["proxy_mode"]).lower()
+            if "proxy_url" in s:
+                self.proxy_url = str(s["proxy_url"] or "").strip()
+            if "duplicate_policy" in s and str(s["duplicate_policy"]).lower() in VALID_DUPLICATE_POLICIES:
+                self.duplicate_policy = str(s["duplicate_policy"]).lower()
+            if "user_agent" in s:
+                self.user_agent = str(s["user_agent"] or "").strip()
+            self.domain_limiter = None
+            self.auth = None
+            self._load_domain_rules()
+
+    def _sync_active_jobs(self, touch_hb: bool = True) -> None:
+        """Keep DB heartbeats alive and mirror cross-process pause/cancel/resume flags."""
         with self._lock:
             ids = list(self._active)
         for jid in ids:
             try:
-                self.store.touch_heartbeat(jid, self.worker_id)
+                if touch_hb:
+                    self.store.touch_heartbeat(jid, self.worker_id)
                 cur = self.store.get_job(jid)
                 if cur is None:
                     with self._lock:
@@ -497,19 +815,39 @@ class DownloadManager:
                     p = self._pause_flags.get(jid)
                     if p and p.is_set():
                         p.clear()
+                    lim = self._limiters.get(jid)
+                    if lim is not None:
+                        q = self._queue(cur.queue)
+                        want_rate = cur.speed_limit or (q.speed_limit if q else 0)
+                        if lim._job.rate != want_rate:
+                            lim.set_rate(want_rate)
+                elif cur.status == Status.QUEUED:
+                    with self._lock:
+                        if jid not in self._releases_on_pause:
+                            p = self._pause_flags.get(jid)
+                            if p and p.is_set() and self._running_unpaused_count() < self.max_concurrent:
+                                in_q = self._queue_active_count(cur.queue)
+                                if in_q < self._queue_concurrency(cur.queue):
+                                    self.store.set_job_status(jid, Status.ACTIVE, only_if=(Status.QUEUED,))
+                                    p.clear()
             except Exception:
                 pass
 
     def _loop(self) -> None:
         last_recover = time.time()
         last_heartbeat = time.time()
+        last_sync = time.time()
         while not self._global_stop.is_set():
             try:
+                self._sync_config_from_store()
                 self._dispatch()
                 now = time.time()
-                if now - last_heartbeat >= 15:
-                    self._sync_active_jobs()
-                    last_heartbeat = now
+                if now - last_sync >= 0.5:
+                    do_hb = (now - last_heartbeat >= 10.0)
+                    self._sync_active_jobs(touch_hb=do_hb)
+                    last_sync = now
+                    if do_hb:
+                        last_heartbeat = now
                 if now - last_recover > 60:
                     n = self.store.recover_unfinished(self.worker_id, stale_after=300.0)
                     if n:
@@ -517,20 +855,40 @@ class DownloadManager:
                     last_recover = now
             except Exception:
                 pass
-            self._global_stop.wait(0.2)
+            self._wake_event.wait(0.2)
+            self._wake_event.clear()
 
     def _queue_concurrency(self, name: str) -> int:
         q = self.store.get_queue(name)
         return max(1, q.concurrency) if q else self.max_concurrent
 
+    def _queue_active_count(self, queue_name: str) -> int:
+        in_q = 0
+        for jid in self._active:
+            p = self._pause_flags.get(jid)
+            if p is not None and p.is_set() and jid not in self._releases_on_pause:
+                continue
+            aj = self.store.get_job(jid)
+            if aj is not None and aj.queue == queue_name:
+                in_q += 1
+        return in_q
+
     def _running_unpaused_count(self) -> int:
         cnt = 0
         for jid in self._active:
             p = self._pause_flags.get(jid)
-            if p is not None and p.is_set():
+            if p is not None and p.is_set() and jid not in self._releases_on_pause:
                 continue
             cnt += 1
         return cnt
+
+    def _engine_releases_on_pause(self, engine, has_mirrors: bool = False) -> bool:
+        if has_mirrors and getattr(engine, "name", "") == "http":
+            return True
+        if getattr(engine, "releases_on_pause", False):
+            return True
+        params = inspect.signature(engine.download).parameters
+        return "release_on_pause" in params
 
     def _dispatch(self) -> None:
         with self._lock:
@@ -545,18 +903,16 @@ class DownloadManager:
                     break
                 if job.id in self._active:
                     continue
-                in_q = 0
-                for jid in self._active:
-                    p = self._pause_flags.get(jid)
-                    if p is not None and p.is_set():
-                        continue
-                    aj = self.store.get_job(jid)
-                    if aj is not None and aj.queue == job.queue:
-                        in_q += 1
-                if in_q >= self._queue_concurrency(job.queue):
+                if self._queue_active_count(job.queue) >= self._queue_concurrency(job.queue):
                     continue
                 if not self.store.claim_job(job.id, self.worker_id):
                     continue
+                engine = self._pick_engine(job)
+                mirrors = job.meta.get("mirrors", []) if isinstance(job.meta, dict) else []
+                if self._engine_releases_on_pause(engine, bool(mirrors)):
+                    self._releases_on_pause.add(job.id)
+                else:
+                    self._releases_on_pause.discard(job.id)
                 # Create control flags before starting the worker thread (eliminates cancel race).
                 self._pause_flags[job.id] = threading.Event()
                 self._stop_flags[job.id] = threading.Event()
@@ -575,6 +931,7 @@ class DownloadManager:
             else:
                 backend = "http"
         if backend in ("http", "native"):
+            from ..engine.http import HttpEngine
             return HttpEngine()
         if backend == "aria2":
             from ..engine.aria2 import Aria2Engine
@@ -585,7 +942,36 @@ class DownloadManager:
         if backend in ("qbittorrent", "qb"):
             from ..engine.qbittorrent import QBittorrentEngine
             return QBittorrentEngine()
+        from ..engine.http import HttpEngine
         return HttpEngine()
+
+    def _effective_redirect_guard(self, job: Job):
+        if self.redirect_guard is not None:
+            return self.redirect_guard
+        if isinstance(job.meta, dict) and job.meta.get("origin") == "mcp" and not job.meta.get("mcp_allow_private"):
+            allow_tor = bool(job.meta.get("mcp_allow_torrent"))
+            schemes = ("http", "https", "magnet") if allow_tor else ("http", "https")
+
+            def _mcp_guard(u: str) -> bool:
+                try:
+                    from ..mcp.safety import validate_url
+                    validate_url(u, allowed_schemes=schemes, allow_private=False, allow_torrent=allow_tor)
+                    return True
+                except Exception:
+                    return False
+
+            return _mcp_guard
+        return None
+
+    def _call_engine_download(self, engine, url: str, dest: str, kw: dict, extra_kw: dict) -> str:
+        """Pass optional extra kwargs only when supported by the engine's `download` signature."""
+        params = inspect.signature(engine.download).parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        call_kw = dict(kw)
+        for k, v in extra_kw.items():
+            if v is not None and (has_varkw or k in params):
+                call_kw[k] = v
+        return engine.download(url, dest, **call_kw)
 
     def _run_job(self, job_id: str, *, already_claimed: bool = False) -> None:
         with self._lock:
@@ -597,19 +983,110 @@ class DownloadManager:
             job = self.store.get_job(job_id)
             if not job:
                 return
-            if job.status == Status.PAUSED:
-                return
-            if job.status != Status.ACTIVE or stop.is_set():
-                return
-            job.status = Status.ACTIVE
-            job.started = time.time()
-            job.error = None
-            job.worker = self.worker_id
-            job.heartbeat = time.time()
-            self.store.upsert_job(job)
+            with self._lock:
+                if job.status == Status.CANCELED or stop.is_set():
+                    if job.status != Status.CANCELED:
+                        self.store.set_job_status(
+                            job_id, Status.CANCELED, error="canceled",
+                            finished=time.time(), speed=0.0, clear_worker=True,
+                        )
+                    return
+                if job.status == Status.PAUSED or pause.is_set():
+                    if job.status != Status.PAUSED:
+                        self.store.set_job_status(job_id, Status.PAUSED, speed=0.0, clear_worker=True, only_if=(Status.ACTIVE,))
+                    return
+                if job.status != Status.ACTIVE:
+                    return
+                now_ts = time.time()
+                job.started = now_ts
+                job.error = None
+                self.store.update_job_fields(job_id, started=now_ts, error=None)
             self._emit("job.started", job)
 
             engine = self._pick_engine(job)
+            mirrors = job.meta.get("mirrors", []) if isinstance(job.meta, dict) else []
+            with self._lock:
+                if self._engine_releases_on_pause(engine, bool(mirrors)):
+                    self._releases_on_pause.add(job_id)
+                else:
+                    self._releases_on_pause.discard(job_id)
+            eff_guard = self._effective_redirect_guard(job)
+            base_headers = {"User-Agent": self.user_agent} if self.user_agent else None
+            probe_info = None
+
+            # Lazy probe inside worker (only for real HttpEngine when filename wasn't explicitly set and no partial exists).
+            if (
+                type(engine).__name__ == "HttpEngine"
+                and job.protocol in CORE_PROTOCOLS
+                and isinstance(job.meta, dict)
+                and not job.meta.get("explicit_filename")
+                and job.dest
+                and not os.path.exists(job.dest + ".part")
+                and not os.path.exists(job.dest + ".opendl")
+            ):
+                try:
+                    pinfo = probe(
+                        job.url, headers=base_headers, timeout=15,
+                        redirect_guard=eff_guard, auth=self.auth,
+                        proxy_mode=self.proxy_mode, proxy_url=self.proxy_url,
+                        retries=min(1, max(0, int(job.retries))),
+                    )
+                    if pinfo.blocked_redirect:
+                        raise DownloadError(f"blocked redirect: {pinfo.blocked_redirect}")
+                    if stop.is_set():
+                        raise DownloadError("canceled")
+                    if pause.is_set():
+                        raise DownloadPaused("paused")
+                    probe_info = pinfo
+                    changed = False
+                    if pinfo.size > 0 and pinfo.size != job.total:
+                        job.total = pinfo.size
+                        changed = True
+                    if pinfo.filename:
+                        new_fn = sanitize_filename(pinfo.filename)
+                        if new_fn and new_fn != job.filename:
+                            q = self._queue(job.queue)
+                            explicit_dir = job.meta.get("explicit_dest_dir")
+                            explicit_cat = job.meta.get("explicit_category")
+                            new_cat = job.category if explicit_cat else (categorize(new_fn) if self.auto_categorize else job.category)
+                            if explicit_dir:
+                                new_out_dir = os.path.dirname(job.dest)
+                            else:
+                                base_dir = (q.default_dir if q and q.default_dir else None) or self.download_dir
+                                new_out_dir = category_dir(new_cat, base_dir) if (self.auto_categorize and new_cat) else base_dir
+                            os.makedirs(new_out_dir, exist_ok=True)
+                            with self._lock:
+                                new_dest = self._unique_dest(new_out_dir, new_fn)
+                            job.dest = new_dest
+                            job.filename = os.path.basename(new_dest)
+                            job.category = new_cat
+                            changed = True
+                    if changed:
+                        with self._lock:
+                            cur_chk = self.store.get_job(job_id)
+                            if cur_chk is None:
+                                return
+                            if stop.is_set() or cur_chk.status == Status.CANCELED:
+                                raise DownloadError("canceled")
+                            if pause.is_set() or cur_chk.status in (Status.PAUSED, Status.QUEUED):
+                                raise DownloadPaused("paused")
+                            self.store.update_job_fields(
+                                job_id,
+                                total=job.total,
+                                dest=job.dest,
+                                filename=job.filename,
+                                category=job.category,
+                            )
+                except (DownloadError, DownloadPaused):
+                    raise
+                except Exception:
+                    probe_info = None
+
+            if stop.is_set():
+                raise DownloadError("canceled")
+            if pause.is_set():
+                raise DownloadPaused("paused")
+
             queue = self._queue(job.queue)
             job_rate = job.speed_limit or (queue.speed_limit if queue else 0)
             job_limiter = RateLimiter(job_rate)
@@ -619,6 +1096,14 @@ class DownloadManager:
 
             t0 = time.time()
             last = {"t": t0, "n": job.downloaded}
+
+            def on_probe_cb(info):
+                if info and info.size > 0 and info.size != job.total:
+                    job.total = info.size
+                    try:
+                        self.store.update_progress(job_id, job.downloaded, job.total, job.speed, self.worker_id)
+                    except Exception:
+                        pass
 
             def progress(downloaded, total):
                 now = time.time()
@@ -657,18 +1142,26 @@ class DownloadManager:
                 pause_event=pause,
                 checksum_type=job.checksum_type,
                 checksum=job.checksum,
-                redirect_guard=self.redirect_guard,
+                redirect_guard=eff_guard,
                 limiter=limiter,
                 domain_limiter=self.domain_limiter,
                 auth=self.auth,
             )
+            extra_kw = {
+                "proxy_mode": self.proxy_mode,
+                "proxy_url": self.proxy_url,
+                "headers": base_headers,
+                "probe_info": probe_info,
+                "release_on_pause": True,
+                "on_probe": on_probe_cb,
+            }
             if engine.name == "aria2" and isinstance(job.meta, dict) and job.meta.get("aria2_args"):
-                kw["aria2_args"] = job.meta["aria2_args"]
+                extra_kw["aria2_args"] = job.meta["aria2_args"]
             if mirrors and engine.name == "http":
                 from ..extras import download_with_mirrors
-                out_path = download_with_mirrors(engine, [job.url, *mirrors], job.dest, **kw)
+                out_path = download_with_mirrors(engine, [job.url, *mirrors], job.dest, **{**kw, **{k: v for k, v in extra_kw.items() if v is not None}})
             else:
-                out_path = engine.download(job.url, job.dest, **kw)
+                out_path = self._call_engine_download(engine, job.url, job.dest, kw, extra_kw)
 
             if job_id in self._removed:
                 return
@@ -680,8 +1173,8 @@ class DownloadManager:
                     with self._lock:
                         self._explicit_cancels.add(job_id)
                 raise DownloadError("canceled")
-            if cur.status == Status.PAUSED:
-                return
+            if cur.status == Status.PAUSED or pause.is_set():
+                raise DownloadPaused("paused")
 
             job = cur
             actual = os.path.abspath(out_path or job.dest)
@@ -734,55 +1227,130 @@ class DownloadManager:
                     notify("completed", f"downloaded {job.filename}", webhook=webhook, job_id=job.id, dest=job.dest)
                 except Exception:
                     pass
-        except Exception as e:  # noqa
-            if job_id in self._removed:
-                return
-            job = self.store.get_job(job_id)
-            if job:
-                if job.status == Status.PAUSED or pause.is_set():
-                    job.status = Status.PAUSED
-                    job.error = None
-                    job.speed = 0.0
-                    job.worker = None
-                    job.heartbeat = 0.0
-                    self.store.upsert_job(job)
-                    self._emit("job.paused", job)
-                elif stop.is_set() and job_id not in self._explicit_cancels and self._global_stop.is_set():
-                    # Graceful daemon/TUI shutdown: return job to QUEUED for restart-resume.
-                    job.status = Status.QUEUED
-                    job.error = None
-                    job.speed = 0.0
-                    job.worker = None
-                    job.heartbeat = 0.0
-                    self.store.upsert_job(job)
-                elif stop.is_set():
-                    job.status = Status.CANCELED
-                    job.error = "canceled"
-                    job.finished = time.time()
-                    job.speed = 0.0
-                    job.worker = None
-                    job.heartbeat = 0.0
-                    self.store.upsert_job(job)
-                    self._emit("job.canceled", job)
-                    self._run_queue_events(job.queue, "on_stop", job)
-                else:
-                    job.status = Status.FAILED
-                    job.error = str(e)
-                    job.finished = time.time()
-                    job.speed = 0.0
-                    job.worker = None
-                    job.heartbeat = 0.0
-                    self.store.upsert_job(job)
-                    self._emit("job.failed", job, data={"error": str(e)})
-                    self._run_queue_events(job.queue, "on_stop", job)
-        finally:
+        except DownloadPaused:
             with self._lock:
+                if job_id in self._removed:
+                    return
+                cur = self.store.get_job(job_id)
+                if not cur:
+                    return
+                if stop.is_set() or cur.status == Status.CANCELED:
+                    cur.status = Status.CANCELED
+                    cur.error = "canceled"
+                    cur.finished = time.time()
+                    cur.speed = 0.0
+                    cur.worker = None
+                    cur.heartbeat = 0.0
+                    self.store.upsert_job(cur)
+                    self._emit("job.canceled", cur)
+                elif cur.status != Status.QUEUED:
+                    # Preserve QUEUED if resume() was called concurrently while worker was stopping.
+                    cur.status = Status.PAUSED
+                    cur.downloaded = max(cur.downloaded, job.downloaded)
+                    if job.total > 0:
+                        cur.total = job.total
+                    cur.error = None
+                    cur.speed = 0.0
+                    cur.worker = None
+                    cur.heartbeat = 0.0
+                    self.store.upsert_job(cur)
+                else:
+                    self.store.set_job_status(
+                        job_id, Status.QUEUED, speed=0.0, clear_worker=True,
+                        only_if=(Status.QUEUED,),
+                    )
+        except Exception as e:  # noqa
+            with self._lock:
+                if job_id in self._removed:
+                    return
+                cur_err = self.store.get_job(job_id)
+                if cur_err:
+                    if cur_err.status == Status.QUEUED:
+                        self.store.set_job_status(
+                            job_id, Status.QUEUED, speed=0.0, clear_worker=True,
+                            only_if=(Status.QUEUED,),
+                        )
+                    elif cur_err.status == Status.CANCELED:
+                        cur_err.error = cur_err.error or "canceled"
+                        cur_err.finished = cur_err.finished or time.time()
+                        cur_err.speed = 0.0
+                        cur_err.worker = None
+                        cur_err.heartbeat = 0.0
+                        self.store.upsert_job(cur_err)
+                    elif cur_err.status == Status.PAUSED or pause.is_set():
+                        cur_err.status = Status.PAUSED
+                        cur_err.downloaded = max(cur_err.downloaded, job.downloaded)
+                        if job.total > 0:
+                            cur_err.total = job.total
+                        cur_err.error = None
+                        cur_err.speed = 0.0
+                        cur_err.worker = None
+                        cur_err.heartbeat = 0.0
+                        self.store.upsert_job(cur_err)
+                    elif stop.is_set() and job_id not in self._explicit_cancels and self._global_stop.is_set():
+                        # Graceful daemon/TUI shutdown: return job to QUEUED for restart-resume.
+                        cur_err.status = Status.QUEUED
+                        cur_err.downloaded = max(cur_err.downloaded, job.downloaded)
+                        if job.total > 0:
+                            cur_err.total = job.total
+                        cur_err.error = None
+                        cur_err.speed = 0.0
+                        cur_err.worker = None
+                        cur_err.heartbeat = 0.0
+                        self.store.upsert_job(cur_err)
+                    elif stop.is_set():
+                        cur_err.status = Status.CANCELED
+                        cur_err.error = "canceled"
+                        cur_err.finished = time.time()
+                        cur_err.speed = 0.0
+                        cur_err.worker = None
+                        cur_err.heartbeat = 0.0
+                        self.store.upsert_job(cur_err)
+                        self._emit("job.canceled", cur_err)
+                        self._run_queue_events(cur_err.queue, "on_stop", cur_err)
+                    else:
+                        cur_err.status = Status.FAILED
+                        cur_err.downloaded = max(cur_err.downloaded, job.downloaded)
+                        if job.total > 0:
+                            cur_err.total = job.total
+                        cur_err.error = str(e)
+                        cur_err.finished = time.time()
+                        cur_err.speed = 0.0
+                        cur_err.worker = None
+                        cur_err.heartbeat = 0.0
+                        self.store.upsert_job(cur_err)
+                        self._emit("job.failed", cur_err, data={"error": str(e)})
+                        self._run_queue_events(cur_err.queue, "on_stop", cur_err)
+        finally:
+            removed_dest = None
+            with self._lock:
+                was_removed = job_id in self._removed
                 self._active.discard(job_id)
+                self._releases_on_pause.discard(job_id)
                 self._pause_flags.pop(job_id, None)
                 self._stop_flags.pop(job_id, None)
                 self._explicit_cancels.discard(job_id)
                 self._limiters.pop(job_id, None)
                 self._removed.discard(job_id)
+                if was_removed or self.store.get_job(job_id) is None:
+                    removed_dest = locals().get("job").dest if "job" in locals() and locals().get("job") else None
+            if removed_dest:
+                norm_d = os.path.normcase(os.path.abspath(removed_dest))
+                still_used = any(
+                    j.dest and os.path.normcase(os.path.abspath(j.dest)) == norm_d
+                    for j in self.store.list_jobs()
+                )
+                if not still_used:
+                    for suf in (".part", ".opendl", ".opendl-parts"):
+                        p = removed_dest + suf
+                        if os.path.isdir(p):
+                            shutil.rmtree(p, ignore_errors=True)
+                        elif os.path.exists(p):
+                            try:
+                                os.remove(p)
+                            except OSError:
+                                pass
+            self._wake_event.set()
             self._maybe_queue_empty(job_id)
 
     def _run_queue_events(self, queue_name: str, kind: str, job: Job):
@@ -815,13 +1383,20 @@ class DownloadManager:
             if not job:
                 return False
             if job.status == Status.PAUSED:
+                ev = self._pause_flags.get(job_id)
+                if ev:
+                    ev.set()
                 return True
             if job.status not in (Status.QUEUED, Status.ACTIVE):
                 return False
             ev = self._pause_flags.get(job_id)
             if ev:
                 ev.set()
-            if self.store.set_job_status(job_id, Status.PAUSED, speed=0.0, only_if=(Status.QUEUED, Status.ACTIVE)):
+            if self.store.set_job_status(
+                job_id, Status.PAUSED, speed=0.0,
+                clear_worker=(job_id not in self._active),
+                only_if=(Status.QUEUED, Status.ACTIVE),
+            ):
                 job.status = Status.PAUSED
                 job.speed = 0.0
                 self._emit("job.paused", job)
@@ -836,20 +1411,17 @@ class DownloadManager:
                 return False
             if job.status not in (Status.PAUSED, Status.FAILED, Status.CANCELED):
                 return False
-            ev = self._pause_flags.get(job_id)
-            if ev:
-                ev.clear()
-            if job_id in self._active and job.status == Status.PAUSED:
-                if self.store.set_job_status(job_id, Status.ACTIVE, clear_error=True, only_if=(Status.PAUSED,)):
-                    updated = self.store.get_job(job_id) or job
-                    self._emit("job.resumed", updated)
-                return True
             if self.store.set_job_status(
                 job_id, Status.QUEUED, clear_error=True, clear_finished=True,
                 speed=0.0, clear_worker=True,
                 only_if=(Status.PAUSED, Status.FAILED, Status.CANCELED),
             ):
+                if job_id not in self._active:
+                    ev = self._pause_flags.get(job_id)
+                    if ev:
+                        ev.clear()
                 updated = self.store.get_job(job_id) or job
+                self._wake_event.set()
                 self._emit("job.resumed", updated)
                 return True
             return False
@@ -925,23 +1497,25 @@ class DownloadManager:
         return True
 
     def refresh(self, job_id: str, new_url: Optional[str] = None) -> bool:
-        job = self.store.get_job(job_id)
-        if not job:
-            return False
-        if new_url:
-            job.url = new_url
-        if job.status in (Status.FAILED, Status.PAUSED, Status.CANCELED):
-            job.status = Status.QUEUED
-            job.error = None
-            job.finished = None
-            job.speed = 0.0
-            job.worker = None
-            job.heartbeat = 0.0
+        with self._lock:
+            job = self.store.get_job(job_id)
+            if not job:
+                return False
+            if new_url:
+                job.url = new_url
+            if job.status in (Status.FAILED, Status.PAUSED, Status.CANCELED):
+                job.status = Status.QUEUED
+                job.error = None
+                job.finished = None
+                job.speed = 0.0
+                job.worker = None
+                job.heartbeat = 0.0
+                self.store.upsert_job(job)
+                self._wake_event.set()
+                self._emit("job.refreshed", job)
+                return True
             self.store.upsert_job(job)
-            self._emit("job.refreshed", job)
             return True
-        self.store.upsert_job(job)
-        return True
 
     def wait(self, job_ids: Optional[list] = None, timeout: Optional[float] = None) -> bool:
         """Block until given jobs (or all) finish. PAUSED is treated as terminal."""
@@ -964,19 +1538,22 @@ class DownloadManager:
         job = self.add(url, dest_dir=dest_dir, **kw)
         if job.status == Status.COMPLETED and job.dest and os.path.exists(job.dest):
             return job.dest
-        claimed = self.store.claim_job(job.id, self.worker_id)
-        if claimed:
-            with self._lock:
-                self._pause_flags[job.id] = threading.Event()
-                self._stop_flags[job.id] = threading.Event()
-                self._active.add(job.id)
-            try:
-                self._run_job(job.id, already_claimed=True)
-            finally:
-                with self._lock:
-                    self._active.discard(job.id)
-        else:
+        if self._passive:
             self.wait([job.id], timeout=None)
+        else:
+            claimed = self.store.claim_job(job.id, self.worker_id)
+            if claimed:
+                with self._lock:
+                    self._pause_flags[job.id] = threading.Event()
+                    self._stop_flags[job.id] = threading.Event()
+                    self._active.add(job.id)
+                try:
+                    self._run_job(job.id, already_claimed=True)
+                finally:
+                    with self._lock:
+                        self._active.discard(job.id)
+            else:
+                self.wait([job.id], timeout=None)
         job = self.store.get_job(job.id)
         if job and job.status == Status.COMPLETED and job.dest and os.path.exists(job.dest):
             return job.dest
@@ -989,6 +1566,8 @@ class DownloadManager:
         if q is not None:
             q.concurrency = n
             self.store.upsert_queue(q)
+        self._seen_settings_rev = self.store.bump_settings_rev()
+        self._wake_event.set()
         return n
 
     def set_concurrency(self, n: int) -> int:
@@ -1000,6 +1579,7 @@ class DownloadManager:
         self._global_limiter.set_rate(val)
         if persist:
             self.store.set_setting("speed_limit", val)
+            self._seen_settings_rev = self.store.bump_settings_rev()
         return val
 
     def get_config(self) -> dict:
@@ -1029,6 +1609,10 @@ class DownloadManager:
             "speed_limit": self.speed_limit,
             "auto_categorize": self.auto_categorize,
             "tui_theme": getattr(self, "tui_theme", "magenta"),
+            "proxy_mode": getattr(self, "proxy_mode", "system"),
+            "proxy_url": getattr(self, "proxy_url", ""),
+            "duplicate_policy": getattr(self, "duplicate_policy", "smart"),
+            "user_agent": getattr(self, "user_agent", ""),
             "domain_limits": dom_limits,
             "domain_auth": safe_auth,
             "aria2c_available": aria2c_available(),
@@ -1045,6 +1629,10 @@ class DownloadManager:
         auto_categorize: Optional[bool] = None,
         download_dir: Optional[str] = None,
         tui_theme: Optional[str] = None,
+        proxy_mode: Optional[str] = None,
+        proxy_url: Optional[str] = None,
+        duplicate_policy: Optional[str] = None,
+        user_agent: Optional[str] = None,
     ) -> dict:
         if max_concurrent is not None:
             self.set_max_concurrent(int(max_concurrent))
@@ -1067,6 +1655,27 @@ class DownloadManager:
         if tui_theme is not None and str(tui_theme).strip():
             self.tui_theme = str(tui_theme).strip().lower()
             self.store.set_setting("tui_theme", self.tui_theme)
+        if proxy_mode is not None and str(proxy_mode).strip():
+            pm = str(proxy_mode).strip().lower()
+            if pm == "none":
+                pm = "direct"
+            if pm not in VALID_PROXY_MODES:
+                raise ValueError(f"invalid proxy_mode: {proxy_mode!r}")
+            self.proxy_mode = pm
+            self.store.set_setting("proxy_mode", self.proxy_mode)
+        if proxy_url is not None:
+            self.proxy_url = str(proxy_url).strip()
+            self.store.set_setting("proxy_url", self.proxy_url)
+        if duplicate_policy is not None and str(duplicate_policy).strip():
+            dp = str(duplicate_policy).strip().lower()
+            if dp not in VALID_DUPLICATE_POLICIES:
+                raise ValueError(f"invalid duplicate_policy: {duplicate_policy!r}")
+            self.duplicate_policy = dp
+            self.store.set_setting("duplicate_policy", self.duplicate_policy)
+        if user_agent is not None:
+            self.user_agent = str(user_agent).strip()
+            self.store.set_setting("user_agent", self.user_agent)
+        self._seen_settings_rev = self.store.bump_settings_rev()
         return self.get_config()
 
     def update_job(
@@ -1086,7 +1695,11 @@ class DownloadManager:
             return False
         fields: dict = {}
         if url is not None and url.strip() and url.strip() != job.url:
-            fields["url"] = url.strip()
+            clean_u = url.strip()
+            if self.redirect_guard is not None and detect_protocol(clean_u) in CORE_PROTOCOLS:
+                if not self.redirect_guard(clean_u):
+                    raise DownloadError(f"blocked url: {clean_u}")
+            fields["url"] = clean_u
         if priority is not None:
             fields["priority"] = int(priority)
         if queue is not None and queue.strip():
@@ -1107,7 +1720,10 @@ class DownloadManager:
         return True
 
     def remove_queue(self, name: str) -> bool:
-        return self.store.remove_queue(name)
+        ok = self.store.remove_queue(name)
+        if ok:
+            self._seen_settings_rev = self.store.bump_settings_rev()
+        return ok
 
     def toggle_schedule(self, sid: str, enabled: Optional[bool] = None) -> Optional[bool]:
         cur = next((s for s in self.store.list_schedules() if s.id == sid), None)
@@ -1145,6 +1761,7 @@ class DownloadManager:
         self.domain_limiter.set(d, r)
         if r == 0:
             self.domain_limiter.rates.pop(d, None)
+        self._seen_settings_rev = self.store.bump_settings_rev()
         return saved
 
     def set_domain_auth(
@@ -1177,6 +1794,7 @@ class DownloadManager:
         self.store.set_setting("domain_auth", saved)
         self.auth = None
         self._load_domain_rules()
+        self._seen_settings_rev = self.store.bump_settings_rev()
         return self.get_config()["domain_auth"]
 
     def pause_all(self) -> int:
@@ -1188,12 +1806,19 @@ class DownloadManager:
     def cancel_all(self) -> int:
         return sum(1 for j in self.list() if j.status in (Status.ACTIVE, Status.QUEUED, Status.PAUSED) and self.cancel(j.id))
 
-    def purge_completed(self, remove_files: bool = False) -> int:
+    def purge_completed(self, remove_files: bool = False, *, path_guard=None) -> int:
+        targets = [
+            j for j in self.list()
+            if j.status in (Status.COMPLETED, Status.CANCELED, Status.FAILED)
+        ]
+        if remove_files and path_guard is not None:
+            for j in targets:
+                if j.dest and not path_guard(j.dest):
+                    raise ValueError(f"refusing to purge file outside allowed roots: {j.dest}")
         n = 0
-        for j in self.list():
-            if j.status in (Status.COMPLETED, Status.CANCELED, Status.FAILED):
-                if self.remove(j.id, purge=remove_files):
-                    n += 1
+        for j in targets:
+            if self.remove(j.id, purge=remove_files):
+                n += 1
         return n
 
     def stats(self) -> dict:

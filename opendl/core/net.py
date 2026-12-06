@@ -1,13 +1,24 @@
-"""Shared stdlib networking, formatting, and time-window utilities for OpenDL."""
+"""Shared stdlib networking, SOCKS/HTTP proxy tunneling, formatting, and time-window utilities for OpenDL."""
 from __future__ import annotations
 
+import base64
 import datetime
+import http.client
 import ipaddress
+import os
+import socket
 import ssl
+import struct
 import time
 import urllib.request
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
+
+DEFAULT_USER_AGENT = "OpenDL/0.1"
+
+
+class ProxyConnectError(OSError):
+    """Raised when connecting to or handshaking with a proxy server itself fails."""
 
 
 def is_loopback_host(host: str) -> bool:
@@ -34,8 +45,93 @@ def is_loopback_url(url: str) -> bool:
         return False
 
 
+def _normalize_proxy_url(purl: Optional[str]) -> Optional[str]:
+    if not purl or not str(purl).strip():
+        return None
+    s = str(purl).strip()
+    if "://" not in s:
+        s = "http://" + s
+    p = urlparse(s)
+    scheme = p.scheme.lower()
+    if scheme == "socks":
+        s = "socks5://" + s[len("socks://"):]
+        p = urlparse(s)
+    if not p.hostname:
+        return None
+    return s
+
+
+def _env_no_proxy_match(host: str) -> bool:
+    if not host:
+        return False
+    raw = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    if not raw.strip():
+        return False
+    h = host.strip().lower().rstrip(".")
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    for item in raw.split(","):
+        pat = item.strip().lower()
+        if not pat:
+            continue
+        if pat == "*":
+            return True
+        pat_host = pat.split(":", 1)[0].lstrip(".")
+        if h == pat_host or h.endswith("." + pat_host):
+            return True
+    return False
+
+
+def resolve_proxy_for(
+    url: str,
+    *,
+    explicit_proxy: Optional[str] = None,
+    proxy_mode: str = "system",
+    proxy_url: Optional[str] = None,
+) -> Optional[str]:
+    """Resolve effective proxy URL (http, https, socks5, socks4a) for `url`.
+
+    - Loopback targets (`127.0.0.1`, `localhost`, `::1`) ALWAYS bypass proxies.
+    - `explicit_proxy` (e.g. from DomainAuth) overrides `proxy_mode` unless "".
+    - `proxy_mode="direct"` disables proxying; `"custom"` uses `proxy_url`;
+      `"system"` reads OS/env proxies and upgrades Windows `socks4://host:port`
+      to `socks5://host:port` when `socks://` shares the same endpoint.
+    """
+    if is_loopback_url(url):
+        return None
+    if explicit_proxy is not None:
+        return _normalize_proxy_url(explicit_proxy) if str(explicit_proxy).strip() else None
+
+    mode = (proxy_mode or "system").strip().lower()
+    if mode in ("direct", "none"):
+        return None
+    if mode == "custom":
+        return _normalize_proxy_url(proxy_url)
+
+    parsed_url = urlparse(url)
+    host = parsed_url.hostname or ""
+    if _env_no_proxy_match(host):
+        return None
+
+    raw = urllib.request.getproxies() or {}
+    if not raw:
+        return None
+    scheme = (parsed_url.scheme or "http").lower()
+    socks_entry = raw.get("socks") or raw.get("socks5") or raw.get("socks5h")
+    cand = raw.get(scheme) or raw.get("https" if scheme == "https" else "http") or socks_entry or raw.get("all")
+
+    if cand and socks_entry:
+        cp = urlparse(cand if "://" in cand else "http://" + cand)
+        sp = urlparse(socks_entry if "://" in socks_entry else "socks5://" + socks_entry)
+        if cp.scheme.lower() in ("socks4", "socks4a") and sp.scheme.lower() in ("socks", "socks5", "socks5h"):
+            if (cp.hostname, cp.port) == (sp.hostname, sp.port):
+                return _normalize_proxy_url(socks_entry)
+
+    return _normalize_proxy_url(cand)
+
+
 def safe_proxies_for(url: str, *, explicit_proxy: Optional[str] = None) -> dict:
-    """Return urllib-compatible proxy dict for `url`.
+    """Return urllib-compatible HTTP(S)-only proxy dict for `url`.
 
     - Loopback targets (`127.0.0.1`, `localhost`, `::1`) ALWAYS bypass proxies.
     - Unsupported system proxy schemes (e.g., `socks4://`, `socks5://` from Windows
@@ -59,17 +155,366 @@ def safe_proxies_for(url: str, *, explicit_proxy: Optional[str] = None) -> dict:
     return out
 
 
-def build_safe_opener(url: str, *handlers, proxy: Optional[str] = None, ssl_context=None):
-    all_handlers = [urllib.request.ProxyHandler(safe_proxies_for(url, explicit_proxy=proxy))]
-    if ssl_context is not None:
-        all_handlers.append(urllib.request.HTTPSHandler(context=ssl_context))
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise OSError("unexpected EOF from proxy")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _proxy_host_port_creds(proxy_url: str) -> tuple[str, str, int, Optional[str], Optional[str]]:
+    p = urlparse(proxy_url)
+    scheme = p.scheme.lower()
+    host = p.hostname or ""
+    if p.port:
+        port = p.port
+    elif scheme == "https":
+        port = 443
+    elif scheme.startswith("socks"):
+        port = 1080
+    else:
+        port = 8080
+    user = unquote(p.username) if p.username is not None else None
+    pwd = unquote(p.password) if p.password is not None else None
+    return scheme, host, port, user, pwd
+
+
+def open_socks5_socket(
+    host: str,
+    port: int,
+    proxy_host: str,
+    proxy_port: int,
+    timeout: float = 30,
+    username: Optional[str] = None,
+    password: Optional[str] = None,
+) -> socket.socket:
+    try:
+        sock = socket.create_connection((proxy_host, proxy_port), timeout=timeout)
+    except OSError as exc:
+        raise ProxyConnectError(f"cannot reach SOCKS5 proxy {proxy_host}:{proxy_port}: {exc}") from exc
+
+    try:
+        sock.settimeout(timeout)
+        if username is not None:
+            sock.sendall(b"\x05\x02\x00\x02")
+        else:
+            sock.sendall(b"\x05\x01\x00")
+        ver, method = _recv_exact(sock, 2)
+        if ver != 0x05:
+            raise ProxyConnectError(f"invalid SOCKS5 greeting version: {ver}")
+        if method == 0x02:
+            if username is None:
+                raise ProxyConnectError("SOCKS5 proxy requires authentication")
+            ub = username.encode("utf-8")[:255]
+            pb = (password or "").encode("utf-8")[:255]
+            sock.sendall(bytes([0x01, len(ub)]) + ub + bytes([len(pb)]) + pb)
+            aver, astatus = _recv_exact(sock, 2)
+            if aver != 0x01 or astatus != 0x00:
+                raise ProxyConnectError("SOCKS5 authentication failed")
+        elif method != 0x00:
+            raise ProxyConnectError(f"SOCKS5 proxy rejected auth method: {method}")
+
+        clean_host = host.strip("[]")
+        addr_part = None
+        try:
+            ip = ipaddress.ip_address(clean_host)
+            if ip.version == 4:
+                addr_part = b"\x01" + ip.packed
+            else:
+                addr_part = b"\x04" + ip.packed
+        except ValueError:
+            hb = clean_host.encode("idna")
+            if len(hb) > 255:
+                raise OSError(f"hostname too long for SOCKS5: {clean_host}")
+            addr_part = bytes([0x03, len(hb)]) + hb
+
+        sock.sendall(b"\x05\x01\x00" + addr_part + struct.pack("!H", int(port)))
+        rep_hdr = _recv_exact(sock, 4)
+        rver, rep, _rsv, atyp = rep_hdr
+        if rver != 0x05:
+            raise ProxyConnectError(f"invalid SOCKS5 reply version: {rver}")
+        if atyp == 0x01:
+            _recv_exact(sock, 6)
+        elif atyp == 0x03:
+            alen = _recv_exact(sock, 1)[0]
+            _recv_exact(sock, alen + 2)
+        elif atyp == 0x04:
+            _recv_exact(sock, 18)
+        else:
+            raise ProxyConnectError(f"unknown SOCKS5 ATYP: {atyp}")
+        if rep != 0x00:
+            raise OSError(f"SOCKS5 connect to {host}:{port} failed (reply={rep})")
+        return sock
+    except Exception:
+        try:
+            sock.close()
+        except Exception:
+            pass
+        raise
+
+
+def open_socks4a_socket(
+    host: str,
+    port: int,
+    proxy_host: str,
+    proxy_port: int,
+    timeout: float = 30,
+) -> socket.socket:
+    try:
+        sock = socket.create_connection((proxy_host, proxy_port), timeout=timeout)
+    except OSError as exc:
+        raise ProxyConnectError(f"cannot reach SOCKS4a proxy {proxy_host}:{proxy_port}: {exc}") from exc
+
+    try:
+        sock.settimeout(timeout)
+        clean_host = host.strip("[]")
+        try:
+            ip = ipaddress.ip_address(clean_host)
+            if ip.version != 4:
+                raise ValueError("IPv6 unsupported in SOCKS4a")
+            sock.sendall(b"\x04\x01" + struct.pack("!H", int(port)) + ip.packed + b"\x00")
+        except ValueError:
+            hb = clean_host.encode("idna")
+            sock.sendall(b"\x04\x01" + struct.pack("!H", int(port)) + b"\x00\x00\x00\x01\x00" + hb + b"\x00")
+        resp = _recv_exact(sock, 8)
+        if resp[1] != 0x5A:
+            raise OSError(f"SOCKS4a connect to {host}:{port} failed (code={resp[1]})")
+        return sock
+    except Exception:
+        try:
+            sock.close()
+        except Exception:
+            pass
+        raise
+
+
+def open_http_connect_socket(
+    host: str,
+    port: int,
+    proxy_host: str,
+    proxy_port: int,
+    timeout: float = 30,
+    username: Optional[str] = None,
+    password: Optional[str] = None,
+    proxy_ssl: bool = False,
+) -> socket.socket:
+    try:
+        sock = socket.create_connection((proxy_host, proxy_port), timeout=timeout)
+        if proxy_ssl:
+            ctx = ssl.create_default_context()
+            sock = ctx.wrap_socket(sock, server_hostname=proxy_host)
+    except OSError as exc:
+        raise ProxyConnectError(f"cannot reach HTTP proxy {proxy_host}:{proxy_port}: {exc}") from exc
+
+    try:
+        sock.settimeout(timeout)
+        target = f"[{host}]:{port}" if ":" in host and not host.startswith("[") else f"{host}:{port}"
+        lines = [f"CONNECT {target} HTTP/1.1", f"Host: {target}"]
+        if username is not None:
+            token = base64.b64encode(f"{username}:{password or ''}".encode("utf-8")).decode("ascii")
+            lines.append(f"Proxy-Authorization: Basic {token}")
+        lines.append("Proxy-Connection: keep-alive")
+        lines.append("")
+        lines.append("")
+        sock.sendall("\r\n".join(lines).encode("latin-1"))
+
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf and len(buf) < 65536:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        head = bytes(buf).split(b"\r\n\r\n", 1)[0].decode("latin-1", errors="replace")
+        status_line = head.splitlines()[0] if head else ""
+        parts = status_line.split(None, 2)
+        code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        if code != 200:
+            raise OSError(f"HTTP CONNECT proxy failed for {target}: {status_line or 'empty response'}")
+        return sock
+    except Exception:
+        try:
+            sock.close()
+        except Exception:
+            pass
+        raise
+
+
+def open_proxied_socket(host: str, port: int, proxy_url: str, timeout: float = 30) -> socket.socket:
+    scheme, phost, pport, user, pwd = _proxy_host_port_creds(proxy_url)
+    if scheme in ("socks5", "socks5h", "socks"):
+        return open_socks5_socket(host, port, phost, pport, timeout=timeout, username=user, password=pwd)
+    if scheme in ("socks4", "socks4a"):
+        return open_socks4a_socket(host, port, phost, pport, timeout=timeout)
+    if scheme in ("http", "https"):
+        return open_http_connect_socket(
+            host, port, phost, pport, timeout=timeout,
+            username=user, password=pwd, proxy_ssl=(scheme == "https"),
+        )
+    raise ValueError(f"unsupported proxy scheme: {scheme!r}")
+
+
+class ProxiedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection supporting SOCKS5, SOCKS4a, and HTTP(S) proxies."""
+
+    def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+                 source_address=None, blocksize=8192, *,
+                 proxy_url: Optional[str] = None, allow_direct_fallback: bool = False):
+        super().__init__(host, port=port, timeout=timeout, source_address=source_address, blocksize=blocksize)
+        self._proxy_url = proxy_url
+        self._allow_direct_fallback = allow_direct_fallback
+        self._http_proxy_active = False
+
+    def connect(self):
+        if not self._proxy_url:
+            super().connect()
+            return
+        scheme, phost, pport, _u, _p = _proxy_host_port_creds(self._proxy_url)
+        t = 30 if self.timeout is socket._GLOBAL_DEFAULT_TIMEOUT else self.timeout
+        if scheme in ("http", "https"):
+            try:
+                sock = socket.create_connection((phost, pport), timeout=t, source_address=self.source_address)
+                if scheme == "https":
+                    ctx = ssl.create_default_context()
+                    sock = ctx.wrap_socket(sock, server_hostname=phost)
+                self.sock = sock
+                self._http_proxy_active = True
+                return
+            except OSError:
+                if not self._allow_direct_fallback:
+                    raise
+                self._http_proxy_active = False
+                super().connect()
+                return
+        try:
+            self.sock = open_proxied_socket(self.host, self.port, self._proxy_url, timeout=t)
+        except ProxyConnectError:
+            if not self._allow_direct_fallback:
+                raise
+            super().connect()
+
+    def putrequest(self, method, url, skip_host=False, skip_accept_encoding=False):
+        if self._proxy_url and self.sock is None:
+            self.connect()
+        if self._proxy_url and self._http_proxy_active and url.startswith("/"):
+            host_part = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
+            port_part = "" if self.port == 80 else f":{self.port}"
+            url = f"http://{host_part}{port_part}{url}"
+        super().putrequest(method, url, skip_host=skip_host, skip_accept_encoding=skip_accept_encoding)
+        if self._proxy_url and self._http_proxy_active:
+            _sch, _ph, _pp, user, pwd = _proxy_host_port_creds(self._proxy_url)
+            if user is not None:
+                tok = base64.b64encode(f"{user}:{pwd or ''}".encode("utf-8")).decode("ascii")
+                self.putheader("Proxy-Authorization", f"Basic {tok}")
+
+
+class ProxiedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection supporting SOCKS5, SOCKS4a, and HTTP(S) CONNECT proxies."""
+
+    def __init__(self, host, port=None, *, context=None,
+                 timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, blocksize=8192,
+                 proxy_url: Optional[str] = None, allow_direct_fallback: bool = False):
+        super().__init__(host, port=port, context=context, timeout=timeout,
+                         source_address=source_address, blocksize=blocksize)
+        self._proxy_url = proxy_url
+        self._allow_direct_fallback = allow_direct_fallback
+
+    def connect(self):
+        if not self._proxy_url:
+            super().connect()
+            return
+        t = 30 if self.timeout is socket._GLOBAL_DEFAULT_TIMEOUT else self.timeout
+        try:
+            raw_sock = open_proxied_socket(self.host, self.port, self._proxy_url, timeout=t)
+        except ProxyConnectError:
+            if not self._allow_direct_fallback:
+                raise
+            raw_sock = socket.create_connection((self.host, self.port), timeout=t, source_address=self.source_address)
+        try:
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+        except Exception:
+            try:
+                raw_sock.close()
+            except Exception:
+                pass
+            raise
+
+
+class _ProxiedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, *, explicit_proxy: Optional[str] = None,
+                 proxy_mode: str = "system", proxy_url: Optional[str] = None):
+        super().__init__()
+        self._explicit_proxy = explicit_proxy
+        self._proxy_mode = proxy_mode
+        self._proxy_url = proxy_url
+
+    def http_open(self, req):
+        purl = resolve_proxy_for(
+            req.full_url, explicit_proxy=self._explicit_proxy,
+            proxy_mode=self._proxy_mode, proxy_url=self._proxy_url,
+        )
+        fallback = (self._explicit_proxy is None and (self._proxy_mode or "system").lower() == "system")
+        return self.do_open(
+            lambda host, **kw: ProxiedHTTPConnection(host, proxy_url=purl, allow_direct_fallback=fallback, **kw),
+            req,
+        )
+
+
+class _ProxiedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, context=None, *, explicit_proxy: Optional[str] = None,
+                 proxy_mode: str = "system", proxy_url: Optional[str] = None):
+        super().__init__(context=context)
+        self._explicit_proxy = explicit_proxy
+        self._proxy_mode = proxy_mode
+        self._proxy_url = proxy_url
+
+    def https_open(self, req):
+        purl = resolve_proxy_for(
+            req.full_url, explicit_proxy=self._explicit_proxy,
+            proxy_mode=self._proxy_mode, proxy_url=self._proxy_url,
+        )
+        fallback = (self._explicit_proxy is None and (self._proxy_mode or "system").lower() == "system")
+        return self.do_open(
+            lambda host, **kw: ProxiedHTTPSConnection(host, proxy_url=purl, allow_direct_fallback=fallback, **kw),
+            req,
+            context=self._context,
+        )
+
+
+def build_safe_opener(
+    url: str,
+    *handlers,
+    proxy: Optional[str] = None,
+    ssl_context=None,
+    proxy_mode: str = "system",
+    proxy_url: Optional[str] = None,
+):
+    all_handlers = [
+        urllib.request.ProxyHandler({}),
+        _ProxiedHTTPHandler(explicit_proxy=proxy, proxy_mode=proxy_mode, proxy_url=proxy_url),
+        _ProxiedHTTPSHandler(context=ssl_context, explicit_proxy=proxy, proxy_mode=proxy_mode, proxy_url=proxy_url),
+    ]
     all_handlers.extend(handlers)
     return urllib.request.build_opener(*all_handlers)
 
 
-def urlopen_safe(req_or_url, *, timeout: float = 30, handlers=(), proxy: Optional[str] = None, ssl_context=None):
+def urlopen_safe(
+    req_or_url,
+    *,
+    timeout: float = 30,
+    handlers=(),
+    proxy: Optional[str] = None,
+    ssl_context=None,
+    proxy_mode: str = "system",
+    proxy_url: Optional[str] = None,
+):
     url = req_or_url.full_url if isinstance(req_or_url, urllib.request.Request) else str(req_or_url)
-    opener = build_safe_opener(url, *handlers, proxy=proxy, ssl_context=ssl_context)
+    opener = build_safe_opener(
+        url, *handlers, proxy=proxy, ssl_context=ssl_context,
+        proxy_mode=proxy_mode, proxy_url=proxy_url,
+    )
     return opener.open(req_or_url, timeout=timeout)
 
 
