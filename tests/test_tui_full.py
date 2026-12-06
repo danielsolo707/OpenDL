@@ -617,7 +617,6 @@ class TestTuiControlCenter(_TempMixin, unittest.TestCase):
         # Rows are sorted created_desc, so row 0 is j2, row 1 is j1 (completed with file)
         click_hit(lambda h: h == ("row", 1))
         self.assertEqual(state.selected_idx, 1)
-        click_hit(lambda h: h == ("row", 1))
         self.assertIsNotNone(state.modal)
         self.assertEqual(state.modal.kind, "detail")
 
@@ -977,7 +976,7 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         self.assertIn("Quit [q]", txt)
         self.assertIn("More [:]", txt)
         self.assertNotIn("Info [Enter]", txt)
-        self.assertIn("NORMAL", txt)
+        self.assertNotIn("-- NORMAL --", txt)
         handle_key(mgr, "V", state)
         txt2 = _render_text(build_rich_renderable(mgr, state, term_width=80, term_height=24), width=80, height=24)
         self.assertIn("VISUAL", txt2)

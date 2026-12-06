@@ -474,6 +474,15 @@ def _ui_btn(label: str, hit: tuple, variant: str = "link", accent: str = "cyan")
     return Text.assemble((f" {label} ", hit_style("grey85", hit)))
 
 
+def _mode_line_visible(state: _TuiState) -> bool:
+    return (
+        state.visual_anchor is not None
+        or bool(state.marked)
+        or state.focus == "inspector"
+        or bool(state.search_query)
+    )
+
+
 def _mode_line(state: _TuiState, mgr) -> "Text":
     mode = "VISUAL" if state.visual_anchor is not None else "NORMAL"
     bits = [f"-- {mode} --", str(state.view).upper()]
@@ -551,11 +560,12 @@ def _build_footer_bar(state: _TuiState, mgr, accent2: str, width: int) -> tuple[
             cur_w += len(sep)
         bar.append_text(rendered)
         cur_w += pw
-    bar.append("\n")
-    mode = _mode_line(state, mgr)
-    mode.truncate(max(10, width - 4), overflow="ellipsis")
-    bar.append_text(mode)
-    lines += 1
+    if _mode_line_visible(state):
+        bar.append("\n")
+        mode = _mode_line(state, mgr)
+        mode.truncate(max(10, width - 4), overflow="ellipsis")
+        bar.append_text(mode)
+        lines += 1
     return bar, lines
 
 
@@ -810,12 +820,19 @@ def _build_inspector_panel(mgr, state: _TuiState, theme: str, accent2: str, widt
     if sj.error:
         kv.add_row("Error", Text(sj.error, style="bold red"))
 
-    acts = Text.assemble(
-        _ui_btn("Pause/Res [Space]", ("key", " "), variant="link", accent=accent2), ("·", "grey35"),
-        _ui_btn("Edit [e]", ("key", "e"), variant="link", accent=accent2), ("\n", ""),
-        _ui_btn("Verify Hash", ("inspector_cmd", "verify_checksum"), variant="accent", accent=accent2), (" ", ""),
-        _ui_btn("Info [Enter]", ("key", "\r"), variant="link", accent=accent2), ("\n", ""),
-        _ui_btn("Retry [R]", ("key", "R"), variant="link", accent=accent2), ("·", "grey35"),
+    acts = Table.grid(padding=(0, 1), expand=False)
+    acts.add_column(no_wrap=True)
+    acts.add_column(no_wrap=True)
+    acts.add_row(
+        _ui_btn("Pause/Res [Space]", ("key", " "), variant="link", accent=accent2),
+        _ui_btn("Edit [e]", ("key", "e"), variant="link", accent=accent2),
+    )
+    acts.add_row(
+        _ui_btn("Verify Hash", ("inspector_cmd", "verify_checksum"), variant="accent", accent=accent2),
+        _ui_btn("Info [Enter]", ("key", "\r"), variant="link", accent=accent2),
+    )
+    acts.add_row(
+        _ui_btn("Retry [R]", ("key", "R"), variant="link", accent=accent2),
         _ui_btn("Delete [d]", ("key", "d"), variant="danger", accent=accent2),
     )
     tabs = Text()
@@ -2063,8 +2080,11 @@ def _handle_mouse_click(mgr, state: Optional[_TuiState], btn: int, col: int, row
             idx = hit[1]
             prev = state.selected_idx
             state.selected_idx = max(0, idx)
+            if state.view == "downloads":
+                # One click on a download opens its details.
+                return handle_key(mgr, "\r", state)
             if prev == idx:
-                if state.view in ("downloads", "events"):
+                if state.view == "events":
                     return handle_key(mgr, "\r", state)
                 if state.view == "queues":
                     return handle_key(mgr, "e", state)
