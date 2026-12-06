@@ -11,6 +11,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -73,6 +74,18 @@ def _human(n: float) -> str:
     return format_bytes(n)
 
 
+_SPARK = "▁▂▃▄▅▆▇█"
+
+
+def _sparkline(values: list) -> str:
+    """Tiny ASCII sparkline from recent speed samples."""
+    if not values:
+        return ""
+    peak = max(values) or 1.0
+    last = len(_SPARK) - 1
+    return "".join(_SPARK[min(last, int((max(0.0, float(v)) / peak) * last))] for v in values)
+
+
 def _bar(pct: float, width: int = 12, color: str = "green") -> "Text | str":
     pct = max(0.0, min(100.0, pct))
     filled = int(round(width * pct / 100))
@@ -111,6 +124,10 @@ class _TuiState:
         self.toast: str = ""
         self.toast_until: float = 0.0
         self.hitboxes: list = []  # (row_1based, x0_1based, x1_1based, hit_tuple)
+        self.inspector_tab: str = "overview"  # overview | segments | events
+        self.visual_anchor: Optional[int] = None
+        self.speed_samples: list = []
+        self.last_speed_sample: float = 0.0
 
     def notify(self, msg: str, ttl: float = 4.5) -> None:
         self.toast = msg
@@ -227,6 +244,19 @@ def _clamp_scroll(state: _TuiState, total_items: int, visible_rows: int) -> None
     elif state.selected_idx >= state.scroll_offset + visible_rows:
         state.scroll_offset = state.selected_idx - visible_rows + 1
     state.scroll_offset = max(0, min(state.scroll_offset, max(0, total_items - visible_rows)))
+
+
+def _extend_visual(mgr, state: _TuiState) -> None:
+    """While VISUAL mode is active, mirror the anchor..cursor range into `marked`."""
+    if state.visual_anchor is None:
+        return
+    jobs = _filtered_jobs(mgr, state)
+    if not jobs:
+        return
+    anchor = max(0, min(state.visual_anchor, len(jobs) - 1))
+    cursor = max(0, min(state.selected_idx, len(jobs) - 1))
+    lo, hi = sorted((anchor, cursor))
+    state.marked = {j.id for j in jobs[lo:hi + 1]}
 
 
 def _update_hitboxes(renderable, state: _TuiState, width: int, height: int) -> None:
@@ -367,6 +397,21 @@ def _ui_btn(label: str, hit: tuple, variant: str = "link", accent: str = "cyan")
     return Text.assemble((f" {label} ", hit_style("grey85", hit)))
 
 
+def _mode_line(state: _TuiState, mgr) -> "Text":
+    mode = "VISUAL" if state.visual_anchor is not None else "NORMAL"
+    bits = [f"-- {mode} --", str(state.view).upper()]
+    if state.marked:
+        bits.append(f"marked:{len(state.marked)}")
+    if state.view == "downloads":
+        bits.append(f"filter:{state.status_filter}")
+        bits.append(f"sort:{state.sort_by}")
+    if state.search_query:
+        bits.append(f"search:{state.search_query}")
+    bits.append(f"conc:{getattr(mgr, 'max_concurrent', 4)}")
+    bits.append(f"tick:{state.interval:.2f}s")
+    return Text("  ·  ".join(bits), style="grey54")
+
+
 def _build_footer_bar(state: _TuiState, mgr, accent2: str, width: int) -> tuple["Text", int]:
     seq_on = (getattr(mgr, "max_concurrent", 4) == 1)
     seq_var = "warn" if seq_on else "link"
@@ -377,7 +422,7 @@ def _build_footer_bar(state: _TuiState, mgr, accent2: str, width: int) -> tuple[
             ("Seq [s]", ("key", "s"), seq_var),
             ("Pause/Res [Space]", ("key", " "), "link"),
             ("Delete [d]", ("key", "d"), "danger"),
-            ("Menu [m]", ("key", "m"), "link"),
+            ("More [:]", ("key", ":"), "link"),
             ("Help [?]", ("key", "?"), "link"),
             ("Quit [q]", ("key", "q"), "link"),
         ]
@@ -387,7 +432,7 @@ def _build_footer_bar(state: _TuiState, mgr, accent2: str, width: int) -> tuple[
             ("Edit [e]", ("key", "e"), "link"),
             ("On/Off [Space]", ("key", " "), "link"),
             ("Delete [d]", ("key", "d"), "danger"),
-            ("Menu [m]", ("key", "m"), "link"),
+            ("More [:]", ("key", ":"), "link"),
             ("Help [?]", ("key", "?"), "link"),
             ("Quit [q]", ("key", "q"), "link"),
         ]
@@ -395,7 +440,7 @@ def _build_footer_bar(state: _TuiState, mgr, accent2: str, width: int) -> tuple[
         btns = [
             ("Filter [f]", ("key", "f"), "accent"),
             ("Inspect JSON [Enter]", ("key", "\r"), "link"),
-            ("Menu [m]", ("key", "m"), "link"),
+            ("More [:]", ("key", ":"), "link"),
             ("Help [?]", ("key", "?"), "link"),
             ("Quit [q]", ("key", "q"), "link"),
         ]
@@ -405,20 +450,18 @@ def _build_footer_bar(state: _TuiState, mgr, accent2: str, width: int) -> tuple[
             ("Prev [Left]", ("key", "LEFT"), "link"),
             ("Next [Right]", ("key", "RIGHT"), "link"),
             ("Downloads [Esc]", ("tab", "downloads"), "link"),
-            ("Menu [m]", ("key", "m"), "link"),
+            ("More [:]", ("key", ":"), "link"),
             ("Help [?]", ("key", "?"), "link"),
             ("Quit [q]", ("key", "q"), "link"),
         ]
     else:
         btns = [
             ("+ Add [a]", ("key", "a"), "primary"),
-            ("Folder [f]", ("inspector_cmd", "open_folder_picker"), "link"),
-            ("Menu [m]", ("key", "m"), "link"),
-            ("Seq [s]", ("key", "s"), seq_var),
             ("Play [Space]", ("key", " "), "link"),
             ("Edit [e]", ("key", "e"), "link"),
-            ("Info [Enter]", ("key", "\r"), "link"),
             ("Del [d]", ("key", "d"), "danger"),
+            ("Menu [m]", ("key", "m"), "link"),
+            ("More [:]", ("key", ":"), "link"),
             ("Help [?]", ("key", "?"), "link"),
             ("Quit [q]", ("key", "q"), "link"),
         ]
@@ -440,10 +483,15 @@ def _build_footer_bar(state: _TuiState, mgr, accent2: str, width: int) -> tuple[
             cur_w += len(sep)
         bar.append_text(rendered)
         cur_w += pw
+    bar.append("\n")
+    mode = _mode_line(state, mgr)
+    mode.truncate(max(10, width - 4), overflow="ellipsis")
+    bar.append_text(mode)
+    lines += 1
     return bar, lines
 
 
-def _build_header_panel(mgr, state: _TuiState, stats: dict, theme: str, accent2: str, width: int) -> "Panel":
+def _build_header_panel(mgr, state: _TuiState, stats: dict, theme: str, accent2: str, width: int, spark: str = "") -> "Panel":
     top_grid = Table.grid(expand=True)
     top_grid.add_column(justify="left", ratio=1)
     top_grid.add_column(justify="right", no_wrap=True)
@@ -456,17 +504,26 @@ def _build_header_panel(mgr, state: _TuiState, stats: dict, theme: str, accent2:
         ("◆ OpenDL", f"bold {theme}"),
         ("  Control Center  ", "grey54") if width >= 92 else ("  ", ""),
     ) + mode_pill
+    if spark and width >= 110:
+        brand.append("  " + spark, style=accent2)
 
     failed_n = stats.get("failed", 0)
-    summary = Text.assemble(
-        ("active ", "grey54"), (f"{stats['active']}", f"bold {accent2}" if stats["active"] else "grey74"),
-        ("  ·  queued ", "grey54"), (f"{stats['queued']}", "bold yellow" if stats["queued"] else "grey74"),
-        ("  ·  paused ", "grey54"), (f"{stats.get('paused', 0)}", "bold magenta" if stats.get("paused") else "grey74"),
-        ("  ·  done ", "grey54"), (f"{stats['completed']}", "bold #3fb950" if stats["completed"] else "grey74"),
-        ("  ·  failed ", "grey54") if failed_n else ("", ""),
-        (f"{failed_n}", "bold #ff7b72") if failed_n else ("", ""),
-        ("  ·  ", "grey35"), (f"{_human(stats['downloading_bytes_per_sec'])}/s", f"bold {accent2}" if stats["downloading_bytes_per_sec"] else "bold grey85"),
-    )
+    if width < 92:
+        summary = Text.assemble(
+            ("↓ ", "grey54"), (f"{_human(stats['downloading_bytes_per_sec'])}/s", f"bold {accent2}"),
+            ("  ·  active ", "grey54"), (f"{stats['active']}", f"bold {accent2}" if stats["active"] else "grey74"),
+            ("  ·  queued ", "grey54"), (f"{stats['queued']}", "bold yellow" if stats["queued"] else "grey74"),
+        )
+    else:
+        summary = Text.assemble(
+            ("active ", "grey54"), (f"{stats['active']}", f"bold {accent2}" if stats["active"] else "grey74"),
+            ("  ·  queued ", "grey54"), (f"{stats['queued']}", "bold yellow" if stats["queued"] else "grey74"),
+            ("  ·  paused ", "grey54"), (f"{stats.get('paused', 0)}", "bold magenta" if stats.get("paused") else "grey74"),
+            ("  ·  done ", "grey54"), (f"{stats['completed']}", "bold #3fb950" if stats["completed"] else "grey74"),
+            ("  ·  failed ", "grey54") if failed_n else ("", ""),
+            (f"{failed_n}", "bold #ff7b72") if failed_n else ("", ""),
+            ("  ·  ", "grey35"), (f"{_human(stats['downloading_bytes_per_sec'])}/s", f"bold {accent2}" if stats["downloading_bytes_per_sec"] else "bold grey85"),
+        )
     top_grid.add_row(brand, summary)
 
     nav_grid = Table.grid(expand=True)
@@ -489,6 +546,74 @@ def _build_header_panel(mgr, state: _TuiState, stats: dict, theme: str, accent2:
         )
     nav_grid.add_row(tabs, quick_r)
     return Panel(Group(top_grid, nav_grid), border_style=theme, box=box.ROUNDED, padding=(0, 1))
+
+
+def _job_segment_pcts(job) -> list:
+    """Per-segment completion percentages read from .opendl (v2 spans) or legacy parts."""
+    dest = getattr(job, "dest", None)
+    if not dest:
+        return []
+    try:
+        with open(dest + ".opendl", encoding="utf-8") as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        return []
+    out = []
+    spans = meta.get("spans") if isinstance(meta, dict) else None
+    if isinstance(spans, list):
+        for sp in spans:
+            if isinstance(sp, (list, tuple)) and len(sp) == 3:
+                s, done, e = int(sp[0]), int(sp[1]), int(sp[2])
+                want = max(1, e - s + 1)
+                out.append(max(0.0, min(100.0, done * 100.0 / want)))
+    if not out and isinstance(meta, dict) and isinstance(meta.get("segments"), list):
+        parts_dir = dest + ".opendl-parts"
+        for bounds in meta["segments"]:
+            if isinstance(bounds, (list, tuple)) and len(bounds) == 2:
+                s, e = int(bounds[0]), int(bounds[1])
+                segfile = os.path.join(parts_dir, f"seg_{len(out):06d}")
+                have = os.path.getsize(segfile) if os.path.isfile(segfile) else 0
+                out.append(max(0.0, min(100.0, have * 100.0 / max(1, e - s + 1))))
+    return out
+
+
+def _inspector_segments(job, bar_w: int, accent2: str):
+    segs = _job_segment_pcts(job)
+    if not segs:
+        return Text("No segment metadata on disk yet (.opendl).", style="dim")
+    tbl = Table.grid(padding=(0, 1), expand=True)
+    tbl.add_column(width=8, style="dim")
+    tbl.add_column(ratio=1)
+    for i, pct in enumerate(segs[:8], 1):
+        tbl.add_row(f"Seg {i}", Text.assemble(
+            _bar(pct, width=max(6, bar_w - 4), color=accent2), f" {pct:5.1f}%"))
+    if len(segs) > 8:
+        tbl.add_row("", Text(f"+{len(segs) - 8} more segments", style="dim"))
+    return tbl
+
+
+def _inspector_events(mgr, job, accent2: str):
+    evs = []
+    if hasattr(mgr, "store"):
+        evs = [e for e in mgr.store.list_events(200) if e.get("job_id") == job.id][:6]
+    if not evs:
+        return Text("No events recorded for this job yet.", style="dim")
+    tbl = Table.grid(padding=(0, 1), expand=True)
+    tbl.add_column(width=17, style="dim")
+    tbl.add_column(ratio=1)
+    for e in evs:
+        ts = e.get("time")
+        ts_s = time.strftime("%m-%d %H:%M:%S", time.localtime(ts)) if isinstance(ts, (int, float)) else "-"
+        detail = ""
+        try:
+            d = json.loads(e.get("data") or "{}")
+            if isinstance(d, dict) and d.get("error"):
+                detail = str(d["error"])[:30]
+        except Exception:
+            pass
+        tbl.add_row(ts_s, Text(f"{e.get('type', '')} {detail}".strip(),
+                               style="red" if detail else accent2))
+    return tbl
 
 
 def _build_inspector_panel(mgr, state: _TuiState, theme: str, accent2: str, width: int) -> "Panel":
@@ -613,7 +738,21 @@ def _build_inspector_panel(mgr, state: _TuiState, theme: str, accent2: str, widt
         _ui_btn("Retry [R]", ("key", "R"), variant="link", accent=accent2), ("·", "grey35"),
         _ui_btn("Delete [d]", ("key", "d"), variant="danger", accent=accent2),
     )
-    return Panel(Group(kv, Text(""), acts), title=f"[bold {accent2}]Inspector · {sj.id[:8]}[/]", border_style=accent2, box=box.ROUNDED, padding=(0, 1))
+    tabs = Text()
+    for name in ("overview", "segments", "events"):
+        cur = state.inspector_tab == name
+        tabs.append_text(pill(
+            f" {name.title()} ", ("inspector_tab", name),
+            style=f"bold #0d1117 on {accent2}" if cur else "grey58",
+        ))
+        tabs.append("  ")
+    if state.inspector_tab == "segments":
+        content = _inspector_segments(sj, bar_w, accent2)
+    elif state.inspector_tab == "events":
+        content = _inspector_events(mgr, sj, accent2)
+    else:
+        content = Group(kv, Text(""), acts)
+    return Panel(Group(tabs, Text(""), content), title=f"[bold {accent2}]Inspector · {sj.id[:8]}[/]", border_style=accent2, box=box.ROUNDED, padding=(0, 1))
 
 
 def build_rich_renderable(
@@ -630,8 +769,14 @@ def build_rich_renderable(
     theme_name = (state.theme_override or cfg.get("tui_theme") or os.environ.get("OPENDL_THEME", "magenta")).lower()
     theme, accent2 = _THEMES.get(theme_name, (theme_name, "cyan"))
     stats = mgr.stats()
+    now_t = time.time()
+    if now_t - state.last_speed_sample >= 0.4:
+        state.speed_samples.append(float(stats.get("downloading_bytes_per_sec") or 0.0))
+        del state.speed_samples[:-16]
+        state.last_speed_sample = now_t
+    spark = _sparkline(state.speed_samples) if len(state.speed_samples) >= 2 else ""
 
-    header_panel = _build_header_panel(mgr, state, stats, theme, accent2, width)
+    header_panel = _build_header_panel(mgr, state, stats, theme, accent2, width, spark=spark)
     footer_bar, footer_lines = _build_footer_bar(state, mgr, accent2, width)
     deck_size = max(3, footer_lines + 2)
     hide_deck = (state.modal is not None and height <= 26)
@@ -655,13 +800,17 @@ def build_rich_renderable(
         help_tbl.add_column("Action Description")
         for k, desc in [
             ("m / F2", "Open interactive Action Menu (all commands)"),
+            (": / Ctrl+K", "Command Palette — search every action, job and view"),
             ("Mouse Click / Wheel", "Click tabs, filters, rows, inspector buttons, settings controls & modal buttons"),
+            ("Right Click row", "Job context menu (details, pause, edit, retry, cancel, delete)"),
             ("↑/↓ or j/k", "Navigate rows (PgUp / PgDn / Home / End / Wheel scroll)"),
             ("Space / Enter", "Pause/Resume or Toggle  |  Open Job Details + Checksum Verify"),
             ("a / e / d / c / R", "Add (URLs / Batch / Sequential) / Edit / Delete (Keep or Purge) / Cancel / Retry"),
             ("f", "Choose Download Save Folder (1-click ~/Downloads, Desktop, browse or custom)"),
-            ("v / A", "Toggle multi-select checkmark / Select or clear all filtered jobs"),
+            ("v / V / A", "Toggle mark / Visual range select (↑/↓ extends) / Select or clear all filtered jobs"),
             ("s / +/-", "Toggle Sequential (1-by-1) mode / Adjust global max concurrent"),
+            ("i", "Cycle Inspector tab: Overview · Segments · Events"),
+            ("Ctrl+V", "Paste clipboard into the focused modal text field"),
             ("p / r / x", "Pause all / Resume all / Cancel all"),
             ("/ / o / 1..6", "Live search / Cycle sort order / Filter by status"),
             ("Tab / [ / ]", "Switch tabs: Downloads · Queues · Schedules · Events · Settings"),
@@ -881,12 +1030,15 @@ def build_rich_renderable(
         show_eta = (width >= 132) or (not wide_split and pane_width >= 88)
         if show_eta:
             table.add_column("ETA", width=7, justify="right", no_wrap=True)
+        show_queue = width >= 140
+        if show_queue:
+            table.add_column("Queue", width=10, no_wrap=True)
 
         jobs = _filtered_jobs(mgr, state)
         _clamp_scroll(state, len(jobs), visible_rows)
         if not jobs:
             table.add_row("", "—", pill("no matching downloads — click + Add [a] or Menu [m]", ("key", "a"), style="dim"),
-                          "", "", "", "", *([""] if show_eta else []))
+                          "", "", "", "", *([""] if show_eta else []), *([""] if show_queue else []))
         else:
             window = jobs[state.scroll_offset:state.scroll_offset + visible_rows]
             for offset_i, j in enumerate(window):
@@ -914,6 +1066,8 @@ def build_rich_renderable(
                 ]
                 if show_eta:
                     cells.append(Text(_eta_of(j), style=hit_style("", hit_row)))
+                if show_queue:
+                    cells.append(Text(str(j.queue), style=hit_style("dim", hit_row)))
                 table.add_row(*cells, style=row_style)
 
         dl_items = [fbar, table]
@@ -1007,8 +1161,41 @@ def _open_action_menu(mgr, state: _TuiState) -> ModalState:
         {"cat": "Sched", "label": "New Schedule (at/daily/weekly/interval)", "cmd": "open_new_sched", "hint": "Tab→n"},
         {"cat": "Config", "label": f"Save Folder ({_short_dir(str(_mgr_config(mgr).get('download_dir', '.')), 24)})", "cmd": "open_folder_picker", "hint": "f"},
         {"cat": "Config", "label": "Open Settings Tab (Limits, Theme, Domains)", "cmd": "goto_settings", "hint": "Tab"},
+        {"cat": "Config", "label": "Command Palette (search every action, job, view)", "cmd": "open_palette", "hint": ":"},
     ]
     return ModalState(kind="menu", action_id="action_menu", title="OpenDL Action Menu", items=items)
+
+
+def _open_job_menu(job) -> ModalState:
+    """Row-scoped context menu (right click on a download row)."""
+    return ModalState(
+        kind="menu", action_id="job_menu",
+        title=f"Job Menu · {job.id[:8]}",
+        subtitle=job.filename or job.url or "",
+        items=[
+            {"cat": "Job", "label": "Details / Verify Checksum", "cmd": "open_detail", "hint": "Enter"},
+            {"cat": "Job", "label": "Pause / Resume", "cmd": "job_toggle", "hint": "Space"},
+            {"cat": "Job", "label": "Edit (URL/Queue/Limit/Priority)", "cmd": "open_edit_job", "hint": "e"},
+            {"cat": "Job", "label": "Retry / Refresh", "cmd": "job_retry", "hint": "R"},
+            {"cat": "Job", "label": "Cancel (keep partial file)", "cmd": "job_cancel", "hint": "c"},
+            {"cat": "Job", "label": "Delete (Keep or Purge)", "cmd": "open_delete", "hint": "d"},
+        ],
+    )
+
+
+def _open_palette(mgr, state: _TuiState) -> ModalState:
+    """Searchable command palette over actions, views and jobs (the ':' / Ctrl+K entry)."""
+    items = [{"cat": "Action", **it} for it in _open_action_menu(mgr, state).items]
+    for v in _VIEWS:
+        items.append({"cat": "View", "label": f"Go to {v.upper()}", "cmd": "goto_view", "hint": "", "view": v})
+    for j in mgr.list()[:20]:
+        items.append({
+            "cat": "Job",
+            "label": f"{j.filename or j.url or j.id}  [{j.status.value}]",
+            "cmd": "open_job", "hint": j.id[:8], "job_id": j.id,
+        })
+    return ModalState(kind="palette", action_id="palette_run", title="Command Palette", items=items,
+                      payload={"query": ""})
 
 
 def _open_folder_picker_modal(mgr, browse_dir: Optional[str] = None) -> ModalState:
@@ -1203,6 +1390,16 @@ def _execute_command(mgr, state: _TuiState, cmd: str, data: dict) -> None:
 
     if cmd == "open_add":
         state.modal = _open_add_modal(mgr, state)
+    elif cmd == "open_palette":
+        state.modal = _open_palette(mgr, state)
+    elif cmd == "goto_view":
+        state.view = data.get("view") or "downloads"
+        state.selected_idx = 0
+        state.scroll_offset = 0
+    elif cmd == "open_job":
+        j = mgr.get(data.get("job_id")) if data.get("job_id") else None
+        if j is not None:
+            state.modal = _open_job_detail_modal(j)
     elif cmd == "toggle_seq":
         _toggle_seq_mode(mgr, state)
     elif cmd == "job_toggle" and sel_job is not None:
@@ -1228,6 +1425,9 @@ def _execute_command(mgr, state: _TuiState, cmd: str, data: dict) -> None:
     elif cmd == "job_retry" and sel_job is not None:
         mgr.refresh(sel_job.id)
         state.notify(f"requeued {sel_job.filename or sel_job.id}")
+    elif cmd == "job_cancel" and sel_job is not None:
+        mgr.cancel(sel_job.id)
+        state.notify(f"canceled {sel_job.filename or sel_job.id}")
     elif cmd == "open_delete":
         ids = sorted(state.marked) if state.marked else ([data.get("job_id") or (sel_job.id if sel_job else "")] if (data.get("job_id") or sel_job) else [])
         ids = [i for i in ids if i]
@@ -1574,6 +1774,14 @@ def _handle_mouse_click(mgr, state: Optional[_TuiState], btn: int, col: int, row
             state.modal.payload["browse_idx"] = max(0, min(limit, cur + step))
             return True
         return handle_key(mgr, "UP" if btn == 64 else "DOWN", state)
+    if btn == 2:  # right click -> row context menu
+        hit_rc = _find_hitbox(state, col, row)
+        if hit_rc is not None and hit_rc[0] == "row":
+            state.selected_idx = hit_rc[1]
+            jobs = _filtered_jobs(mgr, state)
+            if 0 <= hit_rc[1] < len(jobs):
+                state.modal = _open_job_menu(jobs[hit_rc[1]])
+        return True
     if btn != 0:
         return True
 
@@ -1680,6 +1888,9 @@ def _handle_mouse_click(mgr, state: Optional[_TuiState], btn: int, col: int, row
         if kind == "inspector_cmd":
             _execute_command(mgr, state, hit[1], {})
             return True
+        if kind == "inspector_tab":
+            state.inspector_tab = hit[1]
+            return True
         if kind == "mark_row":
             idx = hit[1]
             jobs = _filtered_jobs(mgr, state)
@@ -1734,6 +1945,39 @@ def _handle_mouse_click(mgr, state: Optional[_TuiState], btn: int, col: int, row
     return True
 
 
+def _read_clipboard() -> str:
+    """Best-effort clipboard text read (Ctrl+V inside modal text fields)."""
+    try:
+        if os.name == "nt":
+            cmd = ["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"]
+        elif sys.platform == "darwin":
+            cmd = ["pbpaste"]
+        else:
+            cmd = ["wl-paste", "--no-newline"]
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+        return p.stdout or ""
+    except Exception:
+        return ""
+
+
+def _paste_into_modal(modal: ModalState) -> bool:
+    if not modal.fields:
+        return False
+    f = modal.fields[modal.focus_idx]
+    if f.kind != "text":
+        return False
+    txt = _read_clipboard()
+    if not txt:
+        return False
+    if modal.action_id == "submit_add" and f.key == "urls":
+        txt = " ".join(txt.split())  # pasted URL list -> space separated
+    s = str(f.value or "")
+    pos = max(0, min(modal.cursor_pos, len(s)))
+    f.value = s[:pos] + txt + s[pos:]
+    modal.cursor_pos = pos + len(txt)
+    return True
+
+
 def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_prompt=None) -> bool:
     """Process one keypress or mouse tuple. Returns False to quit."""
     if not key:
@@ -1747,6 +1991,9 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
         return _handle_mouse_click(mgr, state, btn, col, row)
 
     if state is not None and state.modal is not None:
+        if key == "\x16":  # Ctrl+V: paste clipboard into the focused text field
+            _paste_into_modal(state.modal)
+            return True
         keep, cmd, data = handle_modal_key(state.modal, key)
         if not keep:
             state.modal = None
@@ -1777,6 +2024,9 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
         return True
 
     if key == "\x1b":
+        if state is not None and state.visual_anchor is not None:
+            state.visual_anchor = None
+            return True
         if state is not None and (state.search_query or state.marked):
             state.search_query = ""
             state.marked.clear()
@@ -1787,6 +2037,9 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
         return False
 
     if state is not None:
+        if key in (":", "\x0b"):
+            state.modal = _open_palette(mgr, state)
+            return True
         if key in ("m", "F2"):
             state.modal = _open_action_menu(mgr, state)
             return True
@@ -1937,10 +2190,12 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
             if key in ("UP", "k"):
                 if jobs:
                     state.selected_idx = max(0, state.selected_idx - 1)
+                _extend_visual(mgr, state)
                 return True
             if key in ("DOWN", "j"):
                 if jobs:
                     state.selected_idx = min(len(jobs) - 1, state.selected_idx + 1)
+                _extend_visual(mgr, state)
                 return True
             if key == "PGUP":
                 state.selected_idx = max(0, state.selected_idx - 10)
@@ -1963,7 +2218,8 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
                 state.sort_by = _SORTS[(_SORTS.index(state.sort_by) + 1) % len(_SORTS)]
                 state.notify(f"sort: {state.sort_by}")
                 return True
-            if k == "v" and sel_job is not None:
+            if key == "v" and sel_job is not None:
+                state.visual_anchor = None
                 if sel_job.id in state.marked:
                     state.marked.discard(sel_job.id)
                 else:
@@ -1971,7 +2227,24 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
                 if state.selected_idx < len(jobs) - 1:
                     state.selected_idx += 1
                 return True
+            if key == "V":
+                if state.visual_anchor is None:
+                    state.visual_anchor = state.selected_idx
+                    if jobs:
+                        state.marked.add(jobs[state.selected_idx].id)
+                    state.notify("VISUAL: ↑/↓ extends selection · Esc ends")
+                else:
+                    state.visual_anchor = None
+                    state.notify("visual selection ended")
+                return True
+            if key == "i":
+                tabs = ("overview", "segments", "events")
+                cur = tabs.index(state.inspector_tab) if state.inspector_tab in tabs else 0
+                state.inspector_tab = tabs[(cur + 1) % len(tabs)]
+                state.notify(f"inspector tab: {state.inspector_tab}")
+                return True
             if key == "A":
+                state.visual_anchor = None
                 if len(state.marked) == len(jobs):
                     state.marked.clear()
                 else:

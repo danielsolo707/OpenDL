@@ -80,6 +80,17 @@ def _move_focus(modal: ModalState, delta: int) -> None:
         modal.focus_idx = (modal.focus_idx + delta) % len(modal.items)
 
 
+def palette_matches(modal: ModalState) -> list:
+    """Return `(global_index, item)` pairs matching the palette query."""
+    q = str(modal.payload.get("query") or "").strip().lower()
+    out = []
+    for i, it in enumerate(modal.items):
+        hay = " ".join(str(it.get(k, "")) for k in ("cat", "label", "hint")).lower()
+        if not q or q in hay:
+            out.append((i, it))
+    return out
+
+
 def handle_modal_key(modal: ModalState, key: str) -> tuple[bool, Optional[str], Optional[dict]]:
     """Process one key inside an active modal.
 
@@ -135,6 +146,26 @@ def handle_modal_key(modal: ModalState, key: str) -> tuple[bool, Optional[str], 
         for btn in modal.items:
             if btn.get("hotkey") and key == btn["hotkey"]:
                 return False, btn.get("cmd"), dict(modal.payload)
+        return True, None, None
+
+    if modal.kind == "palette":
+        matches = palette_matches(modal)
+        if key == "UP":
+            modal.focus_idx = max(0, modal.focus_idx - 1)
+        elif key == "DOWN":
+            modal.focus_idx = min(max(0, len(matches) - 1), modal.focus_idx + 1)
+        elif key in ("\r", "\n"):
+            if matches:
+                _gi, it = matches[max(0, min(modal.focus_idx, len(matches) - 1))]
+                return False, it.get("cmd"), dict(it)
+            return False, None, None
+        elif key in ("\x7f", "\b"):
+            q = str(modal.payload.get("query") or "")
+            modal.payload["query"] = q[:-1]
+            modal.focus_idx = 0
+        elif len(key) == 1 and key.isprintable():
+            modal.payload["query"] = str(modal.payload.get("query") or "") + key
+            modal.focus_idx = 0
         return True, None, None
 
     # ---- form / dir_picker ----
@@ -284,6 +315,41 @@ def render_modal_rich(
         body.append(Text.assemble(
             ("Click item or Up/Down Select · Enter Run · 1..9 Quick Pick   ", "dim"),
             pill("  Esc Close  ", ("modal_cancel", True), style="bold #e6edf3 on #30363d"),
+        ))
+
+    elif modal.kind == "palette":
+        q = str(modal.payload.get("query") or "")
+        body.append(Text.assemble(
+            ("  › ", f"bold {accent2}"),
+            (q or "type to filter actions, jobs, views…", ("bold white" if q else "dim")),
+            ("▌", f"bold {accent2}"),
+        ))
+        matches = palette_matches(modal)
+        focus = max(0, min(modal.focus_idx, len(matches) - 1)) if matches else 0
+        max_rows = max(6, max_height - 7) if max_height else 16
+        s0, s1 = _visible_slice(len(matches), focus, max_rows)
+        tbl = Table(expand=True, show_header=False, box=box.SIMPLE, padding=(0, 1))
+        tbl.add_column("Group", width=9, style="dim", no_wrap=True)
+        tbl.add_column("Action", ratio=1)
+        tbl.add_column("Hint", width=8, justify="right", style="dim")
+        last_cat = None
+        for vis_i in range(s0, s1):
+            gi, it = matches[vis_i]
+            sel = vis_i == focus
+            cat = str(it.get("cat", ""))
+            cat_lbl = cat if cat != last_cat else ""
+            last_cat = cat
+            base = f"bold #0d1117 on {accent2}" if sel else ""
+            tbl.add_row(
+                Text(cat_lbl, style=hit_style(base or "dim", ("modal_menu", gi))),
+                Text(("> " if sel else "  ") + str(it.get("label", "")),
+                     style=hit_style(base or "white", ("modal_menu", gi))),
+                Text(str(it.get("hint", "")), style=hit_style(base or "dim", ("modal_menu", gi))),
+            )
+        body.append(tbl if matches else Text("  no matches", style="dim"))
+        body.append(Text.assemble(
+            ("  ↑↓ select · Enter run · Esc close   ", "dim"),
+            pill("  Ctrl+K  ", ("modal_cancel", True), style=f"bold #0d1117 on {accent2}"),
         ))
 
     elif modal.kind == "dir_picker":

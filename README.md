@@ -5,7 +5,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![MCP: 28 Tools](https://img.shields.io/badge/MCP-28%20Tools%20%C2%B7%208%20Resources-38e8df.svg)](#4-mcp-server-ai-agents)
-[![Tests: 169](https://img.shields.io/badge/tests-169%20unit%20%26%20regression-34d399.svg)](#testing)
+[![Tests: 176](https://img.shields.io/badge/tests-176%20unit%20%26%20regression-34d399.svg)](#testing)
 [![CI](https://github.com/danielsolo707/OpenDL/actions/workflows/ci.yml/badge.svg)](https://github.com/danielsolo707/OpenDL/actions/workflows/ci.yml)
 
 **OpenDL** unites a **mouse-enabled interactive TUI Control Center**, a scriptable **CLI**, a headless **HTTP JSON daemon with a Dark Sea Glass Web Dashboard**, and a security-hardened **Model Context Protocol (MCP) server** — all powered by a pure Python standard-library core with SQLite WAL persistence and optional `aria2c`, `yt-dlp`, and `qBittorrent` backends.
@@ -107,10 +107,15 @@ opendl -o ~/Downloads        # Launch with explicit download folder
 | Key / Control | Action |
 | :--- | :--- |
 | `Mouse Click` / `Wheel` | Click tabs, filters, rows, inspector controls, settings, modals & scroll |
+| `Right Click` row | Job context menu (details, pause, edit, retry, cancel, delete) |
+| `:` / `Ctrl+K` | Command Palette — search every action, job, and view |
 | `a` / `f` / `m` | Add URL(s) or batch / Save Folder Picker / Action Menu |
 | `Space` / `Enter` | Pause or Resume selected / Job Details & Checksum Verify |
 | `s` / `+` / `-` | Toggle Sequential mode (`concurrency=1`) / Adjust concurrency |
 | `e` / `c` / `d` / `R` | Edit / Cancel / Delete (Keep or Purge) / Retry |
+| `v` / `V` / `A` | Mark / Visual range select / Select all filtered |
+| `i` | Cycle Inspector tab (Overview · Segments · Events) |
+| `Ctrl+V` | Paste clipboard into the focused modal field |
 | `/` / `o` / `1..6` | Live search / Cycle sort order / Filter by status |
 | `Tab` / `?` / `q` | Switch views / Toggle Help / Quit |
 
@@ -179,7 +184,7 @@ OpenDL/
 │   ├── mcp/                      # FastMCP AI-agent server (28 tools) & SSRF/root-confinement guards
 │   └── extras/                   # Mirrors, per-domain auth/rate, post-processing, SSH/Colab helpers
 ├── scripts/                      # Screenshot & Colab test helpers
-├── tests/                        # Unit, integration, regression, MCP, Web & TUI suites (169 tests)
+├── tests/                        # Unit, integration, regression, MCP, Web & TUI suites (176 tests)
 ├── CONTRIBUTING.md
 ├── LICENSE
 └── pyproject.toml
@@ -197,7 +202,7 @@ OpenDL/
 
 ## Testing
 
-All 169 tests run locally against an embedded Range-capable HTTP server and temporary SQLite databases (no external network required):
+All 176 tests run locally against an embedded Range-capable HTTP server and temporary SQLite databases (no external network required):
 
 ```bash
 python -m unittest discover -s tests -t . -v

@@ -8,6 +8,7 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from http.server import ThreadingHTTPServer
@@ -911,6 +912,116 @@ class TestTuiControlCenter(_TempMixin, unittest.TestCase):
                 os.environ.pop("OPENDL_HOME", None)
             else:
                 os.environ["OPENDL_HOME"] = old_env
+
+
+class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
+    """Command palette, inspector tabs, visual range, context menu, overflow footer, paste, sparkline."""
+
+    def _mk_mgr(self):
+        td = self.mktempdir()
+        dl = os.path.join(td, "dl")
+        os.makedirs(dl, exist_ok=True)
+        mgr = DownloadManager(download_dir=dl, db_path=os.path.join(td, "opendl.db"))
+        self.addCleanup(_close_mgr, mgr)
+        return td, dl, mgr
+
+    def test_command_palette_open_filter_and_run(self):
+        from opendl.tui.modals import palette_matches
+        _, _, mgr = self._mk_mgr()
+        mgr.add("https://example.com/pal_one.bin")
+        state = _TuiState()
+        handle_key(mgr, ":", state)
+        self.assertEqual(state.modal.kind, "palette")
+        _type_str(mgr, state, "settings")
+        self.assertIn("View", [it["cat"] for _, it in palette_matches(state.modal)])
+        handle_key(mgr, "\r", state)
+        self.assertIsNone(state.modal)
+        self.assertEqual(state.view, "settings")
+        handle_key(mgr, "\x0b", state)  # Ctrl+K reopens
+        self.assertEqual(state.modal.kind, "palette")
+        _type_str(mgr, state, "pal_one")
+        handle_key(mgr, "\r", state)
+        self.assertEqual(state.modal.kind, "detail")
+
+    def test_inspector_tabs_and_segments(self):
+        _, dl, mgr = self._mk_mgr()
+        j = mgr.add("https://example.com/seg.bin")
+        j.dest = os.path.join(dl, "seg.bin")
+        mgr.store.upsert_job(j)
+        with open(j.dest + ".opendl", "w", encoding="utf-8") as f:
+            json.dump({"version": 2, "total": 200, "spans": [[0, 50, 99], [100, 50, 199]]}, f)
+        state = _TuiState()
+        for expected in ("segments", "events", "overview"):
+            handle_key(mgr, "i", state)
+            self.assertEqual(state.inspector_tab, expected)
+        state.inspector_tab = "segments"
+        txt = _render_text(build_rich_renderable(mgr, state, term_width=120, term_height=32), width=120, height=32)
+        self.assertIn("Seg 1", txt)
+        self.assertIn("50.0%", txt)
+
+    def test_visual_range_selection(self):
+        _, _, mgr = self._mk_mgr()
+        for i in range(5):
+            mgr.add(f"https://example.com/vis_{i}.bin")
+        state = _TuiState()
+        handle_key(mgr, "V", state)
+        self.assertIsNotNone(state.visual_anchor)
+        handle_key(mgr, "DOWN", state)
+        handle_key(mgr, "DOWN", state)
+        self.assertEqual(len(state.marked), 3)
+        handle_key(mgr, "\x1b", state)
+        self.assertIsNone(state.visual_anchor)
+        self.assertEqual(len(state.marked), 3)  # selection is kept after leaving visual mode
+
+    def test_footer_overflow_and_mode_line(self):
+        _, _, mgr = self._mk_mgr()
+        state = _TuiState()
+        txt = _render_text(build_rich_renderable(mgr, state, term_width=80, term_height=24), width=80, height=24)
+        self.assertIn("Quit [q]", txt)
+        self.assertIn("More [:]", txt)
+        self.assertNotIn("Info [Enter]", txt)
+        self.assertIn("NORMAL", txt)
+        handle_key(mgr, "V", state)
+        txt2 = _render_text(build_rich_renderable(mgr, state, term_width=80, term_height=24), width=80, height=24)
+        self.assertIn("VISUAL", txt2)
+
+    def test_right_click_row_opens_job_menu(self):
+        _, _, mgr = self._mk_mgr()
+        mgr.add("https://example.com/ctx_a.bin")
+        mgr.add("https://example.com/ctx_b.bin")
+        state = _TuiState()
+        build_rich_renderable(mgr, state, term_width=110, term_height=30)
+        hit = next(h for h in state.hitboxes if h[3] == ("row", 0))
+        handle_key(mgr, ("MOUSE", 2, (hit[1] + hit[2]) // 2, hit[0]), state)
+        self.assertIsNotNone(state.modal)
+        self.assertEqual(state.modal.action_id, "job_menu")
+        handle_key(mgr, "2", state)  # Pause / Resume
+        self.assertIsNone(state.modal)
+        self.assertEqual(len([j for j in mgr.list() if j.status == Status.PAUSED]), 1)
+
+    def test_paste_clipboard_into_add_modal(self):
+        from unittest import mock
+        _, _, mgr = self._mk_mgr()
+        state = _TuiState()
+        handle_key(mgr, "a", state)
+        with mock.patch("opendl.tui.app._read_clipboard", return_value="https://example.com/pasted.bin"):
+            handle_key(mgr, "\x16", state)
+        self.assertEqual(state.modal.fields[0].value, "https://example.com/pasted.bin")
+        handle_key(mgr, "\r", state)
+        self.assertIsNone(state.modal)
+        self.assertEqual(len(mgr.list()), 1)
+
+    def test_speed_sparkline_samples(self):
+        from opendl.tui.app import _sparkline
+        self.assertEqual(_sparkline([]), "")
+        self.assertEqual(len(_sparkline([0, 1024, 2048])), 3)
+        _, _, mgr = self._mk_mgr()
+        state = _TuiState()
+        build_rich_renderable(mgr, state, term_width=120, term_height=30)
+        self.assertEqual(len(state.speed_samples), 1)
+        state.last_speed_sample = time.time()
+        build_rich_renderable(mgr, state, term_width=120, term_height=30)
+        self.assertEqual(len(state.speed_samples), 1)  # throttled to >= 0.4s apart
 
 
 if __name__ == "__main__":
