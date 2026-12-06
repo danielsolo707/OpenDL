@@ -1,0 +1,763 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>OpenDL — Sea Glass Control Center</title>
+<style>
+/*__OPENDL_DASHBOARD_CSS__*/
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-add" viewBox="0 0 24 24"><path d="M11 19v-6H5v-2h6V5h2v6h6v2h-6v6h-2z"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 18v-2h18v2H3zm0-5v-2h18v2H3zm0-5V6h18v2H3z"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><path d="M19.6 21l-6.3-6.3q-.75.6-1.725.95T9.5 16q-2.725 0-4.612-1.888T3 9.5q0-2.725 1.888-4.612T9.5 3q2.725 0 4.612 1.888T16 9.5q0 1.1-.35 2.075T14.7 13.3l6.3 6.3-1.4 1.4zM9.5 14q1.875 0 3.188-1.313T14 9.5q0-1.875-1.313-3.188T9.5 5q-1.875 0-3.188 1.313T5 9.5q0 1.875 1.313 3.188T9.5 14z"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 19V5l11 7-11 7z"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M14 19V5h4v14h-4zm-8 0V5h4v14H6z"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><path d="M6 6h12v12H6z"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M7 21q-.825 0-1.413-.588T5 19V6H4V4h5V3h6v1h5v2h-1v13q0 .825-.588 1.413T17 21H7zm2-4h2V8H9v9zm4 0h2V8h-2v9z"/></symbol>
+  <symbol id="i-retry" viewBox="0 0 24 24"><path d="M12 20q-3.35 0-5.675-2.325T4 12q0-3.35 2.325-5.675T12 4q1.725 0 3.3.712T18 6.75V4h2v7h-7V9h4.2q-.8-1.4-2.187-2.2T12 6Q9.5 6 7.75 7.75T6 12q0 2.5 1.75 4.25T12 18q1.925 0 3.475-1.1T17.65 14h2.1q-.7 2.65-2.85 4.325T12 20z"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M10.825 22q-.675 0-1.162-.45t-.588-1.125l-.3-2.15q-.325-.125-.775-.375t-.725-.475l-1.95.825q-.625.275-1.25.038t-.95-.813L2.05 15.6q-.325-.575-.188-1.225t.663-1.075l1.675-1.25q-.05-.25-.075-.525T4.1 11q0-.25.025-.525t.075-.525L2.525 8.7q-.525-.4-.663-1.05t.188-1.225L3.125 4.55q.325-.575.95-.813t1.25.038l1.95.825q.325-.225.725-.475t.775-.375l.3-2.15q.1-.675.588-1.137T10.825 0h2.35q.675 0 1.163.463t.587 1.137l.3 2.15q.325.125.775.375t.725.475l1.95-.825q.625-.275 1.25-.038t.95.813l1.075 1.875q.325.575.188 1.225t-.663 1.075l-1.675 1.25q.05.25.075.525t.025.525q0 .25-.025.525t-.075.525l1.675 1.25q.525.4.663 1.05t-.188 1.225l-1.075 1.875q-.325.575-.95.813t-1.25-.038l-1.95-.825q-.325.225-.725.475t-.775.375l-.3 2.15q-.1.675-.587 1.125T13.175 22h-2.35zM12 14.5q1.45 0 2.475-1.025T15.5 11q0-1.45-1.025-2.475T12 7.5q-1.45 0-2.475 1.025T8.5 11q0 1.45 1.025 2.475T12 14.5z"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><path d="M11 17h2v-6h-2v6zm1-8q.425 0 .713-.288T13 8q0-.425-.288-.713T12 7q-.425 0-.713.288T11 8q0 .425.288.713T12 9zm0 13q-2.075 0-3.9-.788t-3.175-2.137q-1.35-1.35-2.137-3.175T2 12q0-2.075.788-3.9t2.137-3.175q1.35-1.35 3.175-2.137T12 2q2.075 0 3.9.788t3.175 2.137q1.35 1.35 2.138 3.175T22 12q0 2.075-.788 3.9t-2.137 3.175q-1.35 1.35-3.175 2.138T12 22z"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6.4 19L5 17.6l5.6-5.6L5 6.4 6.4 5l5.6 5.6L17.6 5 19 6.4 13.4 12l5.6 5.6-1.4 1.4-5.6-5.6L6.4 19z"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 22q-.825 0-1.413-.588T4 20V4q0-.825.588-1.413T6 2h8l6 6v12q0 .825-.588 1.413T18 22H6zm7-13h5l-5-5v5z"/></symbol>
+  <symbol id="i-video" viewBox="0 0 24 24"><path d="M4 20q-.825 0-1.413-.588T2 18V6q0-.825.588-1.413T4 4h12q.825 0 1.413.588T18 6v4.5l4-4v11l-4-4V18q0 .825-.588 1.413T16 20H4z"/></symbol>
+  <symbol id="i-music" viewBox="0 0 24 24"><path d="M10 21q-1.65 0-2.825-1.175T6 17q0-1.65 1.175-2.825T10 13q.575 0 1.063.138t.937.412V3h6v4h-4v10q0 1.65-1.175 2.825T10 21z"/></symbol>
+  <symbol id="i-archive" viewBox="0 0 24 24"><path d="M5 21q-.825 0-1.413-.588T3 19V6.5q0-.375.125-.7t.35-.6L4.9 3.45q.275-.35.675-.55T6.45 2.7h11.1q.475 0 .875.2t.675.55l1.425 1.75q.225.275.35.6t.125.7V19q0 .825-.588 1.413T19 21H5zm.4-15h13.2l-.85-1H6.25L5.4 6zM5 8v11h14V8H5zm4 5h6v-2H9v2z"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><path d="M5 21q-.825 0-1.413-.588T3 19V5q0-.825.588-1.413T5 3h14q.825 0 1.413.588T21 5v14q0 .825-.588 1.413T19 21H5zm1-4h12l-3.75-5-3 4L9 13l-3 4z"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 18q-.825 0-1.413-.588T7 16V4q0-.825.588-1.413T9 2h9q.825 0 1.413.588T20 4v12q0 .825-.588 1.413T18 18H9zm-4 4q-.825 0-1.413-.588T3 20V6h2v14h11v2H5z"/></symbol>
+  <symbol id="i-queue" viewBox="0 0 24 24"><path d="M3 16v-2h10v2H3zm0-4v-2h14v2H3zm0-4V6h14v2H3zm14 12v-4h-4v-2h4v-4h2v4h4v2h-4v4h-2z"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><path d="M12 22q-2.075 0-3.9-.788t-3.175-2.137q-1.35-1.35-2.137-3.175T2 12q0-2.075.788-3.9t2.137-3.175q1.35-1.35 3.175-2.137T12 2q2.075 0 3.9.788t3.175 2.137q1.35 1.35 2.138 3.175T22 12q0 2.075-.788 3.9t-2.137 3.175q-1.35 1.35-3.175 2.138T12 22zm3.3-5.3l1.4-1.4-3.7-3.7V7h-2v5.4l4.3 4.3z"/></symbol>
+  <symbol id="i-bot" viewBox="0 0 24 24"><path d="M12 2a2 2 0 0 1 2 2c0 .74-.4 1.39-1 1.73V7h1a7 7 0 0 1 7 7h1a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-1v1a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-1H2a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1h1a7 7 0 0 1 7-7h1V5.73c-.6-.34-1-.99-1-1.73a2 2 0 0 1 2-2zM7.5 13a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3zm9 0a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3z"/></symbol>
+  <symbol id="i-palette" viewBox="0 0 24 24"><path d="M12 22q-2.05 0-3.875-.788t-3.187-2.15q-1.363-1.362-2.15-3.187T2 12q0-2.075.813-3.9t2.2-3.175q1.387-1.35 3.237-2.138T12.2 2q2 0 3.775.688t3.113 1.9q1.337 1.212 2.125 2.875T22 11.05q0 2.875-1.75 4.413T16 17h-1.85q-.225 0-.312.125t-.088.275q0 .3.375.863t.375 1.287q0 1.25-.688 1.85T12 22z"/></symbol>
+  <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M5 21q-.825 0-1.413-.588T3 19V5q0-.825.588-1.413T5 3h14q.825 0 1.413.588T21 5v14q0 .825-.588 1.413T19 21H5zm0-2h14v-3h-3q-.75.95-1.788 1.475T12 18q-1.175 0-2.212-.525T8 16H5v3zm7-3q.95 0 1.725-.55T14.8 14H19V5H5v9h4.2q.3.9 1.075 1.45T12 16z"/></symbol>
+  <symbol id="i-active" viewBox="0 0 24 24"><path d="M12 16l-5-5 1.4-1.45 2.6 2.6V4h2v8.15l2.6-2.6L17 11l-5 5zm-6 4q-.825 0-1.413-.588T4 18v-3h2v3h12v-3h2v3q0 .825-.588 1.413T18 20H6z"/></symbol>
+  <symbol id="i-hourglass" viewBox="0 0 24 24"><path d="M6 22v-6l4-4-4-4V2h12v6l-4 4 4 4v6H6zm2-2h8v-3.15l-4-4-4 4V20zm4-9.85l4-4V4H8v2.15l4 4z"/></symbol>
+  <symbol id="i-pause-circle" viewBox="0 0 24 24"><path d="M9 16h2V8H9v8zm4 0h2V8h-2v8zm-1 6q-2.075 0-3.9-.788t-3.175-2.137q-1.35-1.35-2.137-3.175T2 12q0-2.075.788-3.9t2.137-3.175q1.35-1.35 3.175-2.137T12 2q2.075 0 3.9.788t3.175 2.137q1.35 1.35 2.138 3.175T22 12q0 2.075-.788 3.9t-2.137 3.175q-1.35 1.35-3.175 2.138T12 22z"/></symbol>
+  <symbol id="i-check-circle" viewBox="0 0 24 24"><path d="M10.6 16.6l7.05-7.05-1.4-1.4-5.65 5.65-2.85-2.85-1.4 1.4 4.25 4.25zM12 22q-2.075 0-3.9-.788t-3.175-2.137q-1.35-1.35-2.137-3.175T2 12q0-2.075.788-3.9t2.137-3.175q1.35-1.35 3.175-2.137T12 2q2.075 0 3.9.788t3.175 2.137q1.35 1.35 2.138 3.175T22 12q0 2.075-.788 3.9t-2.137 3.175q-1.35 1.35-3.175 2.138T12 22z"/></symbol>
+  <symbol id="i-error-circle" viewBox="0 0 24 24"><path d="M12 17q.425 0 .713-.288T13 16q0-.425-.288-.713T12 15q-.425 0-.713.288T11 16q0 .425.288.713T12 17zm-1-4h2V7h-2v6zm1 9q-2.075 0-3.9-.788t-3.175-2.137q-1.35-1.35-2.137-3.175T2 12q0-2.075.788-3.9t2.137-3.175q1.35-1.35 3.175-2.137T12 2q2.075 0 3.9.788t3.175 2.137q1.35 1.35 2.138 3.175T22 12q0 2.075-.788 3.9t-2.137 3.175q-1.35 1.35-3.175 2.138T12 22z"/></symbol>
+  <symbol id="i-cancel-circle" viewBox="0 0 24 24"><path d="m8.4 17 3.6-3.6 3.6 3.6 1.4-1.4-3.6-3.6L17 8.4 15.6 7 12 10.6 8.4 7 7 8.4l3.6 3.6L7 15.6 8.4 17zm3.6 5q-2.075 0-3.9-.788t-3.175-2.137q-1.35-1.35-2.137-3.175T2 12q0-2.075.788-3.9t2.137-3.175q1.35-1.35 3.175-2.137T12 2q2.075 0 3.9.788t3.175 2.137q1.35 1.35 2.138 3.175T22 12q0 2.075-.788 3.9t-2.137 3.175q-1.35 1.35-3.175 2.138T12 22z"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 22q-3.475-.875-5.738-3.988T4 11.1V5l8-3 8 3v6.1q0 3.8-2.263 6.913T12 22zm-1.05-6.6 5.65-5.65-1.4-1.4-4.25 4.25-2.1-2.1-1.4 1.4 3.5 3.5z"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24"><path d="M7 14q-1.65 0-2.825-1.175T3 10q0-1.65 1.175-2.825T7 6q1.3 0 2.313.738T10.75 8.6L11 9h10v4h-2v2h-3v-2h-5l-.25.4q-.425 1.125-1.438 1.863T7 14zm0-2q.825 0 1.413-.588T9 10q0-.825-.588-1.413T7 8q-.825 0-1.413.588T5 10q0 .825.588 1.413T7 12z"/></symbol>
+  <symbol id="i-sweep" viewBox="0 0 24 24"><path d="M15 16h4v2h-4v-2zm0-8h7v2h-7V8zm0 4h6v2h-6v-2zM3 18c0 1.1.9 2 2 2h6c1.1 0 2-.9 2-2V8H3v10zM14 5h-3l-1-1H6L5 5H2v2h12V5z"/></symbol>
+  <symbol id="i-fullscreen" viewBox="0 0 24 24"><path d="M5 19v-5h2v3h3v2H5zm10 0v-2h3v-3h2v5h-5zM5 10V5h5v2H7v3H5zm13 0V7h-3V5h5v5h-2z"/></symbol>
+  <symbol id="i-fullscreen-exit" viewBox="0 0 24 24"><path d="M8 19v-3H5v-2h5v5H8zm6 0v-5h5v2h-3v3h-2zM5 10V8h3V5h2v5H5zm9 0V5h2v3h3v2h-5z"/></symbol>
+</svg>
+
+<div id="spotlight-veil" aria-hidden="true"></div>
+<div id="spotlight-bloom" aria-hidden="true"></div>
+
+<div class="shell">
+  <div class="mobile-scrim" id="mobileScrim"></div>
+  <!-- ═════════════ Slim Collapsible Left Sidebar ═════════════ -->
+  <aside class="glass c-surface sidebar boot-inflate" id="sidebar">
+    <div class="sb-brand" style="justify-content:space-between;gap:6px">
+      <button class="sb-logo" id="brandLogoBtn" title="Click OpenDL to collapse or expand sidebar ([)" aria-label="Toggle sidebar">
+        <div class="sb-brand-text" style="text-align:left;padding:2px 4px">
+          <div class="brand-title"><span class="wm-open">Open</span><span>DL</span></div>
+          <div class="brand-meta"><span class="status-dot warn" id="connDot"></span><span id="connTxt">Connecting…</span></div>
+        </div>
+      </button>
+      <button class="ico-btn mobile-sb-close" id="mobileSbCloseBtn" type="button" aria-label="Close sidebar"><svg class="i"><use href="#i-close"/></svg></button>
+    </div>
+
+    <button class="glass c-indigo sb-add" id="openAddBtn" title="New Download (N)">
+      <svg class="i"><use href="#i-add"/></svg>
+      <span class="sb-add-txt">New Download</span>
+      <span class="kbd mono">N</span>
+    </button>
+
+    <div class="nav-group">
+      <div class="nav-lbl">Transfers</div>
+      <button class="nav-item active" data-nav="downloads" data-filter="all" title="All Downloads">
+        <span class="nav-left"><svg class="i" style="color:var(--ind-acc)"><use href="#i-inbox"/></svg><span class="nav-txt">All Downloads</span></span>
+        <span class="nav-count mono" id="cAll">0</span>
+        <span class="nav-dot-badge mono" id="bAll">0</span>
+      </button>
+      <button class="nav-item" data-nav="downloads" data-filter="active" title="Active">
+        <span class="nav-left"><svg class="i" style="color:var(--cya-acc)"><use href="#i-active"/></svg><span class="nav-txt">Active</span></span>
+        <span class="nav-count mono" id="cActive">0</span>
+        <span class="nav-dot-badge mono" id="bAct" style="background:var(--cya-acc)">0</span>
+      </button>
+      <button class="nav-item" data-nav="downloads" data-filter="queued" title="Queued">
+        <span class="nav-left"><svg class="i" style="color:var(--amb-acc)"><use href="#i-hourglass"/></svg><span class="nav-txt">Queued</span></span>
+        <span class="nav-count mono" id="cQueued">0</span>
+      </button>
+      <button class="nav-item" data-nav="downloads" data-filter="paused" title="Paused">
+        <span class="nav-left"><svg class="i" style="color:var(--vio-acc)"><use href="#i-pause-circle"/></svg><span class="nav-txt">Paused</span></span>
+        <span class="nav-count mono" id="cPaused">0</span>
+      </button>
+      <button class="nav-item" data-nav="downloads" data-filter="completed" title="Completed">
+        <span class="nav-left"><svg class="i" style="color:var(--eme-acc)"><use href="#i-check-circle"/></svg><span class="nav-txt">Completed</span></span>
+        <span class="nav-count mono" id="cDone">0</span>
+      </button>
+      <button class="nav-item" data-nav="downloads" data-filter="failed" title="Failed">
+        <span class="nav-left"><svg class="i" style="color:var(--cor-acc)"><use href="#i-error-circle"/></svg><span class="nav-txt">Failed</span></span>
+        <span class="nav-count mono" id="cFailed">0</span>
+      </button>
+      <button class="nav-item" data-nav="downloads" data-filter="canceled" title="Canceled">
+        <span class="nav-left"><svg class="i" style="opacity:.65"><use href="#i-cancel-circle"/></svg><span class="nav-txt">Canceled</span></span>
+        <span class="nav-count mono" id="cCanceled">0</span>
+      </button>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-lbl">Automation</div>
+      <button class="nav-item" data-nav="queues" title="Queues">
+        <span class="nav-left"><svg class="i"><use href="#i-queue"/></svg><span class="nav-txt">Queues</span></span>
+        <span class="nav-count mono" id="cQueues">0</span>
+      </button>
+      <button class="nav-item" data-nav="schedules" title="Schedules">
+        <span class="nav-left"><svg class="i"><use href="#i-clock"/></svg><span class="nav-txt">Schedules</span></span>
+        <span class="nav-count mono" id="cSched">0</span>
+      </button>
+      <button class="nav-item" data-nav="events" title="MCP & Events">
+        <span class="nav-left"><svg class="i"><use href="#i-bot"/></svg><span class="nav-txt">MCP & Events</span></span>
+        <span class="nav-count mono" id="cEvents">0</span>
+      </button>
+    </div>
+
+    <div class="sb-spacer"></div>
+
+    <!-- Compact Live Speed Widget -->
+    <div class="mini-speed" id="miniSpeedCard" title="Live Speed · Click to toggle Eco Cap (12 MB/s)">
+      <div class="ms-expanded">
+        <div class="ms-top">
+          <span class="ms-val mono" id="liveSpeed">0 B/s</span>
+          <span class="ms-sub mono" id="capBadge">Unlimited</span>
+        </div>
+        <svg class="ms-spark" viewBox="0 0 220 34" preserveAspectRatio="none">
+          <defs>
+            <linearGradient id="sparkGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="var(--cya-acc)" stop-opacity="0.45"/>
+              <stop offset="100%" stop-color="var(--cya-acc)" stop-opacity="0.0"/>
+            </linearGradient>
+          </defs>
+          <path id="sparkArea" fill="url(#sparkGrad)"/>
+          <path id="sparkLine" fill="none" stroke="var(--cya-acc)" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+        <div style="display:flex;justify-content:space-between;font-size:10.5px;opacity:.58;margin-top:4px" class="mono">
+          <span id="peakLbl">Peak 0 B/s</span>
+          <span id="sessLbl">0 B</span>
+        </div>
+      </div>
+      <div class="ms-compact mono">
+        <span class="status-dot" style="width:6px;height:6px"></span>
+        <span id="compactSpd">0</span>
+      </div>
+    </div>
+
+    <div class="sb-foot">
+      <button class="sb-foot-btn" id="quickThemeBtn" title="Cycle Sea Glass theme (G)">
+        <svg class="i" style="width:15px;height:15px"><use href="#i-palette"/></svg>
+        <span class="sb-foot-txt" id="themeShort">Abyssal</span>
+      </button>
+      <button class="sb-foot-btn" data-nav="settings" id="navSettingsBtn" title="Settings & MCP (S)">
+        <svg class="i" style="width:15px;height:15px"><use href="#i-settings"/></svg>
+        <span class="sb-foot-txt">Settings</span>
+      </button>
+    </div>
+  </aside>
+
+  <!-- ═════════════ Main Focused Workspace ═════════════ -->
+  <div class="workspace">
+    <!-- Auth / Daemon Error Banner -->
+    <div class="glass c-coral err-banner" id="errBanner">
+      <div style="display:flex;align-items:center;gap:10px;min-width:0">
+        <svg class="i"><use href="#i-error-circle"/></svg>
+        <span id="errText" style="font-size:13px;font-weight:600">Cannot reach OpenDL daemon</span>
+      </div>
+      <div style="display:flex;gap:8px">
+        <button class="glass c-surface tb-btn" id="openAuthBtn" style="height:30px;padding:0 11px"><svg class="i" style="width:14px;height:14px"><use href="#i-key"/></svg>Enter Token</button>
+        <button class="glass c-surface tb-btn" id="retryConnBtn" style="height:30px;padding:0 11px"><svg class="i" style="width:14px;height:14px"><use href="#i-retry"/></svg>Retry</button>
+      </div>
+    </div>
+
+    <!-- Slim Top Header -->
+    <header class="glass c-surface top-toolbar boot-inflate">
+      <div class="tb-left">
+        <button class="mobile-menu-btn" id="mobileMenuBtn" aria-label="Toggle menu"><svg class="i"><use href="#i-menu"/></svg></button>
+        <div>
+          <div class="view-title" id="viewTitle">All Downloads</div>
+          <div class="view-sub" id="viewSub">Connecting to daemon…</div>
+        </div>
+      </div>
+
+      <div class="tb-right">
+        <div class="search-box" id="searchBox">
+          <svg class="i" style="width:15px;height:15px;opacity:.55"><use href="#i-search"/></svg>
+          <input id="filterInput" type="search" placeholder="Search downloads…">
+          <span class="kbd mono" style="opacity:.45">/</span>
+        </div>
+        <button class="glass c-surface tb-btn" id="pauseAllBtn" title="Pause all active & queued"><svg class="i"><use href="#i-pause"/></svg><span>Pause All</span></button>
+        <button class="glass c-emerald tb-btn" id="resumeAllBtn" title="Resume paused/failed"><svg class="i"><use href="#i-play"/></svg><span>Resume</span></button>
+        <button class="glass c-coral tb-btn" id="cancelAllBtn" title="Cancel all active/queued/paused"><svg class="i"><use href="#i-stop"/></svg><span>Cancel All</span></button>
+        <button class="glass c-surface tb-btn" id="purgeDoneBtn" title="Clear finished downloads"><svg class="i"><use href="#i-sweep"/></svg><span>Purge</span></button>
+        <button class="glass c-surface tb-btn" id="fullscreenBtn" title="Toggle Fullscreen (F)" aria-label="Toggle fullscreen"><svg class="i"><use id="fsIco" href="#i-fullscreen"/></svg></button>
+      </div>
+    </header>
+
+    <!-- Primary Content Surface -->
+    <main class="glass c-surface content-surface boot-inflate">
+      <!-- VIEW 1: Downloads -->
+      <section class="view active" id="view-downloads">
+        <div class="dl-scroll">
+          <table class="dl-table">
+            <thead>
+              <tr>
+                <th>FILE</th>
+                <th>STATUS</th>
+                <th>PROGRESS</th>
+                <th>SPEED</th>
+                <th>SIZE</th>
+                <th>ETA</th>
+                <th>ACTIONS</th>
+              </tr>
+            </thead>
+            <tbody id="dlBody"></tbody>
+          </table>
+        </div>
+        <div class="empty-state" id="dlEmpty" style="display:none">
+          <div id="dlEmptyMsg">No downloads yet.</div>
+          <button class="glass c-indigo tb-btn" id="emptyAddBtn"><svg class="i"><use href="#i-add"/></svg>Add Download</button>
+        </div>
+      </section>
+
+      <!-- VIEW 2: Queues -->
+      <section class="view" id="view-queues">
+        <div class="pad-view">
+          <div class="sec-head">
+            <div><h3>Download Queues</h3><div class="sec-desc">Isolate concurrency, priority, directories, and bandwidth caps per pool.</div></div>
+            <button class="glass c-indigo tb-btn" id="addQueueBtn"><svg class="i"><use href="#i-add"/></svg>New Queue</button>
+          </div>
+          <div class="card-grid" id="queueGrid"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: Schedules -->
+      <section class="view" id="view-schedules">
+        <div class="pad-view">
+          <div class="sec-head">
+            <div><h3>Automated Schedules</h3><div class="sec-desc">Trigger timed downloads or resume queues at specific times or intervals.</div></div>
+            <button class="glass c-indigo tb-btn" id="addSchedBtn"><svg class="i"><use href="#i-add"/></svg>New Schedule</button>
+          </div>
+          <div class="card-grid" id="schedGrid"></div>
+          <div class="empty-state" id="schedEmpty" style="display:none">
+            <div>No schedules configured yet.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: MCP & Events -->
+      <section class="view" id="view-events">
+        <div class="pad-view">
+          <div class="sec-head">
+            <div><h3>Event Stream & MCP Audit</h3><div class="sec-desc">Real-time SQLite event log of downloads, schedules, hooks, and agent actions.</div></div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+              <div class="seg-filter" id="evFilterGroup">
+                <button class="seg-fbtn active" data-evf="all">All</button>
+                <button class="seg-fbtn" data-evf="job">Jobs</button>
+                <button class="seg-fbtn" data-evf="schedule">Schedules</button>
+                <button class="seg-fbtn" data-evf="error">Errors</button>
+              </div>
+              <button class="glass c-surface tb-btn" id="refreshEvBtn"><svg class="i"><use href="#i-retry"/></svg>Refresh</button>
+              <button class="glass c-cyan tb-btn" id="exportEvBtn"><svg class="i"><use href="#i-copy"/></svg>Copy JSON</button>
+            </div>
+          </div>
+          <div class="event-list" id="eventList"></div>
+          <div class="empty-state" id="evEmpty" style="display:none">
+            <div>No matching events recorded yet.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: Dedicated Settings -->
+      <section class="view" id="view-settings">
+        <div class="pad-view">
+          <div class="sec-head">
+            <div><h3>Settings & Preferences</h3><div class="sec-desc">Customize Sea Glass appearance, engine configuration, domain rules, and MCP bridge.</div></div>
+          </div>
+
+          <div class="settings-grid">
+            <!-- Appearance & Themes -->
+            <div class="set-box">
+              <h4><svg class="i"><use href="#i-palette"/></svg>Sea Glass Themes</h4>
+              <div class="theme-grid" id="themeGrid"></div>
+              <div class="set-row">
+                <div><div class="set-row-lbl">Lunar Pointer Spotlight</div><div class="set-row-sub">Aimable radial beam that illuminates nearby glass</div></div>
+                <button class="switch" id="swSpotlight" aria-label="Toggle spotlight"></button>
+              </div>
+              <div class="set-row">
+                <div><div class="set-row-lbl">Tactile Glass Audio</div><div class="set-row-sub">Synthesized harmonic glass clicks and chimes</div></div>
+                <button class="switch on" id="swAudio" aria-label="Toggle glass audio"></button>
+              </div>
+            </div>
+
+            <!-- Download Engine -->
+            <div class="set-box">
+              <h4><svg class="i"><use href="#i-settings"/></svg>Download Engine</h4>
+              <div class="set-row">
+                <div><div class="set-row-lbl">Max Concurrent Downloads</div><div class="set-row-sub">Parallel active transfers across queues</div></div>
+                <div class="stepper-inline">
+                  <button class="step-btn" id="concDec" aria-label="Decrease concurrency">−</button>
+                  <span class="mono" id="concVal" style="min-width:24px;text-align:center;font-weight:700">-</span>
+                  <button class="step-btn" id="concInc" aria-label="Increase concurrency">+</button>
+                </div>
+              </div>
+              <div class="set-row">
+                <div><div class="set-row-lbl">Default Connections</div><div class="set-row-sub">Multi-segment streams per HTTP download</div></div>
+                <div class="stepper-inline">
+                  <button class="step-btn" id="defConnDec" aria-label="Decrease default connections">−</button>
+                  <span class="mono" id="defConnVal" style="min-width:24px;text-align:center;font-weight:700">4</span>
+                  <button class="step-btn" id="defConnInc" aria-label="Increase default connections">+</button>
+                </div>
+              </div>
+              <div class="set-row">
+                <div><div class="set-row-lbl">Default Backend</div><div class="set-row-sub" id="backendAvailSub">Probing engines…</div></div>
+                <div class="field" style="width:146px">
+                  <select id="defBackendSel">
+                    <option value="auto">auto</option>
+                    <option value="http">http (native)</option>
+                    <option value="aria2">aria2</option>
+                    <option value="ytdlp">yt-dlp</option>
+                    <option value="qbittorrent">qbittorrent</option>
+                  </select>
+                </div>
+              </div>
+              <div class="set-row">
+                <div><div class="set-row-lbl">Global Bandwidth Cap</div><div class="set-row-sub">Throttle total speed across all queues</div></div>
+                <div class="field" style="width:146px">
+                  <select id="globalCapSel">
+                    <option value="0">Unlimited</option>
+                    <option value="5242880">5 MB/s</option>
+                    <option value="12582912">12 MB/s (Eco)</option>
+                    <option value="26214400">25 MB/s</option>
+                    <option value="52428800">50 MB/s</option>
+                    <option value="104857600">100 MB/s</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field">
+                <label for="defDirInput">Default Save Directory</label>
+                <div style="display:flex;gap:8px">
+                  <input id="defDirInput" class="mono" type="text" placeholder="~/Downloads" style="flex:1;min-width:0">
+                  <button class="glass c-indigo tb-btn" id="saveDirBtn" style="height:36px">Save</button>
+                </div>
+              </div>
+              <div class="set-row">
+                <div><div class="set-row-lbl">Auto-Categorize Downloads</div><div class="set-row-sub">Sort into Video, Archive, Program, Document…</div></div>
+                <button class="switch on" id="swAutoCat" aria-label="Toggle auto categorize"></button>
+              </div>
+              <div class="set-row">
+                <div><div class="set-row-lbl">Duplicate URL Policy</div><div class="set-row-sub">Smart FDM-style resume/skip or rename/overwrite</div></div>
+                <div class="field" style="width:158px">
+                  <select id="dupPolicySel">
+                    <option value="smart">smart (FDM)</option>
+                    <option value="resume">resume existing</option>
+                    <option value="skip">skip duplicate</option>
+                    <option value="rename">rename file</option>
+                    <option value="overwrite">overwrite</option>
+                    <option value="error">reject error</option>
+                  </select>
+                </div>
+              </div>
+              <div class="set-row">
+                <div><div class="set-row-lbl">Proxy Mode</div><div class="set-row-sub">System SOCKS5/HTTP, direct, or custom proxy</div></div>
+                <div class="field" style="width:158px">
+                  <select id="proxyModeSel">
+                    <option value="system">system</option>
+                    <option value="direct">direct (no proxy)</option>
+                    <option value="custom">custom URL</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field" id="proxyUrlRow">
+                <label for="proxyUrlInput">Custom Proxy URL</label>
+                <div style="display:flex;gap:8px">
+                  <input id="proxyUrlInput" class="mono" type="text" placeholder="socks5://127.0.0.1:20315 or http://..." style="flex:1;min-width:0">
+                  <button class="glass c-cyan tb-btn" id="saveProxyBtn" type="button" style="height:36px">Apply</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Per-Domain Rate Limits & Auth -->
+            <div class="set-box" style="grid-column:1 / -1">
+              <h4><svg class="i"><use href="#i-shield"/></svg>Domain Rules (Rate Limits & Credentials)</h4>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px">
+                <div>
+                  <div class="set-row-lbl" style="margin-bottom:8px">Active Domain Limits & Auth</div>
+                  <div class="domain-list" id="domainRulesList">
+                    <div style="font-size:12px;opacity:.55">No domain rules set.</div>
+                  </div>
+                </div>
+                <form id="domainRuleForm" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;align-content:start">
+                  <div class="field"><label for="domHost">Domain</label><input id="domHost" class="mono" placeholder="cdn.example.com" required></div>
+                  <div class="field"><label for="domRate">Rate Limit (KB/s, 0=none)</label><input id="domRate" class="mono" type="number" min="0" placeholder="0"></div>
+                  <div class="field"><label for="domUser">Username (optional)</label><input id="domUser" placeholder="user"></div>
+                  <div class="field"><label for="domPass">Password (optional)</label><input id="domPass" type="password" placeholder="••••••"></div>
+                  <div class="field" style="grid-column:1 / -1"><label for="domCookie">Cookie Header (optional)</label><input id="domCookie" class="mono" placeholder="session=abc123"></div>
+                  <div style="grid-column:1 / -1;display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:2px">
+                    <label style="display:inline-flex;align-items:center;gap:7px;font-size:12px;opacity:.8;cursor:pointer">
+                      <input type="checkbox" id="domInsecure"> Allow self-signed TLS
+                    </label>
+                    <button type="submit" class="glass c-cyan tb-btn" style="height:34px">Apply Rule</button>
+                  </div>
+                </form>
+              </div>
+            </div>
+
+            <!-- MCP & API Bridge -->
+            <div class="set-box" style="grid-column:1 / -1">
+              <h4><svg class="i"><use href="#i-bot"/></svg>Daemon Auth & MCP Agent Bridge</h4>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px">
+                <div style="display:flex;flex-direction:column;gap:12px">
+                  <div class="field">
+                    <label for="tokenInput">Bearer Auth Token</label>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap">
+                      <input class="mono" id="tokenInput" type="password" placeholder="Paste token from opendl.token" style="flex:1;min-width:160px">
+                      <button class="glass c-surface tb-btn" id="toggleTokVisBtn" type="button">Show</button>
+                      <button class="glass c-indigo tb-btn" id="applyTokenBtn" type="button">Apply</button>
+                      <button class="glass c-cyan tb-btn" id="copyTokenBtn" type="button"><svg class="i"><use href="#i-copy"/></svg>Copy</button>
+                      <button class="glass c-coral tb-btn" id="rotateTokenBtn" type="button" title="Generate and save a new daemon token">Rotate</button>
+                    </div>
+                  </div>
+                  <div class="set-row">
+                    <div><div class="set-row-lbl">Live Telemetry Polling</div><div class="set-row-sub">Pause or resume live browser updates</div></div>
+                    <button class="switch on" id="swConn" aria-label="Toggle live polling"></button>
+                  </div>
+                  <div class="set-row">
+                    <div><div class="set-row-lbl">Daemon Control</div><div class="set-row-sub mono" id="daemonMetaLbl">v- · db: -</div></div>
+                    <button class="glass c-coral tb-btn" id="stopDaemonBtn" style="height:32px;padding:0 12px">Stop Daemon</button>
+                  </div>
+                </div>
+                <div>
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;flex-wrap:wrap">
+                    <span style="font-size:11px;font-weight:700;letter-spacing:.08em;opacity:.62">CLAUDE / CURSOR / OPENCODE MCP CONFIG</span>
+                    <div style="display:flex;gap:6px;align-items:center">
+                      <div class="seg-filter" id="mcpModeGroup">
+                        <button class="seg-fbtn active" data-mcpmode="stdio" type="button">stdio</button>
+                        <button class="seg-fbtn" data-mcpmode="http" type="button">http</button>
+                      </div>
+                      <button class="glass c-indigo tb-btn" style="height:28px;font-size:11.5px;padding:0 10px" id="copyMcpBtn" type="button">Copy JSON</button>
+                    </div>
+                  </div>
+                  <pre class="code-box mono" id="mcpSnippet"></pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<!-- ═════════════ Modal: Add Download (Single + Batch + Advanced) ═════════════ -->
+<div class="modal-wrap" id="addModal">
+  <div class="glass c-surface modal">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+      <div>
+        <div style="font-size:11px;font-weight:700;letter-spacing:.1em;opacity:.56">NEW TRANSFER</div>
+        <h3 style="font-size:18px;font-weight:700;margin-top:2px">Add Download</h3>
+      </div>
+      <button class="ico-btn" data-close="addModal" aria-label="Close"><svg class="i"><use href="#i-close"/></svg></button>
+    </div>
+
+    <div class="seg-tabs">
+      <button class="seg-tab active" data-addmode="single" type="button">Single URL / Magnet</button>
+      <button class="seg-tab" data-addmode="batch" type="button">Batch List</button>
+    </div>
+
+    <div id="addSinglePane">
+      <div class="field" style="margin-bottom:12px">
+        <label for="urlInput">Download URL or Magnet Link</label>
+        <input id="urlInput" class="mono" type="text" placeholder="https://releases.example.org/model-q4.gguf">
+      </div>
+    </div>
+
+    <div id="addBatchPane" style="display:none">
+      <div class="field" style="margin-bottom:12px">
+        <label for="batchArea">Multiple Links (one per line)</label>
+        <textarea id="batchArea" rows="4" class="mono" placeholder="https://cdn.example.org/dataset-part1.tar.zst&#10;https://cdn.example.org/dataset-part2.tar.zst"></textarea>
+      </div>
+    </div>
+
+    <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:10px">
+      <div class="field">
+        <label for="optDir">Save Directory</label>
+        <input id="optDir" class="mono" type="text" placeholder="Default download dir">
+      </div>
+      <div class="field">
+        <label for="optQueue">Queue</label>
+        <select id="optQueue"><option value="default">default</option></select>
+      </div>
+      <div class="field">
+        <label for="optSegs">Parallel Connections</label>
+        <input id="optSegs" class="mono" type="number" min="1" max="32" value="4">
+      </div>
+      <div class="field">
+        <label for="optLimit">Per-File Speed Cap</label>
+        <select id="optLimit">
+          <option value="0" selected>Unlimited</option>
+          <option value="524288">512 KB/s</option>
+          <option value="2097152">2 MB/s</option>
+          <option value="5242880">5 MB/s</option>
+          <option value="15728640">15 MB/s</option>
+          <option value="52428800">50 MB/s</option>
+        </select>
+      </div>
+    </div>
+
+    <button class="adv-toggle" id="toggleAddAdvBtn" type="button">▸ Advanced Options (backend, checksum, priority, extract…)</button>
+    <div class="adv-pane" id="addAdvPane">
+      <div class="field">
+        <label for="optFilename">Custom Filename</label>
+        <input id="optFilename" class="mono" type="text" placeholder="Auto-detect">
+      </div>
+      <div class="field">
+        <label for="optBackend">Backend</label>
+        <select id="optBackend">
+          <option value="">auto</option>
+          <option value="http">http</option>
+          <option value="aria2">aria2</option>
+          <option value="ytdlp">ytdlp</option>
+          <option value="qbittorrent">qbittorrent</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="optPriority">Priority</label>
+        <input id="optPriority" class="mono" type="number" value="0">
+      </div>
+      <div class="field">
+        <label for="optOnDup">On Duplicate URL</label>
+        <select id="optOnDup">
+          <option value="policy">policy (global default)</option>
+          <option value="smart">smart (FDM resume/skip)</option>
+          <option value="resume">resume existing</option>
+          <option value="skip">skip existing</option>
+          <option value="rename">rename copy</option>
+          <option value="overwrite">overwrite</option>
+          <option value="error">reject error</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="optCategory">Category</label>
+        <input id="optCategory" placeholder="Auto-categorize">
+      </div>
+      <div class="field">
+        <label for="optChecksum">Checksum</label>
+        <input id="optChecksum" class="mono" placeholder="Expected hash (optional)">
+      </div>
+      <div class="field">
+        <label for="optCsumType">Checksum Algorithm</label>
+        <select id="optCsumType">
+          <option value="sha256">sha256</option>
+          <option value="sha1">sha1</option>
+          <option value="md5">md5</option>
+          <option value="sha512">sha512</option>
+        </select>
+      </div>
+      <div class="field" style="grid-column:1 / -1">
+        <label for="optMirrors">Mirrors (comma-separated URLs)</label>
+        <input id="optMirrors" class="mono" placeholder="https://mirror1.example/file, https://mirror2.example/file">
+      </div>
+      <div class="field" style="grid-column:1 / -1">
+        <label for="optWebhook">Completion Webhook URL</label>
+        <input id="optWebhook" class="mono" placeholder="https://hooks.example.org/opendl">
+      </div>
+      <label style="grid-column:1 / -1;display:inline-flex;align-items:center;gap:8px;font-size:12.5px;opacity:.85;cursor:pointer">
+        <input type="checkbox" id="optExtract"> Auto-extract archive after completion
+      </label>
+    </div>
+
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button class="glass c-surface tb-btn" data-close="addModal" type="button">Cancel</button>
+      <button class="glass c-indigo tb-btn" id="confirmAddBtn" type="button"><svg class="i"><use href="#i-add"/></svg>Start Download</button>
+    </div>
+  </div>
+</div>
+
+<!-- ═════════════ Modal: Queue Editor ═════════════ -->
+<div class="modal-wrap" id="queueModal">
+  <div class="glass c-surface modal">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+      <div>
+        <div style="font-size:11px;font-weight:700;letter-spacing:.1em;opacity:.56">QUEUE POOL</div>
+        <h3 style="font-size:18px;font-weight:700;margin-top:2px" id="qModalTitle">New Queue</h3>
+      </div>
+      <button class="ico-btn" data-close="queueModal" aria-label="Close"><svg class="i"><use href="#i-close"/></svg></button>
+    </div>
+    <form id="qForm" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px">
+      <div class="field"><label for="qName">Queue Name</label><input id="qName" class="mono" required placeholder="nightly"></div>
+      <div class="field"><label for="qConc">Concurrency</label><input id="qConc" class="mono" type="number" min="1" max="32" value="4"></div>
+      <div class="field"><label for="qPriority">Priority</label><input id="qPriority" class="mono" type="number" value="0"></div>
+      <div class="field"><label for="qLimitKB">Speed Limit (KB/s, 0=none)</label><input id="qLimitKB" class="mono" type="number" min="0" value="0"></div>
+      <div class="field" style="grid-column:1 / -1"><label for="qDir">Default Directory (optional)</label><input id="qDir" class="mono" placeholder="Leave blank for global dir"></div>
+      <div class="field"><label for="qOnSuccess">On Success Hook (cmd)</label><input id="qOnSuccess" class="mono" placeholder="Optional shell command"></div>
+      <div class="field"><label for="qOnStop">On Stop Hook (cmd)</label><input id="qOnStop" class="mono" placeholder="Optional shell command"></div>
+      <div style="grid-column:1 / -1;display:flex;justify-content:flex-end;gap:8px;margin-top:8px">
+        <button class="glass c-surface tb-btn" data-close="queueModal" type="button">Cancel</button>
+        <button class="glass c-indigo tb-btn" type="submit">Save Queue</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ═════════════ Modal: Schedule Creator ═════════════ -->
+<div class="modal-wrap" id="schedModal">
+  <div class="glass c-surface modal">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+      <div>
+        <div style="font-size:11px;font-weight:700;letter-spacing:.1em;opacity:.56">AUTOMATION</div>
+        <h3 style="font-size:18px;font-weight:700;margin-top:2px">New Schedule</h3>
+      </div>
+      <button class="ico-btn" data-close="schedModal" aria-label="Close"><svg class="i"><use href="#i-close"/></svg></button>
+    </div>
+    <form id="sForm" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px">
+      <div class="field">
+        <label for="sKind">Kind</label>
+        <select id="sKind">
+          <option value="daily">daily</option>
+          <option value="at">at (one-shot)</option>
+          <option value="weekly">weekly</option>
+          <option value="interval">interval</option>
+        </select>
+      </div>
+      <div class="field" id="sAtField"><label for="sAt">Time / ISO Timestamp</label><input id="sAt" class="mono" placeholder="02:00 or 2026-12-01T02:00"></div>
+      <div class="field" id="sIntField" style="display:none"><label for="sInt">Interval (seconds)</label><input id="sInt" class="mono" type="number" min="5" value="3600"></div>
+      <div class="field" id="sDaysField" style="grid-column:1 / -1;display:none">
+        <label>Days of Week</label>
+        <div class="day-pills" id="sDayPills">
+          <button type="button" class="day-pill" data-day="0">Mon</button>
+          <button type="button" class="day-pill" data-day="1">Tue</button>
+          <button type="button" class="day-pill" data-day="2">Wed</button>
+          <button type="button" class="day-pill" data-day="3">Thu</button>
+          <button type="button" class="day-pill" data-day="4">Fri</button>
+          <button type="button" class="day-pill" data-day="5">Sat</button>
+          <button type="button" class="day-pill" data-day="6">Sun</button>
+        </div>
+      </div>
+      <div class="field"><label for="sTarget">Target Queue or Job ID</label><input id="sTarget" class="mono" value="default"></div>
+      <div class="field"><label for="sQueue">Queue (for new URL)</label><select id="sQueue"><option value="default">default</option></select></div>
+      <div class="field"><label for="sStart">Window Start (HH:MM)</label><input id="sStart" class="mono" placeholder="Optional"></div>
+      <div class="field"><label for="sStop">Window Stop (HH:MM)</label><input id="sStop" class="mono" placeholder="Optional"></div>
+      <div class="field"><label for="sTz">Timezone</label><input id="sTz" class="mono" value="local" placeholder="local or UTC"></div>
+      <div class="field" style="grid-column:1 / -1"><label for="sUrl">Download URL (leave blank to resume paused jobs in target)</label><input id="sUrl" class="mono" placeholder="https://example.com/nightly-dump.tar.gz"></div>
+      <div style="grid-column:1 / -1;display:flex;justify-content:flex-end;gap:8px;margin-top:8px">
+        <button class="glass c-surface tb-btn" data-close="schedModal" type="button">Cancel</button>
+        <button class="glass c-indigo tb-btn" type="submit">Add Schedule</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ═════════════ Modal: Daemon Token Auth ═════════════ -->
+<div class="modal-wrap" id="authModal">
+  <div class="glass c-surface modal" style="width:min(460px,100%)">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+      <div>
+        <div style="font-size:11px;font-weight:700;letter-spacing:.1em;opacity:.56">AUTHENTICATION</div>
+        <h3 style="font-size:18px;font-weight:700;margin-top:2px">Daemon Bearer Token</h3>
+      </div>
+      <button class="ico-btn" data-close="authModal" aria-label="Close"><svg class="i"><use href="#i-close"/></svg></button>
+    </div>
+    <p style="font-size:13px;opacity:.75;margin-bottom:14px;line-height:1.5">
+      Paste the bearer token from your <code class="mono">opendl.token</code> file or <code class="mono">opendl token</code> CLI output.
+    </p>
+    <form id="tokenForm" style="display:flex;flex-direction:column;gap:12px">
+      <div class="field">
+        <label for="authTokenInput">Bearer Token</label>
+        <input id="authTokenInput" class="mono" type="password" placeholder="Paste token…" autocomplete="off">
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button class="glass c-surface tb-btn" data-close="authModal" type="button">Cancel</button>
+        <button class="glass c-indigo tb-btn" type="submit">Save & Connect</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ═════════════ Modal: Confirm Action (Remove / Cancel All / Purge / Stop) ═════════════ -->
+<div class="modal-wrap" id="confirmModal">
+  <div class="glass c-surface modal" style="width:min(440px,100%)">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <h3 style="font-size:17px;font-weight:700" id="confirmTitle">Confirm Action</h3>
+      <button class="ico-btn" data-close="confirmModal" aria-label="Close"><svg class="i"><use href="#i-close"/></svg></button>
+    </div>
+    <p id="confirmMsg" style="font-size:13.5px;opacity:.8;line-height:1.5;margin-bottom:14px"></p>
+    <label id="confirmCheckWrap" style="display:none;align-items:center;gap:8px;font-size:13px;margin-bottom:16px;cursor:pointer;padding:10px 12px;border-radius:12px;background:var(--inset-bg, rgba(4,7,16,.42));border:1px solid var(--border-sub, rgba(255,255,255,.08))">
+      <input type="checkbox" id="confirmCheck">
+      <span id="confirmCheckLbl">Also delete downloaded file from disk</span>
+    </label>
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button class="glass c-surface tb-btn" data-close="confirmModal" type="button">Cancel</button>
+      <button class="glass c-coral tb-btn" id="confirmOkBtn" type="button">Confirm</button>
+    </div>
+  </div>
+</div>
+
+<!-- ═════════════ Slide-Over Transfer Inspector ═════════════ -->
+<div class="drawer-backdrop" id="drawerBg"></div>
+<aside class="glass c-surface drawer" id="drawer" aria-hidden="true">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px">
+    <div style="min-width:0">
+      <div style="font-size:11px;font-weight:700;letter-spacing:.1em;opacity:.56">TRANSFER INSPECTOR</div>
+      <div id="drTitle" style="font-size:16px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px">—</div>
+    </div>
+    <button class="ico-btn" id="drClose" aria-label="Close inspector"><svg class="i"><use href="#i-close"/></svg></button>
+  </div>
+
+  <div style="font-size:11.5px;font-weight:700;opacity:.65;display:flex;justify-content:space-between">
+    <span>PARALLEL SEGMENT MAP</span>
+    <span class="mono" id="drSegLbl">-</span>
+  </div>
+  <div class="chunk-grid" id="drChunks"></div>
+
+  <div class="kv-list" id="drMeta"></div>
+
+  <div id="drChecksumBox" class="dr-panel" style="display:none;font-size:12px"></div>
+
+  <!-- Speed Limit + Edit Job Panel -->
+  <div class="dr-panel">
+    <div style="font-size:11px;font-weight:700;letter-spacing:.08em;opacity:.6;margin-bottom:8px">TRANSFER CONTROLS</div>
+    <div style="display:grid;grid-template-columns:1fr auto;gap:8px;align-items:end;margin-bottom:10px">
+      <div class="field">
+        <label for="drLimitKB">Speed Limit (KB/s, 0=unlimited)</label>
+        <input id="drLimitKB" class="mono" type="number" min="0" placeholder="0">
+      </div>
+      <button class="glass c-cyan tb-btn" id="drApplyLimitBtn" style="height:36px" type="button">Set Cap</button>
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 80px;gap:8px;margin-bottom:8px">
+      <div class="field">
+        <label for="drEditQueue">Queue</label>
+        <select id="drEditQueue"></select>
+      </div>
+      <div class="field">
+        <label for="drEditPrio">Priority</label>
+        <input id="drEditPrio" class="mono" type="number" value="0">
+      </div>
+    </div>
+    <div style="display:flex;justify-content:flex-end">
+      <button class="glass c-surface tb-btn" id="drSaveEditBtn" style="height:32px;font-size:12px" type="button">Save Queue / Priority</button>
+    </div>
+  </div>
+
+  <div style="display:flex;gap:8px;margin-top:16px;flex-wrap:wrap">
+    <button class="glass c-indigo tb-btn" id="drToggleBtn" type="button">Pause</button>
+    <button class="glass c-cyan tb-btn" id="drRetryBtn" type="button" style="display:none"><svg class="i"><use href="#i-retry"/></svg>Retry</button>
+    <button class="glass c-emerald tb-btn" id="drVerifyBtn" type="button" style="display:none"><svg class="i"><use href="#i-shield"/></svg>Verify Hash</button>
+    <button class="glass c-surface tb-btn" id="drCopyBtn" type="button"><svg class="i"><use href="#i-copy"/></svg>Copy URL</button>
+    <button class="glass c-coral tb-btn" id="drCancelBtn" type="button" style="display:none"><svg class="i"><use href="#i-stop"/></svg>Cancel</button>
+    <button class="glass c-coral tb-btn" id="drDelBtn" type="button"><svg class="i"><use href="#i-trash"/></svg>Remove</button>
+  </div>
+</aside>
+
+<div class="glass c-surface toast" id="toast" role="status"><span id="tMsg"></span><button id="tAct" type="button"></button></div>
+
+<script>
+/*__OPENDL_DASHBOARD_JS__*/
+</script>
+</body>
+</html>

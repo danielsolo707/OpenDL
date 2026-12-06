@@ -315,21 +315,23 @@ def _make_handler(mgr: DownloadManager, token: str):
             self.send_header("X-Frame-Options", "SAMEORIGIN")
             self.send_header("Referrer-Policy", "no-referrer")
 
-        def _send_bytes(self, body: bytes, content_type: str, code: int = 200, cache_control: str = "no-store"):
+        def _send_bytes(self, body: bytes, content_type: str, code: int = 200, cache_control: str = "no-store", csp: str | None = None):
             try:
                 self.send_response(code)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Cache-Control", cache_control)
                 self.send_header("Content-Length", str(len(body)))
                 self._security_headers()
+                if csp:
+                    self.send_header("Content-Security-Policy", csp)
                 self.end_headers()
                 if body:
                     self.wfile.write(body)
             except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError, OSError):
                 self.close_connection = True
 
-        def _send_html(self, html: str, code=200):
-            self._send_bytes(html.encode("utf-8"), "text/html; charset=utf-8", code=code, cache_control="no-store")
+        def _send_html(self, html: str, code=200, csp: str | None = None):
+            self._send_bytes(html.encode("utf-8"), "text/html; charset=utf-8", code=code, cache_control="no-store", csp=csp)
 
         def _send(self, obj, code=200):
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -361,8 +363,16 @@ def _make_handler(mgr: DownloadManager, token: str):
                 self._send_bytes(_FAVICON_SVG, "image/svg+xml", code=200, cache_control="public, max-age=86400")
                 return
             if path in ("/", "/dashboard"):
-                from .dashboard import DASHBOARD_HTML
-                self._send_html(DASHBOARD_HTML)
+                from .dashboard import render_dashboard
+                nonce = secrets.token_urlsafe(16)
+                csp = (
+                    "default-src 'self'; "
+                    f"script-src 'nonce-{nonce}'; "
+                    "style-src 'self' 'unsafe-inline'; "
+                    "img-src 'self' data:; connect-src 'self'; "
+                    "base-uri 'none'; form-action 'self'; frame-ancestors 'self'"
+                )
+                self._send_html(render_dashboard(nonce), csp=csp)
                 return
             if not self._auth_ok():
                 self._send({"ok": False, "error": "unauthorized"}, 401)

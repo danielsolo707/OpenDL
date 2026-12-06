@@ -55,8 +55,12 @@ class TestWebDashboardAndDaemon(unittest.TestCase):
                 self.assertIn("qsTok || localStorage.getItem('opendl_token')", html)
                 self.assertIn("concVal", html)
                 self.assertNotIn('onclick="op(', html)
+                csp = r.headers.get("Content-Security-Policy", "")
+                self.assertIn("script-src 'nonce-", csp)
+                self.assertIn('nonce="', html)
         self.assertIn("--spring-pop:", DASHBOARD_HTML)
         self.assertIn("Sea Glass Light", DASHBOARD_HTML)
+        self.assertNotIn("__OPENDL_DASHBOARD_", DASHBOARD_HTML)
 
     def test_job_segments_endpoint_reads_part_progress(self):
         dest = os.path.join(self.dl, "big.bin")

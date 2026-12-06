@@ -49,3 +49,4 @@ packages = [
 
 [tool.setuptools.package-data]
 opendl = ["py.typed"]
+"opendl.web" = ["static/*.html", "static/*.css", "static/*.js"]
