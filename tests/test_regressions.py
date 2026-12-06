@@ -283,6 +283,38 @@ class TestManagerRegressions(_Temp):
         finally:
             m2.store.close()
 
+    def test_wait_unknown_id_returns_false(self):
+        mgr = self._mgr()
+        started = time.time()
+        self.assertFalse(mgr.wait(["does-not-exist"], timeout=5))
+        self.assertLess(time.time() - started, 2.0)
+
+    def test_set_limit_does_not_resurrect_canceled_job(self):
+        mgr = self._mgr()
+        job = Job(url="http://example.invalid/x", dest=os.path.join(self.tmp, "dl", "x.bin"),
+                  status=Status.ACTIVE)
+        mgr.store.upsert_job(job)
+        mgr.store.set_job_status(job.id, Status.CANCELED, error="canceled")
+        self.assertTrue(mgr.set_limit(job.id, 1234))
+        cur = mgr.get(job.id)
+        self.assertEqual(cur.status, Status.CANCELED)
+        self.assertEqual(cur.speed_limit, 1234)
+
+    def test_refresh_only_requeues_terminal_jobs(self):
+        mgr = self._mgr()
+        active = Job(url="http://example.invalid/a", dest=os.path.join(self.tmp, "dl", "a.bin"),
+                     status=Status.ACTIVE)
+        paused = Job(url="http://example.invalid/b", dest=os.path.join(self.tmp, "dl", "b.bin"),
+                     status=Status.PAUSED, error="boom")
+        for j in (active, paused):
+            mgr.store.upsert_job(j)
+        self.assertTrue(mgr.refresh(active.id))
+        self.assertEqual(mgr.get(active.id).status, Status.ACTIVE)
+        self.assertTrue(mgr.refresh(paused.id))
+        cur = mgr.get(paused.id)
+        self.assertEqual(cur.status, Status.QUEUED)
+        self.assertIsNone(cur.error)
+
     def test_engine_return_path_is_used(self):
         class FakeEngine:
             name = "fake"
@@ -1775,6 +1807,24 @@ class TestEngineOverhaulAndNetworkRegressions(_Temp):
             rc = cli_main(["--db", db_shared, "-o", dl1, "web", "--port", "0"])
         self.assertEqual(rc, 0)
         self.assertEqual(called, [True])
+
+
+class TestFsUtil(unittest.TestCase):
+    def test_secure_file_permissions(self):
+        from opendl.core.fsutil import secure_file_permissions
+        fd, path = tempfile.mkstemp(prefix="opendl-sec-")
+        os.close(fd)
+        try:
+            secure_file_permissions(path)
+            self.assertTrue(os.path.isfile(path))
+            if os.name != "nt":
+                import stat
+                self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

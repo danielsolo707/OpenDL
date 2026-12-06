@@ -16,6 +16,7 @@ from .. import __version__
 from ..core import DownloadManager, aria2c_available, ytdlp_available
 from ..core.model import Queue, Schedule, Status
 from ..core.net import urlopen_safe
+from ..core.fsutil import secure_file_permissions
 
 _TOKEN_FILE = "opendl.token"
 MAX_BODY = 1024 * 1024  # 1 MiB is plenty for JSON commands
@@ -192,10 +193,7 @@ def ensure_token(mgr: DownloadManager, token: str | None = None) -> str:
     if token:
         with open(path, "w", encoding="utf-8") as f:
             f.write(token)
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
+        secure_file_permissions(path)
         return token
     existing = read_token(mgr)
     if existing:
@@ -203,10 +201,7 @@ def ensure_token(mgr: DownloadManager, token: str | None = None) -> str:
     token = secrets.token_hex(18)
     with open(path, "w", encoding="utf-8") as f:
         f.write(token)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+    secure_file_permissions(path)
     return token
 
 

@@ -13,6 +13,7 @@ from typing import Optional
 from .. import __version__
 from ..core import DownloadManager, aria2c_available, default_db_path, default_download_dir, ytdlp_available
 from ..core.errors import DownloadError, file_checksum
+from ..core.fsutil import secure_file_permissions
 from .safety import (
     UnsafePath,
     UnsafeUrl,
@@ -76,10 +77,7 @@ def _ensure_mcp_http_token(root_dir: str, token: Optional[str]) -> str:
     tok = secrets.token_hex(18)
     with open(path, "w", encoding="utf-8") as f:
         f.write(tok)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+    secure_file_permissions(path)
     return tok
 
 

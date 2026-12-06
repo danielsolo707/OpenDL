@@ -29,8 +29,8 @@ tui = ["rich>=13"]
 aria2 = []   # needs external `aria2c` binary on PATH
 ytdlp = ["yt-dlp>=2024.0.0"]
 mcp = ["fastmcp>=2"]
-all = ["rich>=13", "yt-dlp>=2024.0.0", "fastmcp>=2"]
-dev = ["rich>=13", "yt-dlp>=2024.0.0", "fastmcp>=2", "pytest>=7"]
+all = ["rich>=13", "yt-dlp>=2024.0.0", "fastmcp>=2", "tzdata; sys_platform == 'win32'"]
+dev = ["rich>=13", "yt-dlp>=2024.0.0", "fastmcp>=2", "pytest>=7", "tzdata; sys_platform == 'win32'"]
 
 [project.scripts]
 opendl = "opendl.cli:main"

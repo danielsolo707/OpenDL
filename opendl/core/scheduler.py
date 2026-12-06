@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import datetime
+import sys
 import threading
 from typing import Callable, Optional
 
 from .model import Schedule
 from .net import in_time_window, parse_hm
+
+_TZ_WARNED: set = set()
 
 
 def _now(tzname: str = "UTC") -> datetime.datetime:
@@ -16,6 +19,14 @@ def _now(tzname: str = "UTC") -> datetime.datetime:
         import zoneinfo
         tz = zoneinfo.ZoneInfo(tzname)
     except Exception:
+        # Windows ships no IANA tz database: without the `tzdata` package the
+        # schedule would silently run in UTC. Warn once instead of hiding it.
+        if tzname not in _TZ_WARNED:
+            _TZ_WARNED.add(tzname)
+            print(
+                f"OpenDL: timezone {tzname!r} unavailable (install 'tzdata' on Windows); using UTC",
+                file=sys.stderr,
+            )
         tz = datetime.timezone.utc
     return datetime.datetime.now(tz)
 

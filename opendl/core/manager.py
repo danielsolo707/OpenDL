@@ -1485,14 +1485,14 @@ class DownloadManager:
         return True
 
     def set_limit(self, job_id: str, bytes_per_sec: int) -> bool:
-        job = self.store.get_job(job_id)
-        if not job:
+        val = max(0, int(bytes_per_sec))
+        # Targeted column update: a full-row upsert from a stale snapshot could
+        # resurrect a job that was canceled/completed in another process.
+        if not self.store.update_job_fields(job_id, speed_limit=val):
             return False
-        job.speed_limit = max(0, int(bytes_per_sec))
-        self.store.upsert_job(job)
         lim = self._limiters.get(job_id)
         if lim is not None:
-            lim.set_rate(job.speed_limit)
+            lim.set_rate(val)
         return True
 
     def refresh(self, job_id: str, new_url: Optional[str] = None) -> bool:
@@ -1501,25 +1501,29 @@ class DownloadManager:
             if not job:
                 return False
             if new_url:
+                self.store.update_job_fields(job_id, url=new_url)
                 job.url = new_url
             if job.status in (Status.FAILED, Status.PAUSED, Status.CANCELED):
-                job.status = Status.QUEUED
-                job.error = None
-                job.finished = None
-                job.speed = 0.0
-                job.worker = None
-                job.heartbeat = 0.0
-                self.store.upsert_job(job)
-                self._wake_event.set()
-                self._emit("job.refreshed", job)
-                return True
-            self.store.upsert_job(job)
+                # Conditional transition: never clobber a concurrent pause/cancel.
+                if self.store.set_job_status(
+                    job_id, Status.QUEUED, clear_error=True, clear_finished=True,
+                    speed=0.0, clear_worker=True,
+                    only_if=(Status.FAILED, Status.PAUSED, Status.CANCELED),
+                ):
+                    self._wake_event.set()
+                    updated = self.store.get_job(job_id) or job
+                    self._emit("job.refreshed", updated)
             return True
 
     def wait(self, job_ids: Optional[list] = None, timeout: Optional[float] = None) -> bool:
-        """Block until given jobs (or all) finish. PAUSED is treated as terminal."""
+        """Block until given jobs (or all) finish. PAUSED is treated as terminal.
+
+        Returns False when a requested job id does not exist (nothing to wait for).
+        """
         end = None if timeout is None else time.time() + timeout
         ids = set(job_ids) if job_ids else None
+        if ids is not None and not ids <= {j.id for j in self.store.list_jobs()}:
+            return False
         while True:
             jobs = self.store.list_jobs()
             if ids is not None:
