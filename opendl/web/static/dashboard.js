@@ -1,7 +1,7 @@
 /* ═════════════ 6 Curated Sea Glass Themes (5 Dark + 1 Light) ═════════════ */
 const THEMES = [
   {
-    name:'Abyssal', light:false, bg:'#070a12', glow:'rgba(105,118,255,.13)', glow2:'rgba(34,211,238,.08)',
+    name:'Abyssal', short:'Abyssal', light:false, bg:'#070a12', glow:'rgba(105,118,255,.12)', glow2:'rgba(34,211,238,.07)',
     surf:['#161e34','#0c1121','#eaf0ff','#8a9bff'],
     ind: ['#333b7a','#1f2454','#f2f4ff','#8d9bff'],
     cya: ['#12384b','#0b2333','#e2fbff','#38e8df'],
@@ -11,7 +11,7 @@ const THEMES = [
     cor: ['#451c27','#2b1018','#ffe6ea','#fb7185']
   },
   {
-    name:'Obsidian Reef', light:false, bg:'#060f11', glow:'rgba(45,212,191,.13)', glow2:'rgba(56,189,248,.08)',
+    name:'Obsidian Reef', short:'Obsidian', light:false, bg:'#060f11', glow:'rgba(45,212,191,.12)', glow2:'rgba(56,189,248,.07)',
     surf:['#12252c','#09151a','#e6fbfc','#38e8df'],
     ind: ['#1a4659','#0f2d3b','#e8f9ff','#38bdf8'],
     cya: ['#114242','#0a292a','#e0fffd','#2dd4bf'],
@@ -21,7 +21,7 @@ const THEMES = [
     cor: ['#472126','#2c1317','#ffe8eb','#fb7185']
   },
   {
-    name:'Amethyst', light:false, bg:'#0b0714', glow:'rgba(192,132,252,.14)', glow2:'rgba(244,114,182,.08)',
+    name:'Amethyst', short:'Amethyst', light:false, bg:'#0b0714', glow:'rgba(192,132,252,.13)', glow2:'rgba(244,114,182,.07)',
     surf:['#201738','#130d22','#f2ebff','#c084fc'],
     ind: ['#4c2b82','#301957','#f8f0ff','#d8b4fe'],
     cya: ['#1a3552','#102136','#e6f7ff','#60a5fa'],
@@ -31,7 +31,7 @@ const THEMES = [
     cor: ['#4f1e32','#32111f','#ffe6f0','#f472b6']
   },
   {
-    name:'Volcanic', light:false, bg:'#100a08', glow:'rgba(251,146,60,.13)', glow2:'rgba(244,63,94,.08)',
+    name:'Volcanic', short:'Volcanic', light:false, bg:'#100a08', glow:'rgba(251,146,60,.12)', glow2:'rgba(244,63,94,.07)',
     surf:['#271c18','#17100d','#fff0e8','#fb923c'],
     ind: ['#542f1c','#361c0f','#fff3eb','#fb923c'],
     cya: ['#1b3842','#10232a','#e6faff','#38bdf8'],
@@ -41,7 +41,7 @@ const THEMES = [
     cor: ['#541e22','#361114','#ffe6e8','#fb7185']
   },
   {
-    name:'Lunar Slate', light:false, bg:'#090c11', glow:'rgba(148,163,184,.12)', glow2:'rgba(96,165,250,.07)',
+    name:'Lunar Slate', short:'Lunar', light:false, bg:'#090c11', glow:'rgba(148,163,184,.11)', glow2:'rgba(96,165,250,.06)',
     surf:['#1b222e','#10151d','#eef3fa','#94a3b8'],
     ind: ['#2c3c5c','#1a253b','#eef5ff','#60a5fa'],
     cya: ['#183642','#0e222b','#e6fbff','#22d3ee'],
@@ -51,18 +51,18 @@ const THEMES = [
     cor: ['#452126','#2b1317','#ffe8eb','#fb7185']
   },
   {
-    name:'Sea Glass Light', light:true, bg:'#f1f2ef', glow:'rgba(154,166,244,.22)', glow2:'rgba(146,227,214,.2)',
+    name:'Sea Glass Light', short:'Sea Glass', light:true, bg:'#f1f2ef', glow:'rgba(154,166,244,.22)', glow2:'rgba(146,227,214,.20)',
     surf:['#fafaf8','#e8eae7','#232940','#4e5ce6'],
     ind: ['#c8cafe','#98a5f5','#1f2775','#4e5ce6'],
     cya: ['#c9f5ef','#96e3d8','#0c5452','#0e9f99'],
     amb: ['#feeeb9','#f6c774','#5e340a','#c97a12'],
     vio: ['#f0bef5','#da90ee','#541970','#9d3bc7'],
     eme: ['#d2f7cc','#9ee59b','#185424','#1d8f44'],
-    cor: ['#fabab0','#ef8a7f','#761d19','#d9423a']
+    cor: ['#fde4e1','#f8c6c0','#8c1816','#c9332b']
   }
 ];
 
-/* ═════════════ Tactile Glass Foley Audio (Web Audio API, harmonic sine + triangle) ═════════════ */
+/* ═════════════ Optional Soft Audio Feedback ═════════════ */
 const SFX = (()=>{
   let ctx = null;
   let enabled = localStorage.getItem('opendl_sfx') !== '0';
@@ -72,42 +72,29 @@ const SFX = (()=>{
     if(ctx.state === 'suspended') ctx.resume().catch(()=>{});
     return ctx;
   }
-  function tap(freq=640, dur=0.072, vol=0.042){
+  function tap(freq=640, dur=0.065, vol=0.036){
     const c = ensure(); if(!c) return;
-    const t = c.currentTime, o = c.createOscillator(), o2 = c.createOscillator(), g = c.createGain(), g2 = c.createGain();
-    o.type = 'sine'; o2.type = 'triangle';
+    const t = c.currentTime, o = c.createOscillator(), g = c.createGain();
+    o.type = 'sine';
     o.frequency.setValueAtTime(freq, t);
-    o.frequency.exponentialRampToValueAtTime(freq * 0.78, t + dur);
-    o2.frequency.setValueAtTime(freq * 2.42, t);
-    o2.frequency.exponentialRampToValueAtTime(freq * 1.9, t + dur * 0.65);
+    o.frequency.exponentialRampToValueAtTime(freq * 0.80, t + dur);
     g.gain.setValueAtTime(0.0001, t);
     g.gain.linearRampToValueAtTime(vol, t + 0.005);
     g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    g2.gain.value = 0.22;
-    o.connect(g); o2.connect(g2); g2.connect(g); g.connect(c.destination);
-    o.start(t); o2.start(t); o.stop(t + dur + 0.01); o2.stop(t + dur + 0.01);
-  }
-  function glide(){
-    const c = ensure(); if(!c) return;
-    const t = c.currentTime, o = c.createOscillator(), g = c.createGain();
-    o.type = 'sine'; o.frequency.setValueAtTime(340, t);
-    o.frequency.exponentialRampToValueAtTime(520, t + 0.09);
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.linearRampToValueAtTime(0.036, t + 0.015);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.11);
     o.connect(g); g.connect(c.destination);
-    o.start(t); o.stop(t + 0.12);
+    o.start(t); o.stop(t + dur + 0.01);
   }
+  function glide(){ tap(460, 0.08, 0.028); }
   function chime(){
     const c = ensure(); if(!c) return;
-    [523.25, 659.25, 783.99, 1046.5].forEach((f, i)=>{
-      const t = c.currentTime + i * 0.05, o = c.createOscillator(), g = c.createGain();
+    [523.25, 659.25, 783.99].forEach((f, i)=>{
+      const t = c.currentTime + i * 0.045, o = c.createOscillator(), g = c.createGain();
       o.type = 'sine'; o.frequency.setValueAtTime(f, t);
       g.gain.setValueAtTime(0.0001, t);
-      g.gain.linearRampToValueAtTime(0.032, t + 0.012);
-      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.32);
+      g.gain.linearRampToValueAtTime(0.028, t + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.24);
       o.connect(g); g.connect(c.destination);
-      o.start(t); o.stop(t + 0.34);
+      o.start(t); o.stop(t + 0.26);
     });
   }
   return {tap, glide, chime, setEnabled:v=>{enabled=!!v; localStorage.setItem('opendl_sfx', enabled?'1':'0');}, isEnabled:()=>enabled};
@@ -135,28 +122,51 @@ function fmtBytes(b){
   if(b <= 0) return '0 B';
   const u = ['B','KB','MB','GB','TB'];
   const i = Math.min(u.length - 1, Math.floor(Math.log(b) / Math.log(1024)));
-  return (b / Math.pow(1024, i)).toFixed(i >= 2 ? 1 : (i === 1 ? 0 : 0)) + ' ' + u[i];
+  return (b / Math.pow(1024, i)).toFixed(i >= 2 ? 1 : 0) + ' ' + u[i];
 }
 function fmtSpeed(bps){ return (Number(bps) || 0) > 0 ? fmtBytes(bps) + '/s' : '0 B/s'; }
 function fmtEta(j){
-  if(j.status !== 'active' || !j.total || !j.speed || j.speed <= 0) return '—';
+  if(j.status !== 'active' || !j.total || !j.speed || j.speed <= 0) return '';
   const sec = Math.max(0, (j.total - j.downloaded) / j.speed);
   if(sec < 60) return Math.ceil(sec) + 's';
   const m = Math.floor(sec / 60), s = Math.floor(sec % 60);
   return m < 60 ? `${m}m ${String(s).padStart(2,'0')}s` : `${Math.floor(m/60)}h ${String(m%60).padStart(2,'0')}m`;
+}
+function fmtDur(sec){
+  if(sec == null || sec <= 0) return '';
+  if(sec < 60) return `${Number(sec).toFixed(1)}s`;
+  const s = Math.round(sec), m = Math.floor(s / 60), rem = s % 60;
+  return m < 60 ? `${m}m ${rem}s` : `${Math.floor(m/60)}h ${m%60}m`;
 }
 function fmtTs(ts){
   if(!ts) return '—';
   const d = new Date(ts * 1000);
   return d.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
 }
+function fmtDateTs(ts){
+  if(!ts) return '';
+  const d = new Date(ts * 1000);
+  return d.toLocaleString([], {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit'});
+}
 function parseEvData(raw){
   if(!raw) return {};
   if(typeof raw === 'object') return raw;
   try{ return JSON.parse(raw); }catch(_){ return {text:String(raw)}; }
 }
+function prioLabelFor(p){
+  const v = Number(p) || 0;
+  if(v > 0) return 'High';
+  if(v < 0) return 'Low';
+  return 'Normal';
+}
+function extractUrlsFromText(text){
+  if(!text) return [];
+  const raw = String(text).trim();
+  const lines = raw.split(/[\r\n\s]+/).map(s => s.trim()).filter(Boolean);
+  return lines.filter(l => /^(https?:\/\/|magnet:\?)/i.test(l));
+}
 
-/* ═════════════ State ═════════════ */
+/* ═════════════ Application State ═════════════ */
 const state = {
   themeIdx: Math.max(0, Math.min(THEMES.length - 1, parseInt(localStorage.getItem('opendl_sg_theme') || '0', 10) || 0)),
   spotlight: localStorage.getItem('opendl_spotlight') === '1',
@@ -165,14 +175,23 @@ const state = {
   authError: false,
   activeView: 'downloads',
   statusFilter: 'all',
+  queueFilter: '',
   searchQuery: '',
+  sortBy: localStorage.getItem('opendl_sort_by') || 'created',
+  sortDir: localStorage.getItem('opendl_sort_dir') || 'desc',
+  prevConc: Math.max(2, parseInt(localStorage.getItem('opendl_prev_conc') || '4', 10) || 4),
   addMode: 'single',
   evFilter: 'all',
   mcpMode: 'stdio',
+  drTab: 'overview',
   selectedId: null,
   selectedDetail: null,
+  checkedIds: new Set(),
+  lastCheckedIdx: null,
+  visibleIds: [],
+  ctxJobId: null,
   jobs: [],
-  stats: {total:0, active:0, queued:0, paused:0, completed:0, failed:0, canceled:0, downloading_bytes_per_sec:0, max_concurrent:4},
+  stats: {total:0, active:0, queued:0, paused:0, completed:0, failed:0, canceled:0, missing:0, downloading_bytes_per_sec:0, max_concurrent:4},
   queues: [],
   schedules: [],
   events: [],
@@ -182,11 +201,11 @@ const state = {
     proxy_mode: 'system', proxy_url: '', duplicate_policy: 'smart',
     domain_limits: {}, domain_auth: {}, aria2c_available: false, ytdlp_available: false, version: '-'
   },
-  throughput: new Array(48).fill(0),
+  throughput: new Array(40).fill(0),
   peakSpeed: 0,
   sessionBytes: 0,
   lastPollAt: performance.now(),
-  visualPct: new Map(), // Smooth 60fps progress interpolation per job ID
+  visualPct: new Map(),
   confirmCb: null
 };
 
@@ -233,8 +252,8 @@ function setConnState(mode, text){
   }
 }
 
-/* ═════════════ Theme System (Fast Variable Update) ═════════════ */
-function applyTheme(idx, ripple=false, originEl=null){
+/* ═════════════ Theme System ═════════════ */
+function applyTheme(idx){
   state.themeIdx = idx;
   localStorage.setItem('opendl_sg_theme', String(idx));
   const T = THEMES[idx], s = root.style;
@@ -249,25 +268,25 @@ function applyTheme(idx, ripple=false, originEl=null){
     s.setProperty(`--${k}-acc`, T[k][3]);
   });
   if(T.light){
-    s.setProperty('--spec-base', '.55'); s.setProperty('--haze-base', '.32');
-    s.setProperty('--sh-mid', 'rgba(30,40,65,.16)');
-    s.setProperty('--rim-hi', 'rgba(255,255,255,.90)'); s.setProperty('--rim-soft', 'rgba(60,75,110,.16)');
-    s.setProperty('--inset-bg', 'rgba(255,255,255,.55)'); s.setProperty('--input-bg', 'rgba(255,255,255,.82)');
+    s.setProperty('--spec-base', '.50');
+    s.setProperty('--sh-mid', 'rgba(30,40,65,.14)');
+    s.setProperty('--rim-hi', 'rgba(255,255,255,.90)'); s.setProperty('--rim-soft', 'rgba(60,75,110,.15)');
+    s.setProperty('--inset-bg', 'rgba(255,255,255,.58)'); s.setProperty('--input-bg', 'rgba(255,255,255,.85)');
     s.setProperty('--border-sub', 'rgba(30,40,70,.12)'); s.setProperty('--border-row', 'rgba(30,40,70,.08)');
     s.setProperty('--pill-bg', 'rgba(30,40,70,.08)'); s.setProperty('--row-hover', 'rgba(30,40,70,.06)');
-    s.setProperty('--table-head', 'rgba(242,243,240,.96)');
+    s.setProperty('--table-head', 'rgba(242,243,240,.97)');
     s.setProperty('--sb-thumb', 'rgba(40,55,95,.22)'); s.setProperty('--sb-thumb-hi', 'rgba(40,55,95,.42)');
   } else {
-    s.setProperty('--spec-base', '.12'); s.setProperty('--haze-base', '.05');
-    s.setProperty('--sh-mid', 'rgba(0,0,0,.52)');
-    s.setProperty('--rim-hi', 'rgba(255,255,255,.20)'); s.setProperty('--rim-soft', 'rgba(255,255,255,.09)');
+    s.setProperty('--spec-base', '.10');
+    s.setProperty('--sh-mid', 'rgba(0,0,0,.50)');
+    s.setProperty('--rim-hi', 'rgba(255,255,255,.18)'); s.setProperty('--rim-soft', 'rgba(255,255,255,.09)');
     s.setProperty('--inset-bg', 'rgba(4,7,16,.48)'); s.setProperty('--input-bg', 'rgba(3,6,14,.64)');
     s.setProperty('--border-sub', 'rgba(255,255,255,.09)'); s.setProperty('--border-row', 'rgba(255,255,255,.05)');
     s.setProperty('--pill-bg', 'rgba(255,255,255,.07)'); s.setProperty('--row-hover', 'rgba(255,255,255,.05)');
-    s.setProperty('--table-head', 'rgba(12,17,32,.96)');
+    s.setProperty('--table-head', 'rgba(12,17,32,.97)');
     s.setProperty('--sb-thumb', 'rgba(165,190,255,.18)'); s.setProperty('--sb-thumb-hi', 'rgba(165,190,255,.38)');
   }
-  $('#themeShort').textContent = T.name.split(' ')[0];
+  $('#themeShort').textContent = T.short || T.name;
   renderThemeGrid();
 }
 
@@ -283,7 +302,7 @@ function renderThemeGrid(){
     </button>`).join('');
 }
 
-/* ═════════════ GPU-Composited Spotlight & Caustic Ripple ═════════════ */
+/* Optional Pointer Spotlight */
 const bloomEl = $('#spotlight-bloom');
 let spX = null, spY = null, spPend = false;
 addEventListener('pointermove', e => {
@@ -299,23 +318,13 @@ addEventListener('pointermove', e => {
     });
   }
 }, {passive:true});
-document.addEventListener('pointerdown', e => {
-  const btn = e.target.closest('button.glass');
-  if(!btn || reduce) return;
-  const r = btn.getBoundingClientRect(), ring = document.createElement('span');
-  ring.className = 'ripple-ring';
-  const sz = Math.max(r.width, r.height) * 0.72;
-  ring.style.width = sz + 'px'; ring.style.height = sz + 'px';
-  ring.style.left = (e.clientX - r.left) + 'px'; ring.style.top = (e.clientY - r.top) + 'px';
-  btn.appendChild(ring); setTimeout(()=>ring.remove(), 500);
-});
 
 /* ═════════════ Toast & Confirm Modal ═════════════ */
 let toastT, toastCb = null;
 function toast(msg, act='OK', cb=null){
   $('#tMsg').textContent = msg; $('#tAct').textContent = act; toastCb = cb;
   $('#toast').classList.add('show');
-  clearTimeout(toastT); toastT = setTimeout(()=>$('#toast').classList.remove('show'), 3600);
+  clearTimeout(toastT); toastT = setTimeout(()=>$('#toast').classList.remove('show'), 3400);
 }
 $('#tAct').addEventListener('click', () => {
   SFX.tap(700);
@@ -345,7 +354,7 @@ $('#confirmOkBtn').addEventListener('click', async () => {
   if(cb) await cb();
 });
 
-/* ═════════════ Renderers & Keyed Smooth Reconciliation ═════════════ */
+/* ═════════════ Counts, Header, Sidebar Queue Filter & Status Bar ═════════════ */
 function catIconId(j){
   const c = (j.category || '').toLowerCase();
   if(c === 'video') return 'i-video';
@@ -359,42 +368,111 @@ function renderCounts(){
   const s = state.stats, dls = state.jobs;
   const total = s.total ?? dls.length;
   const act = s.active ?? dls.filter(d=>d.status==='active').length;
+  const miss = s.missing ?? dls.filter(d=>d.status==='completed' && d.file_missing).length;
+  const donePresent = Math.max(0, (s.completed ?? dls.filter(d=>d.status==='completed').length) - miss);
+  const failed = s.failed ?? dls.filter(d=>d.status==='failed').length;
+  const canc = s.canceled ?? dls.filter(d=>d.status==='canceled').length;
+
   $('#cAll').textContent = total;
   $('#cActive').textContent = act;
   $('#bAll').textContent = total;
+  $('#bAll').style.display = total ? '' : 'none';
   $('#bAct').textContent = act;
   $('#bAct').style.display = act ? '' : 'none';
+  $('#bFail').textContent = failed;
+  $('#bFail').style.display = failed ? '' : 'none';
+  $('#bMiss').textContent = miss;
+  $('#bMiss').style.display = miss ? '' : 'none';
   $('#cQueued').textContent = s.queued ?? dls.filter(d=>d.status==='queued').length;
   $('#cPaused').textContent = s.paused ?? dls.filter(d=>d.status==='paused').length;
-  $('#cDone').textContent = s.completed ?? dls.filter(d=>d.status==='completed').length;
-  $('#cFailed').textContent = s.failed ?? dls.filter(d=>d.status==='failed').length;
-  $('#cCanceled').textContent = s.canceled ?? dls.filter(d=>d.status==='canceled').length;
+  $('#cDone').textContent = donePresent;
+  $('#cFailed').textContent = failed;
+  $('#cMissing').textContent = miss;
+  $('#cCanceled').textContent = canc;
+  $('#navMissingItem').style.display = (miss > 0 || state.statusFilter === 'missing') ? 'flex' : 'none';
+  $('#navCanceledItem').style.display = (canc > 0 || state.statusFilter === 'canceled') ? 'flex' : 'none';
+
+  const missBtn = $('#missingAlertBtn');
+  if(miss > 0){
+    missBtn.style.display = 'inline-flex';
+    $('#missingAlertTxt').textContent = `${miss} missing`;
+  } else {
+    missBtn.style.display = 'none';
+  }
+
   $('#cQueues').textContent = state.queues.length;
   $('#cSched').textContent = state.schedules.length;
   $('#cEvents').textContent = state.events.length;
+  renderSidebarQueueFilters();
   updateHeaderMeta();
+  renderStatusBarControls();
+}
+
+function renderSidebarQueueFilters(){
+  const qNames = [...new Set([...state.queues.map(q => q.name), ...state.jobs.map(j => j.queue || 'default')])].filter(Boolean);
+  const group = $('#sbQueueFilterGroup');
+  if(qNames.length <= 1){
+    group.style.display = 'none';
+    if(state.queueFilter){ state.queueFilter = ''; }
+    return;
+  }
+  group.style.display = 'flex';
+  $('#sbQueueFilterList').innerHTML = qNames.map(n =>
+    `<button type="button" class="sb-q-btn ${state.queueFilter === n ? 'active' : ''}" data-qfilter="${esc(n)}">${esc(n)}</button>`
+  ).join('');
 }
 
 function updateHeaderMeta(){
   const labels = {
     all:'All Downloads', active:'Active Downloads', queued:'Queued',
-    paused:'Paused', completed:'Completed', failed:'Failed', canceled:'Canceled'
+    paused:'Paused', completed:'Completed', failed:'Failed', missing:'Missing on Disk', canceled:'Canceled'
   };
   const viewNames = {
     downloads: labels[state.statusFilter] || 'Downloads',
-    queues:'Queues', schedules:'Schedules', events:'MCP & Events', settings:'Settings'
+    queues:'Queues', schedules:'Schedules', events:'Events & Audit', settings:'Settings'
   };
   $('#viewTitle').textContent = viewNames[state.activeView] || 'OpenDL';
+
+  const qChip = $('#activeQueueChip');
+  if(state.activeView === 'downloads' && state.queueFilter){
+    qChip.style.display = 'inline-flex';
+    qChip.textContent = `queue: ${state.queueFilter} ×`;
+  } else {
+    qChip.style.display = 'none';
+  }
+
   const act = state.stats.active ?? 0;
-  const spd = state.stats.downloading_bytes_per_sec ?? 0;
+  const qd = state.stats.queued ?? 0;
   const conc = state.stats.max_concurrent ?? state.config.max_concurrent ?? 4;
+  const modeStr = conc === 1 ? '1-by-1 sequential' : `up to ${conc} parallel`;
   $('#viewSub').textContent = state.connected
-    ? `${act} active · ${fmtSpeed(spd)} · max conc ${conc}`
+    ? `${act} active · ${qd} queued · ${modeStr}`
     : (state.authError ? 'Authorization required' : 'Reconnecting to daemon…');
 }
 
+function renderStatusBarControls(){
+  const conc = state.stats.max_concurrent ?? state.config.max_concurrent ?? 4;
+  if(conc > 1){
+    state.prevConc = conc;
+    localStorage.setItem('opendl_prev_conc', String(conc));
+  }
+  const seqBtn = $('#seqModeBtn');
+  seqBtn.classList.toggle('seq', conc === 1);
+  $('#seqModeLbl').textContent = conc === 1 ? 'SEQ 1-BY-1' : `conc ${conc}`;
+
+  const capVal = String(state.config.speed_limit || 0);
+  const barSel = $('#barCapSel');
+  if([...barSel.options].some(o => o.value === capVal)){
+    barSel.value = capVal;
+  } else {
+    const opt = document.createElement('option');
+    opt.value = capVal; opt.textContent = fmtSpeed(state.config.speed_limit);
+    barSel.appendChild(opt); barSel.value = capVal;
+  }
+}
+
 function renderSpark(){
-  const data = state.throughput, W = 220, H = 34, pad = 3;
+  const data = state.throughput, W = 120, H = 22, pad = 2;
   const max = Math.max(1024 * 64, ...data) * 1.15;
   const pts = data.map((v, i) => [(i / (data.length - 1)) * W, H - pad - (v / max) * (H - pad * 2)]);
   let d = `M ${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)}`;
@@ -406,21 +484,19 @@ function renderSpark(){
   $('#sparkArea').setAttribute('d', d + ` L ${W} ${H} L 0 ${H} Z`);
   const curSpd = data[data.length - 1] || 0;
   $('#liveSpeed').textContent = fmtSpeed(curSpd);
-  $('#compactSpd').textContent = curSpd >= MB ? (curSpd / MB).toFixed(1) + 'M' : (curSpd >= KB ? Math.round(curSpd / KB) + 'K' : '0');
   $('#peakLbl').textContent = 'Peak ' + fmtSpeed(state.peakSpeed);
   $('#sessLbl').textContent = fmtBytes(state.sessionBytes);
-  const cap = Number(state.config.speed_limit) || 0;
-  $('#capBadge').textContent = cap > 0 ? 'Cap ' + fmtSpeed(cap) : 'Unlimited';
 }
 
+/* ═════════════ Downloads Table (Sort, Multi-Select, Clean Row Actions) ═════════════ */
 let wavePhase = 0;
 function wavePath(pct, active){
-  const W = 180, hx = Math.max(3, Math.min(W - 2, (pct / 100) * W));
-  if(!active || reduce) return `M 2 7 L ${hx.toFixed(1)} 7`;
-  let d = 'M 2 7';
+  const W = 170, hx = Math.max(2, Math.min(W - 2, (pct / 100) * W));
+  if(!active || reduce) return `M 2 5 L ${hx.toFixed(1)} 5`;
+  let d = 'M 2 5';
   for(let x = 2; x <= hx; x += 3){
     const taper = Math.min(1, (x - 2) / 10);
-    d += ` L ${x} ${(7 + 2.3 * taper * Math.sin(x * 0.42 + wavePhase)).toFixed(2)}`;
+    d += ` L ${x} ${(5 + 1.8 * taper * Math.sin(x * 0.44 + wavePhase)).toFixed(2)}`;
   }
   return d;
 }
@@ -429,57 +505,40 @@ function strokeColorFor(status, fileMissing){
   if(status === 'completed' && fileMissing) return 'var(--amb-acc)';
   if(status === 'completed') return 'var(--eme-acc)';
   if(status === 'failed') return 'var(--cor-acc)';
-  if(status === 'paused') return 'var(--vio-acc)';
-  if(status === 'canceled') return 'var(--surf-acc)';
+  if(status === 'paused') return 'rgba(180,192,216,.48)';
+  if(status === 'canceled') return 'rgba(150,160,180,.38)';
   return 'var(--cya-acc)';
 }
 
 function originTagHtml(j){
   const meta = j.meta && typeof j.meta === 'object' ? j.meta : {};
-  if(meta.origin === 'mcp') return `<span class="origin-tag mcp">MCP · ${esc(meta.actor || 'agent')}</span>`;
-  if(meta.origin === 'human') return `<span class="origin-tag human">${esc(meta.actor || 'Web UI')}</span>`;
-  return `<span class="origin-tag sys">OpenDL</span>`;
-}
-
-function prioLabelFor(p){
-  const v = Number(p) || 0;
-  if(v > 0) return 'High';
-  if(v < 0) return 'Low';
-  return 'Normal';
-}
-function prioTagHtml(j){
-  const v = Number(j.priority) || 0;
-  if(v > 0) return '<span class="prio-tag p-high">▲ High</span>';
-  if(v < 0) return '<span class="prio-tag p-low">▽ Low</span>';
+  if(meta.origin === 'mcp') return `<span class="origin-tag mcp">MCP</span>`;
   return '';
 }
 
-function buildRowActionsHtml(j){
+function buildPrimaryActionHtml(j){
   const st = j.status;
-  const isAct = st === 'active', isPaused = st === 'paused', isQueued = st === 'queued';
   const isMissing = st === 'completed' && Boolean(j.file_missing);
-  const canPause = isAct || isQueued;
-  const canResume = isPaused;
-  const canPrioNow = isQueued || isPaused;
-  const canRetry = st === 'failed' || st === 'canceled' || isMissing;
-  const canCancel = isAct || isQueued || isPaused;
-  const retryTitle = isMissing ? 'File missing — Re-download' : 'Retry';
+  let primary = '';
+  if(st === 'active' || st === 'queued'){
+    primary = `<button class="ico-btn" type="button" data-act="pause" data-id="${esc(j.id)}" title="Pause"><svg class="i"><use href="#i-pause"/></svg></button>`;
+  } else if(st === 'paused'){
+    primary = `<button class="ico-btn" type="button" data-act="resume" data-id="${esc(j.id)}" title="Resume"><svg class="i"><use href="#i-play"/></svg></button>`;
+  } else if(st === 'failed' || st === 'canceled' || isMissing){
+    primary = `<button class="ico-btn" type="button" data-act="retry" data-id="${esc(j.id)}" title="${isMissing ? 'Re-download missing file' : 'Retry'}"><svg class="i"><use href="#i-retry"/></svg></button>`;
+  }
   return `
-    ${canPrioNow ? `<button class="ico-btn" type="button" data-act="prioritize_now" data-id="${esc(j.id)}" title="Download First (High Priority)"><svg class="i"><use href="#i-prio-up"/></svg></button>` : ''}
-    ${canPause ? `<button class="ico-btn" type="button" data-act="pause" data-id="${esc(j.id)}" title="Pause"><svg class="i"><use href="#i-pause"/></svg></button>` : ''}
-    ${canResume ? `<button class="ico-btn" type="button" data-act="resume" data-id="${esc(j.id)}" title="Resume"><svg class="i"><use href="#i-play"/></svg></button>` : ''}
-    ${canRetry ? `<button class="ico-btn" type="button" data-act="retry" data-id="${esc(j.id)}" title="${retryTitle}"><svg class="i"><use href="#i-retry"/></svg></button>` : ''}
-    ${canCancel ? `<button class="ico-btn" type="button" data-act="cancel" data-id="${esc(j.id)}" title="Cancel"><svg class="i"><use href="#i-stop"/></svg></button>` : ''}
-    <button class="ico-btn" type="button" data-act="inspect" data-id="${esc(j.id)}" title="Inspect"><svg class="i"><use href="#i-info"/></svg></button>
-    <button class="ico-btn danger" type="button" data-act="delete" data-id="${esc(j.id)}" title="Remove"><svg class="i"><use href="#i-trash"/></svg></button>
+    ${primary}
+    <button class="ico-btn" type="button" data-act="ctx" data-id="${esc(j.id)}" title="More actions (or right-click row)"><svg class="i"><use href="#i-more"/></svg></button>
   `;
 }
 
 function createJobRow(j){
   const tr = document.createElement('tr');
-  tr.className = 'dl-row entering';
+  tr.className = 'dl-row';
   tr.dataset.id = j.id;
   tr.innerHTML = `
+    <td class="col-chk"><input type="checkbox" class="row-chk js-chk" aria-label="Select download"></td>
     <td>
       <div class="file-cell">
         <div class="file-ico"><svg class="i"><use href="#${catIconId(j)}"/></svg></div>
@@ -492,26 +551,31 @@ function createJobRow(j){
     </td>
     <td><span class="status-pill"></span></td>
     <td class="prog-cell">
-      <div class="prog-top"><span class="mono js-pct">0.0%</span><span class="mono js-done" style="opacity:.68">0 B</span></div>
+      <div class="prog-top"><span class="mono js-pct">0%</span><span class="mono js-done" style="opacity:.62"></span></div>
       <div class="prog-track">
-        <svg viewBox="0 0 180 14" preserveAspectRatio="none">
-          <line x1="2" y1="7" x2="178" y2="7" stroke="currentColor" stroke-opacity=".14" stroke-width="3" stroke-linecap="round"/>
-          <path class="dl-wave" fill="none" stroke-width="3" stroke-linecap="round"/>
+        <svg viewBox="0 0 170 10" preserveAspectRatio="none">
+          <line x1="2" y1="5" x2="168" y2="5" stroke="currentColor" stroke-opacity=".14" stroke-width="2.5" stroke-linecap="round"/>
+          <path class="dl-wave" fill="none" stroke-width="2.5" stroke-linecap="round"/>
         </svg>
       </div>
     </td>
     <td class="mono js-spd"></td>
-    <td class="mono js-size" style="opacity:.82"></td>
-    <td class="mono js-eta" style="opacity:.72"></td>
+    <td class="mono js-size" style="opacity:.8"></td>
+    <td class="mono js-eta" style="opacity:.7"></td>
+    <td class="js-pri"></td>
     <td><div class="row-acts"></div></td>
   `;
-  setTimeout(() => tr.classList.remove('entering'), 380);
   patchJobRow(tr, j);
   return tr;
 }
 
 function patchJobRow(tr, j){
+  const isChecked = state.checkedIds.has(j.id);
   tr.classList.toggle('selected', state.selectedId === j.id);
+  tr.classList.toggle('checked', isChecked);
+  const chk = tr.querySelector('.js-chk');
+  if(chk.checked !== isChecked) chk.checked = isChecked;
+
   const name = j.filename || j.url || j.id;
   const nameEl = tr.querySelector('.file-name');
   if(nameEl.textContent !== name){ nameEl.textContent = name; nameEl.title = j.url || name; }
@@ -520,11 +584,14 @@ function patchJobRow(tr, j){
   const wantIco = '#' + catIconId(j);
   if(icoUse.getAttribute('href') !== wantIco) icoUse.setAttribute('href', wantIco);
 
-  const subKey = `${j.queue}|${j.priority||0}|${j.connections}|${j.backend}|${j.category||''}|${(j.meta&&j.meta.origin)||''}`;
+  const distinctQs = new Set(state.jobs.map(x => x.queue || 'default'));
+  const multiQ = state.queues.length > 1 || distinctQs.size > 1 || (j.queue && j.queue !== 'default');
+  const subKey = `${multiQ ? j.queue : ''}|${j.category||''}|${(j.meta&&j.meta.origin)||''}`;
   if(tr.dataset.subKey !== subKey){
     tr.dataset.subKey = subKey;
     const cat = j.category ? `<span class="cat-tag">${esc(j.category)}</span>` : '';
-    tr.querySelector('.file-sub').innerHTML = `${originTagHtml(j)}${prioTagHtml(j)}${cat}<span>${esc(j.queue)}</span><span>· ${esc(j.connections)}x · ${esc(j.backend)}</span>`;
+    const qBit = multiQ ? `<span>${esc(j.queue)}</span>` : '';
+    tr.querySelector('.file-sub').innerHTML = `${originTagHtml(j)}${cat}${qBit}`;
   }
 
   const isMissing = j.status === 'completed' && Boolean(j.file_missing);
@@ -551,8 +618,9 @@ function patchJobRow(tr, j){
   const targetPct = Math.min(100, Math.max(0, Number(j.progress) || 0));
   if(!state.visualPct.has(j.id)) state.visualPct.set(j.id, targetPct);
   const visPct = state.visualPct.get(j.id);
-  tr.querySelector('.js-pct').textContent = targetPct.toFixed(1) + '%';
-  tr.querySelector('.js-done').textContent = fmtBytes(j.downloaded);
+  const pctFmt = (targetPct <= 0 || targetPct >= 100) ? Math.round(targetPct) + '%' : (targetPct < 10 ? targetPct.toFixed(1) + '%' : Math.round(targetPct) + '%');
+  tr.querySelector('.js-pct').textContent = pctFmt;
+  tr.querySelector('.js-done').textContent = j.downloaded > 0 && j.status !== 'completed' ? fmtBytes(j.downloaded) : '';
 
   const wave = tr.querySelector('.dl-wave');
   wave.dataset.wid = j.id;
@@ -567,23 +635,82 @@ function patchJobRow(tr, j){
   const isAct = j.status === 'active';
   const spdCell = tr.querySelector('.js-spd');
   spdCell.style.color = isAct ? 'var(--cya-acc)' : 'inherit';
-  spdCell.style.opacity = isAct ? '1' : '.45';
-  spdCell.textContent = isAct && j.speed > 0 ? fmtSpeed(j.speed) : '—';
+  spdCell.style.opacity = isAct ? '1' : '.35';
+  spdCell.textContent = isAct && j.speed > 0 ? fmtSpeed(j.speed) : '';
 
-  tr.querySelector('.js-size').textContent = j.total > 0 ? fmtBytes(j.total) : '—';
+  tr.querySelector('.js-size').textContent = (j.total || j.downloaded) > 0 ? fmtBytes(j.total || j.downloaded) : '';
   tr.querySelector('.js-eta').textContent = fmtEta(j);
+
+  const pv = Number(j.priority) || 0;
+  const priKey = pv > 0 ? 'hi' : (pv < 0 ? 'lo' : 'nm');
+  if(tr.dataset.priKey !== priKey){
+    tr.dataset.priKey = priKey;
+    tr.querySelector('.js-pri').innerHTML = pv > 0
+      ? '<span class="prio-tag p-high">▲ High</span>'
+      : (pv < 0 ? '<span class="prio-tag p-low">▽ Low</span>' : '');
+  }
 
   const actKey = j.status + (isMissing ? ':missing' : '');
   if(tr.dataset.actStatus !== actKey){
     tr.dataset.actStatus = actKey;
-    tr.querySelector('.row-acts').innerHTML = buildRowActionsHtml(j);
+    tr.querySelector('.row-acts').innerHTML = buildPrimaryActionHtml(j);
   }
 }
 
+function sortJobs(list){
+  const dir = state.sortDir === 'asc' ? 1 : -1;
+  const k = state.sortBy;
+  return list.slice().sort((a, b) => {
+    let cmp = 0;
+    if(k === 'name') cmp = (a.filename || a.url || '').localeCompare(b.filename || b.url || '', undefined, {numeric:true, sensitivity:'base'});
+    else if(k === 'status') cmp = (a.status || '').localeCompare(b.status || '');
+    else if(k === 'progress') cmp = (a.progress || 0) - (b.progress || 0);
+    else if(k === 'speed') cmp = (a.speed || 0) - (b.speed || 0);
+    else if(k === 'size') cmp = (a.total || a.downloaded || 0) - (b.total || b.downloaded || 0);
+    else if(k === 'priority') cmp = (a.priority || 0) - (b.priority || 0);
+    else cmp = (a.created || 0) - (b.created || 0);
+    if(cmp !== 0) return cmp * dir;
+    return (b.created || 0) - (a.created || 0);
+  });
+}
+
+function renderSortHeaders(){
+  $$('.dl-table th.sortable').forEach(th => {
+    const active = th.dataset.sort === state.sortBy;
+    th.classList.toggle('sort-active', active);
+    th.querySelector('.sort-ind').textContent = active ? (state.sortDir === 'asc' ? '↑' : '↓') : '';
+  });
+}
+
+function syncBulkBar(){
+  const existing = new Set(state.jobs.map(j => j.id));
+  for(const id of [...state.checkedIds]){
+    if(!existing.has(id)) state.checkedIds.delete(id);
+  }
+  const n = state.checkedIds.size;
+  const bar = $('#bulkBar');
+  bar.classList.toggle('show', n > 0 && state.activeView === 'downloads');
+  $('#bulkCount').textContent = `${n} selected`;
+
+  const chkAll = $('#chkAll');
+  const visCount = state.visibleIds.length;
+  const visChecked = state.visibleIds.filter(id => state.checkedIds.has(id)).length;
+  chkAll.checked = visCount > 0 && visChecked === visCount;
+  chkAll.indeterminate = visChecked > 0 && visChecked < visCount;
+}
+
 function renderDownloads(){
+  renderSortHeaders();
   const q = state.searchQuery.trim().toLowerCase();
-  const list = state.jobs.filter(j => {
-    if(state.statusFilter !== 'all' && j.status !== state.statusFilter) return false;
+  const filtered = state.jobs.filter(j => {
+    if(state.statusFilter === 'missing'){
+      if(!(j.status === 'completed' && j.file_missing)) return false;
+    } else if(state.statusFilter === 'completed'){
+      if(!(j.status === 'completed' && !j.file_missing)) return false;
+    } else if(state.statusFilter !== 'all' && j.status !== state.statusFilter){
+      return false;
+    }
+    if(state.queueFilter && (j.queue || 'default') !== state.queueFilter) return false;
     if(q){
       const actor = j.meta && j.meta.actor ? j.meta.actor : '';
       const hay = `${j.filename||''} ${j.url||''} ${j.id} ${j.queue} ${j.category||''} ${actor}`.toLowerCase();
@@ -591,6 +718,8 @@ function renderDownloads(){
     }
     return true;
   });
+  const list = sortJobs(filtered);
+  state.visibleIds = list.map(j => j.id);
 
   const emptyEl = $('#dlEmpty');
   emptyEl.style.display = list.length ? 'none' : 'flex';
@@ -604,7 +733,7 @@ function renderDownloads(){
     if(r.dataset && r.dataset.id) existing.set(r.dataset.id, r);
   }
 
-  const keepIds = new Set(list.map(j => j.id));
+  const keepIds = new Set(state.visibleIds);
   for(const [id, r] of existing){
     if(!keepIds.has(id)) r.remove();
   }
@@ -615,16 +744,100 @@ function renderDownloads(){
 
   list.forEach((j, idx) => {
     let row = existing.get(j.id);
-    if(row){
-      patchJobRow(row, j);
-    } else {
-      row = createJobRow(j);
-    }
+    if(row) patchJobRow(row, j);
+    else row = createJobRow(j);
     const atIdx = tbody.children[idx];
     if(atIdx !== row) tbody.insertBefore(row, atIdx || null);
   });
+  syncBulkBar();
 }
 
+/* ═════════════ Right-Click / Overflow Row Context Menu ═════════════ */
+function closeCtxMenu(){
+  const m = $('#ctxMenu');
+  m.classList.remove('open');
+  m.setAttribute('aria-hidden', 'true');
+  state.ctxJobId = null;
+}
+
+function openCtxMenu(jobId, x, y){
+  const j = state.jobs.find(it => it.id === jobId);
+  if(!j) return;
+  closeMoreMenu();
+  state.ctxJobId = jobId;
+  const st = j.status;
+  const isMissing = st === 'completed' && Boolean(j.file_missing);
+  const pv = Number(j.priority) || 0;
+  const items = [];
+
+  items.push(`<div class="ctx-head">${esc(j.filename || j.url || j.id)}</div>`);
+  if(st === 'active' || st === 'queued'){
+    items.push(`<button class="pop-item" data-ctx="pause" type="button"><svg class="i"><use href="#i-pause"/></svg>Pause</button>`);
+  } else if(st === 'paused'){
+    items.push(`<button class="pop-item" data-ctx="resume" type="button"><svg class="i"><use href="#i-play"/></svg>Resume</button>`);
+  } else if(st === 'failed' || st === 'canceled' || isMissing){
+    items.push(`<button class="pop-item" data-ctx="retry" type="button"><svg class="i"><use href="#i-retry"/></svg>${isMissing ? 'Re-download' : 'Retry'}</button>`);
+  }
+
+  if(st === 'queued' || st === 'paused'){
+    items.push(`<button class="pop-item" data-ctx="prioritize_now" type="button"><svg class="i" style="color:var(--amb-acc)"><use href="#i-prio-up"/></svg>Download First</button>`);
+  }
+
+  if(st !== 'completed'){
+    items.push(`<div class="pop-sep"></div>`);
+    items.push(`<div style="padding:2px 9px;font-size:10px;font-weight:700;opacity:.5;letter-spacing:.08em">PRIORITY</div>`);
+    items.push(`<div class="ctx-prio-row">
+      <button class="ctx-prio-btn ${pv < 0 ? 'active' : ''}" data-ctx="prio:-1" type="button">Low</button>
+      <button class="ctx-prio-btn ${pv === 0 ? 'active' : ''}" data-ctx="prio:0" type="button">Normal</button>
+      <button class="ctx-prio-btn ${pv > 0 ? 'active' : ''}" data-ctx="prio:1" type="button">High</button>
+    </div>`);
+  }
+
+  items.push(`<div class="pop-sep"></div>`);
+  items.push(`<button class="pop-item" data-ctx="inspect" type="button"><svg class="i"><use href="#i-info"/></svg>Inspect Details</button>`);
+  if(st === 'completed' && !isMissing){
+    items.push(`<button class="pop-item" data-ctx="verify" type="button"><svg class="i"><use href="#i-shield"/></svg>Verify Checksum</button>`);
+  }
+  items.push(`<button class="pop-item" data-ctx="copy" type="button"><svg class="i"><use href="#i-copy"/></svg>Copy Source URL</button>`);
+  if(st === 'active' || st === 'queued' || st === 'paused'){
+    items.push(`<button class="pop-item" data-ctx="cancel" type="button"><svg class="i"><use href="#i-stop"/></svg>Cancel</button>`);
+  }
+  items.push(`<div class="pop-sep"></div>`);
+  items.push(`<button class="pop-item danger" data-ctx="delete" type="button"><svg class="i"><use href="#i-trash"/></svg>Remove / Purge…</button>`);
+
+  const m = $('#ctxMenu');
+  m.innerHTML = items.join('');
+  m.classList.add('open');
+  m.setAttribute('aria-hidden', 'false');
+  const mw = m.offsetWidth || 220, mh = m.offsetHeight || 260;
+  const px = Math.min(window.innerWidth - mw - 10, Math.max(10, x));
+  const py = Math.min(window.innerHeight - mh - 10, Math.max(10, y));
+  m.style.left = px + 'px';
+  m.style.top = py + 'px';
+}
+
+$('#ctxMenu').addEventListener('click', async e => {
+  const b = e.target.closest('[data-ctx]');
+  if(!b || !state.ctxJobId) return;
+  const id = state.ctxJobId;
+  const act = b.dataset.ctx;
+  closeCtxMenu();
+  if(act === 'inspect'){ SFX.glide(); openInspector(id); }
+  else if(act === 'copy'){ const j = state.jobs.find(x => x.id === id); if(j) copyText(j.url, 'URL'); }
+  else if(act === 'verify'){ openInspector(id); setTimeout(() => $('#drVerifyBtn').click(), 120); }
+  else if(act.startsWith('prio:')){
+    const p = parseInt(act.split(':')[1], 10) || 0;
+    try{
+      await api('/api/priority', {id, priority: p});
+      SFX.tap(640); toast(`Priority set to ${prioLabelFor(p)}`);
+      await pollNow();
+    }catch(err){ toast(err.message); }
+  } else {
+    jobAction(act, id);
+  }
+});
+
+/* ═════════════ Secondary Views (Queues, Schedules, Events, Settings) ═════════════ */
 function renderQueues(){
   const grid = $('#queueGrid');
   if(!state.queues.length){
@@ -652,10 +865,10 @@ function renderQueues(){
           Dir: ${esc(q.default_dir || 'Global default')}${q.on_success ? ' · on_success hook' : ''}${q.on_stop ? ' · on_stop hook' : ''}
         </div>
         <div class="sub-acts">
-          <button class="glass c-surface tb-btn" style="height:30px;padding:0 10px;font-size:11.5px" data-qact="pause" data-qname="${esc(q.name)}" type="button">Pause Pool</button>
-          <button class="glass c-emerald tb-btn" style="height:30px;padding:0 10px;font-size:11.5px" data-qact="resume" data-qname="${esc(q.name)}" type="button">Resume Pool</button>
-          <button class="glass c-indigo tb-btn" style="height:30px;padding:0 10px;font-size:11.5px" data-qact="edit" data-qname="${esc(q.name)}" type="button">Edit</button>
-          ${!isDef ? `<button class="glass c-coral tb-btn" style="height:30px;padding:0 10px;font-size:11.5px" data-qact="rm" data-qname="${esc(q.name)}" type="button">Delete</button>` : ''}
+          <button class="glass c-surface tb-btn" style="height:29px;padding:0 10px;font-size:11.5px" data-qact="pause" data-qname="${esc(q.name)}" type="button">Pause Pool</button>
+          <button class="glass c-emerald tb-btn" style="height:29px;padding:0 10px;font-size:11.5px" data-qact="resume" data-qname="${esc(q.name)}" type="button">Resume Pool</button>
+          <button class="glass c-indigo tb-btn" style="height:29px;padding:0 10px;font-size:11.5px" data-qact="edit" data-qname="${esc(q.name)}" type="button">Edit</button>
+          ${!isDef ? `<button class="glass c-coral tb-btn" style="height:29px;padding:0 10px;font-size:11.5px" data-qact="rm" data-qname="${esc(q.name)}" type="button">Delete</button>` : ''}
         </div>
       </div>`;
   }).join('');
@@ -690,6 +903,31 @@ function renderSchedules(){
   }).join('');
 }
 
+function renderEventRowsHtml(list){
+  if(!list.length) return '<div style="font-size:12.5px;opacity:.58;padding:12px 4px">No events recorded yet.</div>';
+  return list.map(e => {
+    const d = parseEvData(e.data);
+    const detail = d.error ? `err=${d.error}` : (Object.keys(d).length ? JSON.stringify(d) : '');
+    const t = (e.type || '').toLowerCase();
+    let tagCls = 'human';
+    if(t.includes('fail') || t.includes('error')) tagCls = 'err';
+    else if(t.includes('complete')) tagCls = 'ok';
+    else if(t.includes('cancel') || t.includes('pause') || t.includes('missing')) tagCls = 'warn';
+    else if(t.includes('prio')) tagCls = 'prio';
+    else if(t.startsWith('schedule')) tagCls = 'sys';
+    return `
+      <div class="event-row">
+        <div class="ev-main">
+          <span class="origin-tag ${tagCls}">${esc(e.type)}</span>
+          ${e.job_id ? `<span class="mono" style="font-size:11px;opacity:.68">${esc(e.job_id.slice(0,8))}</span>` : ''}
+          ${e.queue ? `<span class="cat-tag">${esc(e.queue)}</span>` : ''}
+          ${detail ? `<span class="mono ev-detail">${esc(detail)}</span>` : ''}
+        </div>
+        <span class="mono ev-ts">${esc(fmtTs(e.time))}</span>
+      </div>`;
+  }).join('');
+}
+
 function renderEvents(){
   const list = state.events.filter(e => {
     const t = (e.type || '').toLowerCase();
@@ -699,22 +937,7 @@ function renderEvents(){
     return true;
   });
   $('#evEmpty').style.display = list.length ? 'none' : 'flex';
-  $('#eventList').innerHTML = list.map(e => {
-    const d = parseEvData(e.data);
-    const detail = d.error ? `err=${d.error}` : (Object.keys(d).length ? JSON.stringify(d) : '');
-    const isErr = (e.type || '').includes('fail') || (e.type || '').includes('error');
-    const tagCls = isErr ? 'mcp' : ((e.type || '').startsWith('schedule') ? 'sys' : 'human');
-    return `
-      <div class="event-row">
-        <div style="display:flex;align-items:center;gap:10px;min-width:0;flex-wrap:wrap">
-          <span class="origin-tag ${tagCls}">${esc(e.type)}</span>
-          ${e.job_id ? `<span class="mono" style="font-size:11.5px;opacity:.7">${esc(e.job_id)}</span>` : ''}
-          ${e.queue ? `<span class="cat-tag">${esc(e.queue)}</span>` : ''}
-          ${detail ? `<span class="mono" style="font-size:12px;opacity:.85;word-break:break-all">${esc(detail)}</span>` : ''}
-        </div>
-        <span class="mono" style="font-size:11.5px;opacity:.55">${esc(fmtTs(e.time))}</span>
-      </div>`;
-  }).join('');
+  $('#eventList').innerHTML = list.length ? renderEventRowsHtml(list) : '';
 }
 
 function renderSettings(){
@@ -750,33 +973,16 @@ function renderSettings(){
   $('#tokenInput').value = TOKEN;
   renderMcpSnippet();
   renderDomainRules();
+  renderStatusBarControls();
 }
 
 function renderMcpSnippet(){
   const dir = state.config.download_dir || '~/Downloads';
   const db = state.config.db || 'opendl.db';
-  if(state.mcpMode === 'http'){
-    const obj = {
-      mcpServers: {
-        opendl: {
-          command: 'opendl-mcp',
-          args: ['--http', '--port', '8000', '--root', dir, '--db', db],
-          env: { OPENDL_MCP_TOKEN: '<OPENDL_MCP_TOKEN>' }
-        }
-      }
-    };
-    $('#mcpSnippet').textContent = JSON.stringify(obj, null, 2);
-  } else {
-    const obj = {
-      mcpServers: {
-        opendl: {
-          command: 'opendl-mcp',
-          args: ['--root', dir, '--db', db, '--protocol', 'legacy']
-        }
-      }
-    };
-    $('#mcpSnippet').textContent = JSON.stringify(obj, null, 2);
-  }
+  const obj = state.mcpMode === 'http'
+    ? { mcpServers: { opendl: { command: 'opendl-mcp', args: ['--http', '--port', '8000', '--root', dir, '--db', db], env: { OPENDL_MCP_TOKEN: '<OPENDL_MCP_TOKEN>' } } } }
+    : { mcpServers: { opendl: { command: 'opendl-mcp', args: ['--root', dir, '--db', db, '--protocol', 'legacy'] } } };
+  $('#mcpSnippet').textContent = JSON.stringify(obj, null, 2);
 }
 
 function renderDomainRules(){
@@ -817,25 +1023,32 @@ function populateQueueSelects(){
     el.innerHTML = html;
     if(names.includes(prev)) el.value = prev;
   });
+  const bulkSel = $('#bulkQueueSel');
+  if(bulkSel){
+    bulkSel.innerHTML = '<option value="">Move to queue…</option>' + html;
+  }
 }
 
-/* ═════════════ Navigation & Modals ═════════════ */
+/* ═════════════ Navigation & Overflow Menu ═════════════ */
+function closeMoreMenu(){
+  $('#moreMenu').classList.remove('open');
+  $('#moreMenuBtn').setAttribute('aria-expanded', 'false');
+}
+
 function navigate(view, filter=null){
   state.activeView = view;
   if(filter !== null) state.statusFilter = filter;
+  closeMoreMenu();
+  closeCtxMenu();
   $$('.nav-item, #navSettingsBtn').forEach(b => {
     const isMatch = b.dataset.nav === view && (view !== 'downloads' || b.dataset.filter === state.statusFilter);
     b.classList.toggle('active', isMatch);
   });
   $$('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + view));
-  const isDl = view === 'downloads';
-  $('#searchBox').style.display = isDl ? 'flex' : 'none';
-  $('#pauseAllBtn').style.display = isDl ? 'inline-flex' : 'none';
-  $('#resumeAllBtn').style.display = isDl ? 'inline-flex' : 'none';
-  $('#cancelAllBtn').style.display = isDl ? 'inline-flex' : 'none';
-  $('#purgeDoneBtn').style.display = isDl ? 'inline-flex' : 'none';
+  $('#tbDlGroup').style.display = view === 'downloads' ? 'flex' : 'none';
   setMobileMenu(false);
   updateHeaderMeta();
+  syncBulkBar();
   if(view === 'downloads'){ renderDownloads(); ensureWaveLoop(); }
   else if(view === 'queues') refreshQueues();
   else if(view === 'schedules') refreshSchedules();
@@ -847,6 +1060,41 @@ $$('.nav-item, #navSettingsBtn').forEach(b => b.addEventListener('click', () => 
   SFX.tap(580);
   navigate(b.dataset.nav, b.dataset.filter || null);
 }));
+
+$('#sbQueueFilterList').addEventListener('click', e => {
+  const b = e.target.closest('[data-qfilter]'); if(!b) return;
+  const q = b.dataset.qfilter;
+  state.queueFilter = state.queueFilter === q ? '' : q;
+  SFX.tap(600);
+  navigate('downloads', state.statusFilter);
+  renderSidebarQueueFilters();
+});
+
+$('#activeQueueChip').addEventListener('click', () => {
+  state.queueFilter = '';
+  SFX.tap(520);
+  renderSidebarQueueFilters();
+  updateHeaderMeta();
+  renderDownloads();
+});
+
+$('#missingAlertBtn').addEventListener('click', () => {
+  SFX.tap(600);
+  navigate('downloads', 'missing');
+});
+
+$('#moreMenuBtn').addEventListener('click', e => {
+  e.stopPropagation();
+  closeCtxMenu();
+  const open = $('#moreMenu').classList.toggle('open');
+  $('#moreMenuBtn').setAttribute('aria-expanded', open ? 'true' : 'false');
+  SFX.tap(580);
+});
+
+document.addEventListener('click', e => {
+  if(!e.target.closest('#moreMenuAnchor')) closeMoreMenu();
+  if(!e.target.closest('#ctxMenu') && !e.target.closest('[data-act="ctx"]')) closeCtxMenu();
+});
 
 function setMobileMenu(open){
   $('#sidebar').classList.toggle('mobile-open', !!open);
@@ -863,35 +1111,57 @@ $('#mobileMenuBtn').addEventListener('click', () => { SFX.tap(540); setMobileMen
 if($('#mobileScrim')) $('#mobileScrim').addEventListener('click', () => setMobileMenu(false));
 if($('#mobileSbCloseBtn')) $('#mobileSbCloseBtn').addEventListener('click', () => { SFX.tap(480); setMobileMenu(false); });
 
-function openAddModal(){
+/* ═════════════ Zero-Friction Add Modal (Paste & Drag-Drop Ready) ═════════════ */
+function syncAddAdvLabel(){
+  const open = $('#addAdvPane').classList.contains('open');
+  const suffix = state.addMode === 'batch'
+    ? 'Advanced Options (connections, backend, duplicate policy…)'
+    : 'Advanced Options (connections, backend, duplicate policy, checksum…)';
+  $('#toggleAddAdvBtn').textContent = (open ? '▴ ' : '▸ ') + suffix;
+}
+function setAddMode(mode){
+  state.addMode = mode;
+  $$('#addModal .seg-tab').forEach(x => x.classList.toggle('active', x.dataset.addmode === mode));
+  $('#addSinglePane').style.display = mode === 'single' ? 'block' : 'none';
+  $('#addBatchPane').style.display = mode === 'batch' ? 'block' : 'none';
+  $$('#addModal .single-only-field').forEach(el => { el.style.display = mode === 'single' ? '' : 'none'; });
+  syncAddAdvLabel();
+}
+
+function openAddModal(prefillUrls=null){
   SFX.tap(640);
   populateQueueSelects();
   $('#optDir').value = state.config.download_dir || '';
   $('#optSegs').value = String(state.config.default_connections || 4);
+  if(Array.isArray(prefillUrls) && prefillUrls.length){
+    if(prefillUrls.length === 1){
+      setAddMode('single');
+      $('#urlInput').value = prefillUrls[0];
+    } else {
+      setAddMode('batch');
+      $('#batchArea').value = prefillUrls.join('\n');
+    }
+  }
   $('#addModal').classList.add('open');
-  setTimeout(() => (state.addMode === 'single' ? $('#urlInput') : $('#batchArea')).focus(), 120);
+  setTimeout(() => (state.addMode === 'single' ? $('#urlInput') : $('#batchArea')).focus(), 100);
 }
 function closeModal(id){ $('#' + id).classList.remove('open'); }
-$('#openAddBtn').addEventListener('click', openAddModal);
-$('#emptyAddBtn').addEventListener('click', openAddModal);
+$('#openAddBtn').addEventListener('click', () => openAddModal());
+$('#emptyAddBtn').addEventListener('click', () => openAddModal());
 $$('[data-close]').forEach(b => b.addEventListener('click', () => closeModal(b.dataset.close)));
 $$('.modal-wrap').forEach(wrap => wrap.addEventListener('pointerdown', e => {
   if(e.target === wrap) wrap.classList.remove('open');
 }));
 
-$$('.seg-tab').forEach(t => t.addEventListener('click', () => {
+$$('#addModal .seg-tab').forEach(t => t.addEventListener('click', () => {
   SFX.tap(600);
-  state.addMode = t.dataset.addmode;
-  $$('.seg-tab').forEach(x => x.classList.toggle('active', x === t));
-  $('#addSinglePane').style.display = state.addMode === 'single' ? 'block' : 'none';
-  $('#addBatchPane').style.display = state.addMode === 'batch' ? 'block' : 'none';
+  setAddMode(t.dataset.addmode);
 }));
 
 $('#toggleAddAdvBtn').addEventListener('click', () => {
   SFX.tap(560);
-  const p = $('#addAdvPane');
-  const open = p.classList.toggle('open');
-  $('#toggleAddAdvBtn').textContent = (open ? '▾ ' : '▸ ') + 'Advanced Options (backend, checksum, priority, extract…)';
+  $('#addAdvPane').classList.toggle('open');
+  syncAddAdvLabel();
 });
 
 async function submitAddDownload(){
@@ -928,6 +1198,7 @@ async function submitAddDownload(){
     $('#batchArea').value = '';
     $('#optFilename').value = '';
     $('#optChecksum').value = '';
+    $('#optPriority').value = '0';
     SFX.chime();
     closeModal('addModal');
     navigate('downloads', 'all');
@@ -943,90 +1214,184 @@ async function submitAddDownload(){
       if(nNew) parts.push(`queued ${nNew}`);
       if(nRes) parts.push(`resumed ${nRes}`);
       if(nSkip) parts.push(`skipped ${nSkip}`);
-      msg = parts.join(', ') || `Processed ${items.length} downloads`;
+      msg = parts.join(', ') || `Added ${items.length} downloads`;
+    } else if(added && added.duplicate){
+      const act = added.duplicate_action || '';
+      const lbl = added.filename || added.id;
+      if(act === 'resumed' || act === 'resumed_existing') msg = `Resuming existing: ${lbl}`;
+      else if(act === 'existing_active' || act === 'existing_queued') msg = `Already in queue: ${lbl}`;
+      else msg = `Already exists: ${lbl}`;
     } else {
-      msg = `Queued ${added ? (added.filename || 'download') : 'download'}`;
-      if(added && added.duplicate){
-        const act = added.duplicate_action || 'existing';
-        const lbl = added.filename || added.id;
-        if(act === 'resumed' || act === 'resumed_existing' || act === 'retrying_existing') msg = `Resuming existing: ${lbl}`;
-        else if(act === 'existing_active' || act === 'existing_queued' || act === 'already_active' || act === 'already_queued') msg = `Already in queue: ${lbl}`;
-        else if(act === 'already_completed' || act.startsWith('existing_') || act.startsWith('skipped_')) msg = `Already exists (skipped): ${lbl}`;
-        else if(act === 'renamed_duplicate') msg = `Renamed duplicate: ${lbl}`;
-        else if(act === 'overwrote_existing') msg = `Overwriting: ${lbl}`;
-      }
+      msg = `Queued ${added ? (added.filename || added.id) : 'download'}`;
     }
-    toast(
-      msg,
-      added ? 'Inspect' : 'OK',
-      added ? () => openInspector(added.id) : null
-    );
+    toast(msg);
   }catch(e){ toast(e.message); }
 }
 $('#confirmAddBtn').addEventListener('click', submitAddDownload);
 $('#urlInput').addEventListener('keydown', e => { if(e.key === 'Enter'){ e.preventDefault(); submitAddDownload(); } });
 
-/* ═════════════ Slide-Over Transfer Inspector (Real Segments + Controls) ═════════════ */
+/* Global Paste (Ctrl+V anywhere) & Drag-and-Drop */
+document.addEventListener('paste', e => {
+  const tag = document.activeElement ? document.activeElement.tagName : '';
+  if(tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if($('.modal-wrap.open')) return;
+  const text = (e.clipboardData || window.clipboardData)?.getData('text') || '';
+  const urls = extractUrlsFromText(text);
+  if(urls.length){
+    e.preventDefault();
+    openAddModal(urls);
+    toast(`Detected ${urls.length} link(s) from clipboard`);
+  }
+});
+
+let dragDepth = 0;
+document.addEventListener('dragenter', e => {
+  e.preventDefault();
+  dragDepth++;
+  $('#dropOverlay').classList.add('show');
+});
+document.addEventListener('dragover', e => { e.preventDefault(); });
+document.addEventListener('dragleave', e => {
+  e.preventDefault();
+  dragDepth = Math.max(0, dragDepth - 1);
+  if(dragDepth === 0) $('#dropOverlay').classList.remove('show');
+});
+document.addEventListener('drop', async e => {
+  e.preventDefault();
+  dragDepth = 0;
+  $('#dropOverlay').classList.remove('show');
+  const dt = e.dataTransfer;
+  if(!dt) return;
+  if(dt.files && dt.files.length){
+    const file = dt.files[0];
+    try{
+      const content = await file.text();
+      const urls = extractUrlsFromText(content);
+      if(urls.length){
+        openAddModal(urls);
+        toast(`Loaded ${urls.length} URL(s) from ${file.name}`);
+        return;
+      }
+    }catch(_){}
+  }
+  const raw = dt.getData('text/uri-list') || dt.getData('text/plain') || '';
+  const urls = extractUrlsFromText(raw);
+  if(urls.length){
+    openAddModal(urls);
+    toast(`Ready to download ${urls.length} link(s)`);
+  }
+});
+
+/* ═════════════ Smart Auto-Save Inspector Drawer (Overview + Job Events) ═════════════ */
+function setInspectorTab(tab){
+  state.drTab = tab;
+  $$('#drTabs .seg-tab').forEach(b => b.classList.toggle('active', b.dataset.drtab === tab));
+  $('#drOverviewPane').style.display = tab === 'overview' ? 'block' : 'none';
+  $('#drEventsPane').style.display = tab === 'events' ? 'block' : 'none';
+  if(tab === 'events') renderInspectorEvents();
+}
+$$('#drTabs .seg-tab').forEach(b => b.addEventListener('click', () => {
+  SFX.tap(580);
+  setInspectorTab(b.dataset.drtab);
+}));
+
+function renderInspectorEvents(){
+  if(!state.selectedId) return;
+  const evs = state.events.filter(e => e.job_id === state.selectedId);
+  $('#drEventList').innerHTML = renderEventRowsHtml(evs);
+}
+
 function renderInspectorData(j){
   if(!j) return;
   const title = j.filename || j.url || j.id;
   if($('#drTitle').textContent !== title) $('#drTitle').textContent = title;
+  $('#drSubId').textContent = `INSPECTOR · ${(j.id || '').slice(0, 8)}`;
 
-  const segs = Array.isArray(j.segments) && j.segments.length
-    ? j.segments
-    : [Math.min(100, Math.max(0, Number(j.progress) || 0))];
-  const lbl = `${segs.length} segment${segs.length > 1 ? 's' : ''} · ${j.connections || 4}x`;
-  if($('#drSegLbl').textContent !== lbl) $('#drSegLbl').textContent = lbl;
-
-  const cg = $('#drChunks');
-  if(cg.children.length !== segs.length){
-    cg.innerHTML = segs.map(c => `<div class="chunk" title="${Number(c).toFixed(1)}%"><i style="--w:${Number(c).toFixed(1)}%"></i></div>`).join('');
-  } else {
-    segs.forEach((c, idx) => {
-      const box = cg.children[idx];
-      const pctStr = Number(c).toFixed(1) + '%';
-      box.title = pctStr;
-      box.firstElementChild.style.setProperty('--w', pctStr);
-    });
+  const st = j.status;
+  const isMissing = st === 'completed' && Boolean(j.file_missing);
+  const showSegs = st === 'active' || (st === 'paused' && (j.progress || 0) > 0);
+  $('#drSegWrap').style.display = showSegs ? 'block' : 'none';
+  if(showSegs){
+    const segs = Array.isArray(j.segments) && j.segments.length
+      ? j.segments
+      : [Math.min(100, Math.max(0, Number(j.progress) || 0))];
+    const lbl = `${segs.length} segment${segs.length > 1 ? 's' : ''} · ${j.connections || 4}x`;
+    if($('#drSegLbl').textContent !== lbl) $('#drSegLbl').textContent = lbl;
+    const cg = $('#drChunks');
+    if(cg.children.length !== segs.length){
+      cg.innerHTML = segs.map(c => `<div class="chunk" title="${Number(c).toFixed(1)}%"><i style="--w:${Number(c).toFixed(1)}%"></i></div>`).join('');
+    } else {
+      segs.forEach((c, idx) => {
+        const box = cg.children[idx];
+        const pctStr = Number(c).toFixed(1) + '%';
+        box.title = pctStr;
+        box.firstElementChild.style.setProperty('--w', pctStr);
+      });
+    }
   }
 
-  const meta = j.meta && typeof j.meta === 'object' ? j.meta : {};
-  const isMissing = j.status === 'completed' && Boolean(j.file_missing);
-  const originTxt = meta.origin === 'mcp' ? `MCP Agent (${meta.actor || 'opendl-mcp'})` : (meta.origin === 'human' ? 'Human (Web UI)' : 'OpenDL');
-  const kvRows = [
-    ['ID', j.id],
-    ['Status', isMissing ? 'completed (file missing on disk)' : j.status],
-    ['Origin', originTxt],
-    ['Queue / Priority', `${j.queue} · ${j.priority_label || prioLabelFor(j.priority)}`],
-    ['Engine', `${j.backend} (${j.protocol})`],
-    ...(j.category ? [['Category', j.category]] : []),
-    ['Save Path', j.dest || '—'],
-    ['Transferred', `${fmtBytes(j.downloaded)} / ${j.total ? fmtBytes(j.total) : '?'} (${(j.progress||0).toFixed(1)}%)`],
-    ...(j.status === 'active' ? [['Speed / ETA', `${fmtSpeed(j.speed)} · ETA ${fmtEta(j)}`]] : []),
-    ...(j.status === 'completed' && j.duration ? [['Duration', `${j.duration < 60 ? j.duration.toFixed(1) + 's' : Math.round(j.duration) + 's'}`]] : []),
-    ...(j.status === 'completed' && j.avg_speed ? [['Avg Speed', fmtSpeed(j.avg_speed)]] : []),
-    ...(j.speed_limit ? [['Speed Cap', fmtSpeed(j.speed_limit)]] : []),
-    ...(j.checksum ? [['Checksum', `${j.checksum_type}: ${j.checksum}`]] : []),
-    ...(j.status === 'failed' && j.retry_count ? [['Retries', String(j.retry_count)]] : []),
-    ...(j.error ? [['Error', j.error]] : []),
-    ['URL', j.url]
-  ];
+  // Status-aware alert banner (Missing / Failed)
+  const alertEl = $('#drAlert');
+  if(isMissing){
+    alertEl.className = 'dr-alert warn';
+    alertEl.style.display = 'flex';
+    alertEl.innerHTML = `<svg class="i" style="flex:none;margin-top:1px"><use href="#i-warn"/></svg><span>File missing on disk (deleted or moved externally). Click <strong>Re-download</strong> below to fetch it again.</span>`;
+  } else if(st === 'failed' && j.error){
+    alertEl.className = 'dr-alert err';
+    alertEl.style.display = 'flex';
+    alertEl.innerHTML = `<svg class="i" style="flex:none;margin-top:1px"><use href="#i-error-circle"/></svg><span>${esc(j.error)}</span>`;
+  } else {
+    alertEl.style.display = 'none';
+  }
+
+  // Status-aware metadata (hide meaningless/default fields)
+  const kvRows = [];
+  kvRows.push(['Status', isMissing ? 'missing on disk (deleted or moved)' : st]);
+  if(st === 'active'){
+    kvRows.push(['Transferred', `${fmtBytes(j.downloaded)} / ${j.total ? fmtBytes(j.total) : '?'} (${(j.progress||0).toFixed(1)}%)`]);
+    kvRows.push(['Speed / ETA', `${fmtSpeed(j.speed)}${fmtEta(j) ? ' · ETA ' + fmtEta(j) : ''}`]);
+    const engParts = [...new Set([j.backend, j.protocol].filter(Boolean))];
+    kvRows.push(['Engine', `${engParts.join(' · ')} · ${j.connections || 4} conns`]);
+  } else if(st === 'paused' || st === 'queued'){
+    if((j.progress || 0) > 0) kvRows.push(['Progress', `${fmtBytes(j.downloaded)} / ${j.total ? fmtBytes(j.total) : '?'} (${(j.progress||0).toFixed(1)}%)`]);
+    else if(j.total > 0) kvRows.push(['Size', fmtBytes(j.total)]);
+  } else if(st === 'completed'){
+    if(j.total || j.downloaded) kvRows.push(['Size', fmtBytes(j.total || j.downloaded)]);
+    if(j.finished) kvRows.push(['Completed', fmtDateTs(j.finished)]);
+    if(j.duration) kvRows.push(['Duration', fmtDur(j.duration)]);
+    if(j.avg_speed) kvRows.push(['Avg Speed', fmtSpeed(j.avg_speed)]);
+  } else if(st === 'failed'){
+    if(j.error) kvRows.push(['Error', j.error]);
+    if(j.retry_count) kvRows.push(['Retries', String(j.retry_count)]);
+  }
+  if(j.speed_limit) kvRows.push(['Speed Cap', fmtSpeed(j.speed_limit)]);
+  if(j.checksum) kvRows.push(['Checksum', `${j.checksum_type}: ${j.checksum}`]);
+  if(j.dest) kvRows.push(['Save Path', j.dest]);
+  kvRows.push(['URL', j.url]);
+
   $('#drMeta').innerHTML = kvRows.map(([k, v]) => {
-    const style = (k === 'Error' && j.error) ? ' style="color:var(--cor-acc)"' : (k === 'Status' && isMissing ? ' style="color:var(--amb-acc)"' : '');
+    const style = (k === 'Error') ? ' style="color:var(--cor-acc);font-weight:700"'
+                : (k === 'Status' && isMissing ? ' style="color:var(--amb-acc);font-weight:700"' : '');
     return `<div class="kv"><span>${esc(k)}</span><span class="mono"${style}>${esc(v)}</span></div>`;
   }).join('');
 
+  // Show quick controls only for non-completed jobs
+  $('#drControlsBox').style.display = st === 'completed' ? 'none' : 'block';
+  const pv = Number(j.priority) || 0;
+  const prioNorm = pv > 0 ? 1 : (pv < 0 ? -1 : 0);
+  $$('#drPrioGroup .seg-fbtn').forEach(b => b.classList.toggle('active', parseInt(b.dataset.drprio, 10) === prioNorm));
+
+  const capKB = j.speed_limit ? Math.round(j.speed_limit / KB) : 0;
+  $$('[data-drcap]').forEach(b => b.classList.toggle('on', parseInt(b.dataset.drcap, 10) === capKB));
+
   if($('#drawer').dataset.jobId !== j.id){
     $('#drawer').dataset.jobId = j.id;
-    $('#drLimitKB').value = j.speed_limit ? Math.round(j.speed_limit / KB) : 0;
+    $('#drLimitKB').value = capKB;
     populateQueueSelects();
     $('#drEditQueue').value = j.queue || 'default';
-    const pv = Number(j.priority) || 0;
-    $('#drEditPrio').value = pv > 0 ? '1' : (pv < 0 ? '-1' : '0');
     $('#drChecksumBox').style.display = 'none';
   }
 
-  const st = j.status;
   const toggleBtn = $('#drToggleBtn');
   if(st === 'active' || st === 'queued'){
     toggleBtn.style.display = 'inline-flex'; toggleBtn.textContent = 'Pause';
@@ -1041,6 +1406,8 @@ function renderInspectorData(j){
   retryBtn.textContent = isMissing ? 'Re-download' : 'Retry';
   $('#drVerifyBtn').style.display = (st === 'completed' && !isMissing) ? 'inline-flex' : 'none';
   $('#drCancelBtn').style.display = (st === 'active' || st === 'queued' || st === 'paused') ? 'inline-flex' : 'none';
+
+  if(state.drTab === 'events') renderInspectorEvents();
 }
 
 async function fetchInspectorDetail(id){
@@ -1055,13 +1422,14 @@ async function fetchInspectorDetail(id){
 
 async function openInspector(id){
   state.selectedId = id;
+  setInspectorTab('overview');
   const j = state.jobs.find(x => x.id === id) || state.selectedDetail;
   if(j) renderInspectorData(j);
   $('#drawerBg').classList.add('open');
   $('#drawer').classList.add('open');
   $('#drawer').setAttribute('aria-hidden', 'false');
   renderDownloads();
-  await fetchInspectorDetail(id);
+  await Promise.all([fetchInspectorDetail(id), refreshEvents()]);
 }
 
 function closeInspector(){
@@ -1076,7 +1444,47 @@ function closeInspector(){
 $('#drClose').addEventListener('click', closeInspector);
 $('#drawerBg').addEventListener('click', closeInspector);
 
-/* ═════════════ Job & Toolbar Operations ═════════════ */
+/* Instant Auto-Save Controls inside Inspector */
+$('#drPrioGroup').addEventListener('click', async e => {
+  const b = e.target.closest('[data-drprio]');
+  if(!b || !state.selectedId) return;
+  const p = parseInt(b.dataset.drprio, 10) || 0;
+  try{
+    await api('/api/priority', {id: state.selectedId, priority: p});
+    SFX.tap(640); toast(`Priority: ${prioLabelFor(p)}`);
+    await pollNow();
+    await fetchInspectorDetail(state.selectedId);
+  }catch(err){ toast(err.message); }
+});
+
+$('#drEditQueue').addEventListener('change', async e => {
+  if(!state.selectedId) return;
+  const q = e.target.value;
+  try{
+    await api('/api/job_edit', {id: state.selectedId, queue: q});
+    SFX.tap(640); toast(`Moved to queue "${q}"`);
+    await pollNow();
+    await fetchInspectorDetail(state.selectedId);
+  }catch(err){ toast(err.message); }
+});
+
+async function applyInspectorLimitKB(kb){
+  if(!state.selectedId) return;
+  const val = Math.max(0, parseInt(kb, 10) || 0);
+  $('#drLimitKB').value = val;
+  try{
+    await api('/api/limit', {id: state.selectedId, bytes_per_sec: val * KB});
+    SFX.tap(val ? 560 : 700);
+    toast(val > 0 ? `Per-file cap: ${fmtSpeed(val * KB)}` : 'Per-file cap removed');
+    await pollNow();
+    await fetchInspectorDetail(state.selectedId);
+  }catch(err){ toast(err.message); }
+}
+$$('[data-drcap]').forEach(b => b.addEventListener('click', () => applyInspectorLimitKB(b.dataset.drcap)));
+$('#drApplyLimitBtn').addEventListener('click', () => applyInspectorLimitKB($('#drLimitKB').value));
+$('#drLimitKB').addEventListener('keydown', e => { if(e.key === 'Enter'){ e.preventDefault(); applyInspectorLimitKB($('#drLimitKB').value); } });
+
+/* ═════════════ Job, Table Sort, Multi-Select & Bulk Operations ═════════════ */
 async function jobAction(act, id){
   try{
     if(act === 'pause') await api('/api/pause', {id});
@@ -1095,6 +1503,7 @@ async function jobAction(act, id){
         onOk: async (purge) => {
           try{
             await api('/api/rm', {id, purge});
+            state.checkedIds.delete(id);
             if(state.selectedId === id) closeInspector();
             SFX.tap(440);
             toast(purge ? 'Removed & purged file' : 'Removed record');
@@ -1110,17 +1519,127 @@ async function jobAction(act, id){
   }catch(e){ toast(e.message); }
 }
 
-$('#dlBody').addEventListener('click', e => {
-  const actBtn = e.target.closest('[data-act]'), row = e.target.closest('.dl-row');
-  if(!row) return;
-  const id = (actBtn || row).dataset.id;
-  if(!actBtn){ SFX.glide(); openInspector(id); return; }
-  e.stopPropagation();
-  const act = actBtn.dataset.act;
-  if(act === 'inspect'){ SFX.glide(); openInspector(id); }
-  else jobAction(act, id);
+/* Column Header Sorting */
+$$('.dl-table th.sortable').forEach(th => th.addEventListener('click', () => {
+  const k = th.dataset.sort;
+  if(state.sortBy === k) state.sortDir = state.sortDir === 'asc' ? 'desc' : 'asc';
+  else { state.sortBy = k; state.sortDir = (k === 'name' || k === 'status') ? 'asc' : 'desc'; }
+  localStorage.setItem('opendl_sort_by', state.sortBy);
+  localStorage.setItem('opendl_sort_dir', state.sortDir);
+  SFX.tap(600);
+  renderDownloads();
+}));
+
+/* Row Click, Checkbox (with Shift+Click range), Context Menu */
+$('#chkAll').addEventListener('change', e => {
+  if(e.target.checked) state.visibleIds.forEach(id => state.checkedIds.add(id));
+  else state.visibleIds.forEach(id => state.checkedIds.delete(id));
+  SFX.tap(580);
+  renderDownloads();
 });
 
+$('#dlBody').addEventListener('click', e => {
+  const row = e.target.closest('.dl-row');
+  if(!row) return;
+  const id = row.dataset.id;
+
+  const chk = e.target.closest('.js-chk');
+  if(chk || e.target.closest('.col-chk')){
+    e.stopPropagation();
+    const idx = state.visibleIds.indexOf(id);
+    const want = chk ? chk.checked : !state.checkedIds.has(id);
+    if(e.shiftKey && state.lastCheckedIdx !== null && idx !== -1){
+      const lo = Math.min(state.lastCheckedIdx, idx), hi = Math.max(state.lastCheckedIdx, idx);
+      for(let i = lo; i <= hi; i++){
+        if(want) state.checkedIds.add(state.visibleIds[i]);
+        else state.checkedIds.delete(state.visibleIds[i]);
+      }
+    } else {
+      if(want) state.checkedIds.add(id);
+      else state.checkedIds.delete(id);
+    }
+    state.lastCheckedIdx = idx;
+    SFX.tap(want ? 640 : 500);
+    renderDownloads();
+    return;
+  }
+
+  const actBtn = e.target.closest('[data-act]');
+  if(actBtn){
+    e.stopPropagation();
+    const act = actBtn.dataset.act;
+    if(act === 'ctx'){
+      const r = actBtn.getBoundingClientRect();
+      openCtxMenu(id, r.right - 210, r.bottom + 6);
+    } else {
+      jobAction(act, id);
+    }
+    return;
+  }
+  SFX.glide();
+  openInspector(id);
+});
+
+$('#dlBody').addEventListener('contextmenu', e => {
+  const row = e.target.closest('.dl-row');
+  if(!row) return;
+  e.preventDefault();
+  openCtxMenu(row.dataset.id, e.clientX, e.clientY);
+});
+
+/* Floating Bulk Action Bar */
+$('#bulkClearBtn').addEventListener('click', () => { state.checkedIds.clear(); renderDownloads(); });
+$$('[data-bulk]').forEach(b => b.addEventListener('click', async () => {
+  const ids = [...state.checkedIds];
+  if(!ids.length) return;
+  const act = b.dataset.bulk;
+  if(act === 'delete'){
+    openConfirm({
+      title: `Remove ${ids.length} Download(s)`,
+      msg: `Remove ${ids.length} selected download(s) from OpenDL?`,
+      checkLabel: 'Also delete downloaded / partial files from disk (purge)',
+      checkDefault: false,
+      okText: 'Remove Selected',
+      onOk: async (purge) => {
+        try{
+          await Promise.all(ids.map(id => api('/api/rm', {id, purge})));
+          if(state.selectedId && ids.includes(state.selectedId)) closeInspector();
+          state.checkedIds.clear();
+          SFX.tap(440);
+          toast(`Removed ${ids.length} download(s)`);
+          await pollNow();
+        }catch(err){ toast(err.message); }
+      }
+    });
+    return;
+  }
+  try{
+    if(act === 'pause') await Promise.all(ids.map(id => api('/api/pause', {id})));
+    else if(act === 'resume') await Promise.all(ids.map(id => api('/api/resume', {id})));
+    else if(act === 'prio_high') await Promise.all(ids.map(id => api('/api/priority', {id, priority: 1})));
+    else if(act === 'prio_normal') await Promise.all(ids.map(id => api('/api/priority', {id, priority: 0})));
+    else if(act === 'prio_low') await Promise.all(ids.map(id => api('/api/priority', {id, priority: -1})));
+    SFX.tap(640);
+    toast(`Updated ${ids.length} download(s)`);
+    await pollNow();
+  }catch(err){ toast(err.message); }
+}));
+
+$('#bulkQueueSel').addEventListener('change', async e => {
+  const q = e.target.value;
+  if(!q) return;
+  const ids = [...state.checkedIds];
+  e.target.value = '';
+  if(!ids.length) return;
+  try{
+    await Promise.all(ids.map(id => api('/api/job_edit', {id, queue: q})));
+    SFX.tap(640);
+    toast(`Moved ${ids.length} download(s) to "${q}"`);
+    await pollNow();
+  }catch(err){ toast(err.message); }
+});
+
+/* Inspector Footer Buttons */
 $('#drToggleBtn').addEventListener('click', () => {
   const j = state.selectedDetail || state.jobs.find(x => x.id === state.selectedId);
   if(!j) return;
@@ -1141,33 +1660,6 @@ $('#drCopyBtn').addEventListener('click', () => {
   if(j) copyText(j.url, 'URL');
 });
 
-$('#drApplyLimitBtn').addEventListener('click', async () => {
-  if(!state.selectedId) return;
-  const kb = Math.max(0, parseInt($('#drLimitKB').value, 10) || 0);
-  try{
-    await api('/api/limit', {id: state.selectedId, bytes_per_sec: kb * KB});
-    SFX.tap(620);
-    toast(kb > 0 ? `Per-file cap: ${kb} KB/s` : 'Per-file speed cap removed');
-    await pollNow();
-    await fetchInspectorDetail(state.selectedId);
-  }catch(e){ toast(e.message); }
-});
-
-$('#drSaveEditBtn').addEventListener('click', async () => {
-  if(!state.selectedId) return;
-  try{
-    await api('/api/job_edit', {
-      id: state.selectedId,
-      queue: $('#drEditQueue').value,
-      priority: parseInt($('#drEditPrio').value, 10) || 0
-    });
-    SFX.tap(650);
-    toast('Job updated');
-    await pollNow();
-    await fetchInspectorDetail(state.selectedId);
-  }catch(e){ toast(e.message); }
-});
-
 $('#drVerifyBtn').addEventListener('click', async () => {
   if(!state.selectedId) return;
   const box = $('#drChecksumBox');
@@ -1185,17 +1677,33 @@ $('#drVerifyBtn').addEventListener('click', async () => {
   }catch(e){ box.textContent = e.message; }
 });
 
-/* Bulk Toolbar */
+/* Top Toolbar & Overflow Actions */
 $('#filterInput').addEventListener('input', e => { state.searchQuery = e.target.value; renderDownloads(); });
 $('#pauseAllBtn').addEventListener('click', async () => {
-  try{ const r = await api('/api/pause_all', {}); SFX.tap(460); toast(`Paused ${r.count || 0} transfer(s)`); await pollNow(); }
-  catch(e){ toast(e.message); }
+  try{
+    const body = state.queueFilter ? {queue: state.queueFilter} : {};
+    const r = await api('/api/pause_all', body);
+    SFX.tap(460); toast(`Paused ${r.count || 0} transfer(s)`); await pollNow();
+  }catch(e){ toast(e.message); }
 });
 $('#resumeAllBtn').addEventListener('click', async () => {
-  try{ const r = await api('/api/resume_all', {}); SFX.tap(680); toast(`Resumed ${r.count || 0} transfer(s)`); await pollNow(); }
-  catch(e){ toast(e.message); }
+  try{
+    const body = state.queueFilter ? {queue: state.queueFilter} : {};
+    const r = await api('/api/resume_all', body);
+    SFX.tap(680); toast(`Resumed ${r.count || 0} transfer(s)`); await pollNow();
+  }catch(e){ toast(e.message); }
+});
+$('#retryFailedBtn').addEventListener('click', async () => {
+  closeMoreMenu();
+  const failed = state.jobs.filter(j => j.status === 'failed');
+  if(!failed.length){ toast('No failed downloads to retry'); return; }
+  try{
+    await Promise.all(failed.map(j => api('/api/refresh', {id: j.id})));
+    SFX.tap(660); toast(`Retrying ${failed.length} failed download(s)`); await pollNow();
+  }catch(e){ toast(e.message); }
 });
 $('#cancelAllBtn').addEventListener('click', () => {
+  closeMoreMenu();
   openConfirm({
     title: 'Cancel All Transfers',
     msg: 'Cancel all active, queued, and paused downloads? Partial files are preserved so you can retry later.',
@@ -1207,17 +1715,44 @@ $('#cancelAllBtn').addEventListener('click', () => {
   });
 });
 $('#purgeDoneBtn').addEventListener('click', () => {
+  closeMoreMenu();
   openConfirm({
-    title: 'Purge Finished Records',
+    title: 'Clear Finished Records',
     msg: 'Remove all completed, failed, and canceled entries from the download list.',
     checkLabel: 'Also delete downloaded files from disk',
     checkDefault: false,
-    okText: 'Purge',
+    okText: 'Clear Finished',
     onOk: async (remove_files) => {
-      try{ const r = await api('/api/purge_completed', {remove_files}); SFX.tap(480); toast(`Purged ${r.count || 0} record(s)`); await pollNow(); }
+      try{ const r = await api('/api/purge_completed', {remove_files}); SFX.tap(480); toast(`Cleared ${r.count || 0} record(s)`); await pollNow(); }
       catch(e){ toast(e.message); }
     }
   });
+});
+
+/* Bottom Status Bar: 1-Click Sequential Mode & Speed Cap */
+async function toggleSequentialMode(){
+  const cur = state.stats.max_concurrent ?? state.config.max_concurrent ?? 4;
+  const target = cur > 1 ? 1 : Math.max(2, state.prevConc || 4);
+  if(cur > 1){
+    state.prevConc = cur;
+    localStorage.setItem('opendl_prev_conc', String(cur));
+  }
+  try{
+    const r = await api('/api/concurrency', {value: target});
+    if(r.ok){
+      state.stats.max_concurrent = r.max_concurrent;
+      state.config.max_concurrent = r.max_concurrent;
+      SFX.tap(target === 1 ? 520 : 680);
+      renderSettings(); updateHeaderMeta(); renderStatusBarControls();
+      toast(target === 1 ? 'Sequential 1-by-1 mode ON' : `Parallel mode ON (up to ${target})`);
+    }
+  }catch(e){ toast(e.message); }
+}
+$('#seqModeBtn').addEventListener('click', toggleSequentialMode);
+$('#barCapSel').addEventListener('change', e => {
+  const v = parseInt(e.target.value, 10) || 0;
+  SFX.tap(v ? 520 : 700);
+  updateConfig({speed_limit: v}, v ? `Global speed cap: ${fmtSpeed(v)}` : 'Global speed cap lifted');
 });
 
 /* ═════════════ Queues, Schedules, Events & Settings Handlers ═════════════ */
@@ -1344,15 +1879,15 @@ $('#evFilterGroup').addEventListener('click', e => {
 $('#refreshEvBtn').addEventListener('click', () => { SFX.tap(600); refreshEvents(); });
 $('#exportEvBtn').addEventListener('click', () => copyText(JSON.stringify(state.events, null, 2), 'Events JSON'));
 
-/* Settings & Quick Controls */
+/* Settings & Appearance */
 $('#themeGrid').addEventListener('click', e => {
   const sw = e.target.closest('[data-tidx]'); if(!sw) return;
-  SFX.chime(); applyTheme(parseInt(sw.dataset.tidx, 10), true, sw);
+  SFX.chime(); applyTheme(parseInt(sw.dataset.tidx, 10));
 });
 function cycleTheme(){
   const prev = state.themeIdx, next = (state.themeIdx + 1) % THEMES.length;
-  SFX.chime(); applyTheme(next, true, $('#quickThemeBtn'));
-  toast(`Theme · ${THEMES[next].name}`, 'Undo', () => { SFX.chime(); applyTheme(prev, true, $('#quickThemeBtn')); });
+  SFX.chime(); applyTheme(next);
+  toast(`Theme · ${THEMES[next].name}`, 'Undo', () => { SFX.chime(); applyTheme(prev); });
 }
 $('#quickThemeBtn').addEventListener('click', cycleTheme);
 
@@ -1410,12 +1945,6 @@ $('#globalCapSel').addEventListener('change', e => {
   const v = parseInt(e.target.value, 10) || 0;
   SFX.tap(v ? 500 : 700);
   updateConfig({speed_limit: v}, v ? `Global cap: ${fmtSpeed(v)}` : 'Global cap lifted');
-});
-$('#miniSpeedCard').addEventListener('click', () => {
-  const cur = Number(state.config.speed_limit) || 0;
-  const next = cur > 0 ? 0 : 12 * MB;
-  SFX.tap(next ? 480 : 700);
-  updateConfig({speed_limit: next}, next ? 'Eco speed cap: 12 MB/s' : 'Speed cap lifted');
 });
 $('#saveDirBtn').addEventListener('click', () => {
   const d = $('#defDirInput').value.trim();
@@ -1575,12 +2104,24 @@ document.addEventListener('webkitfullscreenchange', updateFullscreenUI);
 addEventListener('keydown', e => {
   if(e.key === 'Escape'){
     ['addModal','queueModal','schedModal','authModal','confirmModal'].forEach(closeModal);
-    closeInspector();
+    closeMoreMenu();
+    closeCtxMenu();
+    if(state.selectedId) closeInspector();
+    else if(state.checkedIds.size){ state.checkedIds.clear(); renderDownloads(); }
     setMobileMenu(false);
+    return;
   }
   const tag = document.activeElement ? document.activeElement.tagName : '';
   if(tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && state.activeView === 'downloads'){
+    e.preventDefault();
+    state.visibleIds.forEach(id => state.checkedIds.add(id));
+    renderDownloads();
+    return;
+  }
+  if(e.ctrlKey || e.metaKey || e.altKey) return;
   if(e.key === 'n' || e.key === 'N'){ e.preventDefault(); openAddModal(); }
+  else if(e.key === 'q' || e.key === 'Q'){ toggleSequentialMode(); }
   else if(e.key === 'g' || e.key === 'G'){ cycleTheme(); }
   else if(e.key === 's' || e.key === 'S'){ SFX.tap(580); navigate('settings'); }
   else if(e.key === 'f' || e.key === 'F'){ e.preventDefault(); toggleFullscreen(); }
@@ -1588,7 +2129,7 @@ addEventListener('keydown', e => {
   else if(e.key === '/'){ e.preventDefault(); navigate('downloads', state.statusFilter); $('#filterInput').focus(); }
 });
 
-/* ═════════════ Live Polling & 60fps Wave/Progress Interpolation ═════════════ */
+/* ═════════════ Live Polling & 60fps Wave Interpolation ═════════════ */
 async function refreshQueues(){
   try{
     const r = await api('/api/queues');
@@ -1604,7 +2145,12 @@ async function refreshSchedules(){
 async function refreshEvents(){
   try{
     const r = await api('/api/events?limit=100');
-    if(r.ok){ state.events = r.data || []; if(state.activeView==='events') renderEvents(); renderCounts(); }
+    if(r.ok){
+      state.events = r.data || [];
+      if(state.activeView==='events') renderEvents();
+      if(state.selectedId && state.drTab === 'events') renderInspectorEvents();
+      renderCounts();
+    }
   }catch(_){}
 }
 async function refreshConfig(){
@@ -1616,8 +2162,8 @@ async function refreshConfig(){
 
 let pollingInFlight = false, lastPollSig = '';
 function _snapSig(stats, jobs){
-  const s = `${stats.total||0}:${stats.active||0}:${stats.queued||0}:${stats.paused||0}:${stats.completed||0}:${stats.failed||0}:${stats.canceled||0}:${stats.downloading_bytes_per_sec||0}:${stats.max_concurrent||0}`;
-  const j = jobs.map(x => `${x.id}:${x.status}:${x.downloaded}:${x.total}:${x.speed}:${x.error||''}:${x.filename||''}:${x.connections}:${x.queue||''}:${x.priority||0}:${x.backend||''}:${x.category||''}:${x.speed_limit||0}`).join('|');
+  const s = `${stats.total||0}:${stats.active||0}:${stats.queued||0}:${stats.paused||0}:${stats.completed||0}:${stats.failed||0}:${stats.canceled||0}:${stats.missing||0}:${stats.downloading_bytes_per_sec||0}:${stats.max_concurrent||0}`;
+  const j = jobs.map(x => `${x.id}:${x.status}:${x.downloaded}:${x.total}:${x.speed}:${x.error||''}:${x.filename||''}:${x.connections}:${x.queue||''}:${x.priority||0}:${x.backend||''}:${x.category||''}:${x.speed_limit||0}:${x.file_missing?1:0}`).join('|');
   return s + '||' + j;
 }
 async function pollNow(){
@@ -1630,7 +2176,7 @@ async function pollNow(){
     if(!data) return;
     setConnState('ok', 'Daemon live');
     state.stats = data.stats || state.stats;
-    state.jobs = (data.jobs || []).slice().sort((a, b) => (b.created || 0) - (a.created || 0));
+    state.jobs = (data.jobs || []).slice();
     if(data.config) Object.assign(state.config, data.config);
 
     const nowPerf = performance.now();
@@ -1641,7 +2187,7 @@ async function pollNow(){
     if(spd > state.peakSpeed) state.peakSpeed = spd;
     const prevSpd = state.throughput[state.throughput.length - 1] || 0;
     state.throughput.push(spd);
-    if(state.throughput.length > 48) state.throughput.shift();
+    if(state.throughput.length > 40) state.throughput.shift();
 
     const sig = _snapSig(state.stats, state.jobs);
     const changed = sig !== lastPollSig;
@@ -1652,9 +2198,7 @@ async function pollNow(){
       if(state.activeView === 'downloads') renderDownloads();
       else if(state.activeView === 'queues') renderQueues();
     }
-    if(changed || spd > 0 || prevSpd > 0){
-      renderSpark();
-    }
+    if(changed || spd > 0 || prevSpd > 0) renderSpark();
     ensureWaveLoop();
 
     if(data.selected && state.selectedId === data.selected.id){
@@ -1712,10 +2256,7 @@ function ensureWaveLoop(){
   }
 }
 function animWave(){
-  if(!_shouldRunWave()){
-    waveRafId = null;
-    return;
-  }
+  if(!_shouldRunWave()){ waveRafId = null; return; }
   wavePhase -= 0.14;
   for(const j of state.jobs){
     if(j.status === 'active'){
@@ -1730,11 +2271,9 @@ function animWave(){
   waveRafId = requestAnimationFrame(animWave);
 }
 
-/* ═════════════ Boot ═════════════ */
-applyTheme(state.themeIdx, false);
+/* Boot */
+applyTheme(state.themeIdx);
 applySpotlight(state.spotlight);
 $('#swAudio').classList.toggle('on', SFX.isEnabled());
-renderCounts();
 renderSpark();
-renderMcpSnippet();
-pollAll().then(() => { schedulePoll(); ensureWaveLoop(); });
+pollAll().finally(schedulePoll);

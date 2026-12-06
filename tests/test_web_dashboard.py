@@ -256,6 +256,62 @@ class TestWebDashboardAndDaemon(unittest.TestCase):
         self.assertIn("drPrioNowBtn", DASHBOARD_HTML)
         self.assertIn("/api/prioritize_now", DASHBOARD_HTML)
 
+    def test_modern_ergonomic_web_ui_features(self):
+        # Context-aware toolbar & overflow menu
+        for token in (
+            "moreMenuBtn",
+            "moreMenu",
+            "retryFailedBtn",
+            "purgeDoneBtn",
+            "cancelAllBtn",
+        ):
+            self.assertIn(token, DASHBOARD_HTML)
+
+        # Persistent FDM-style bottom status bar
+        for token in (
+            "statusBar",
+            "sparkLine",
+            "peakLbl",
+            "sessLbl",
+            "missingAlertBtn",
+            "seqModeBtn",
+            "barCapSel",
+        ):
+            self.assertIn(token, DASHBOARD_HTML)
+
+        # Power-user Downloads table: multi-select, bulk bar, sorting, context menu
+        for token in (
+            "chkAll",
+            "bulkBar",
+            "bulkQueueSel",
+            'data-bulk="prio_high"',
+            'data-bulk="delete"',
+            'data-sort="priority"',
+            "sortJobs",
+            "ctxMenu",
+            "openCtxMenu",
+        ):
+            self.assertIn(token, DASHBOARD_HTML)
+
+        # Zero-friction input (global Ctrl+V paste + Drag & Drop overlay)
+        for token in (
+            "dropOverlay",
+            "extractUrlsFromText",
+            "addEventListener('paste'",
+        ):
+            self.assertIn(token, DASHBOARD_HTML)
+
+        # Auto-save Smart Inspector with Overview / Job Events tabs + speed presets
+        for token in (
+            "drTabs",
+            "drPrioGroup",
+            "drEventsPane",
+            "data-drcap",
+            "sbQueueFilterGroup",
+            "sbQueueFilterList",
+        ):
+            self.assertIn(token, DASHBOARD_HTML)
+
 
 if __name__ == "__main__":
     unittest.main()
