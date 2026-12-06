@@ -119,6 +119,27 @@ class TestScheduler(unittest.TestCase):
         s = Schedule(start="22:00", stop="06:00")
         self.assertTrue(in_window(s, night)); self.assertFalse(in_window(s, day))
 
+    def test_next_fire(self):
+        import datetime
+        from opendl.core.scheduler import next_fire
+        utc = datetime.timezone.utc
+        now = datetime.datetime(2026, 12, 6, 10, 0, tzinfo=utc)
+        self.assertEqual(next_fire(Schedule(kind="daily", at="12:30"), now),
+                         datetime.datetime(2026, 12, 6, 12, 30, tzinfo=utc))
+        self.assertEqual(next_fire(Schedule(kind="daily", at="09:00"), now),
+                         datetime.datetime(2026, 12, 7, 9, 0, tzinfo=utc))
+        weekly = next_fire(Schedule(kind="weekly", at="08:00", days=[0]), now)
+        self.assertIsNotNone(weekly)
+        self.assertEqual(weekly.weekday(), 0)
+        self.assertEqual((weekly.hour, weekly.minute), (8, 0))
+        self.assertGreater(weekly, now)
+        self.assertLessEqual(weekly, now + datetime.timedelta(days=8))
+        self.assertEqual(
+            next_fire(Schedule(kind="interval", interval_seconds=3600, last_fired=now.timestamp() - 1200), now),
+            datetime.datetime.fromtimestamp(now.timestamp() + 2400, utc),
+        )
+        self.assertIsNone(next_fire(Schedule(kind="daily", at="01:00", enabled=False), now))
+
 
 class TestStore(TempMixin):
     def test_roundtrip_and_recover(self):

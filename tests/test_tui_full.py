@@ -1023,6 +1023,69 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         build_rich_renderable(mgr, state, term_width=120, term_height=30)
         self.assertEqual(len(state.speed_samples), 1)  # throttled to >= 0.4s apart
 
+    def test_header_collapse_and_inspector_focus(self):
+        _, _, mgr = self._mk_mgr()
+        mgr.add("https://example.com/focus.bin")
+        state = _TuiState()
+        txt = _render_text(build_rich_renderable(mgr, state, term_width=100, term_height=28), width=100, height=28)
+        self.assertIn("SCHEDULES", txt)
+        handle_key(mgr, "H", state)
+        self.assertTrue(state.header_collapsed)
+        txt2 = _render_text(build_rich_renderable(mgr, state, term_width=100, term_height=28), width=100, height=28)
+        self.assertIn("views hidden", txt2)
+        self.assertNotIn("SCHEDULES", txt2)
+        hit = next(h for h in state.hitboxes if h[3] == ("header_toggle", True))
+        handle_key(mgr, ("MOUSE", 0, (hit[1] + hit[2]) // 2, hit[0]), state)
+        self.assertFalse(state.header_collapsed)
+
+        handle_key(mgr, "I", state)
+        self.assertEqual(state.focus, "inspector")
+        handle_key(mgr, "]", state)
+        self.assertEqual(state.inspector_tab, "segments")
+        handle_key(mgr, "[", state)
+        self.assertEqual(state.inspector_tab, "overview")
+        handle_key(mgr, "\x1b", state)
+        self.assertEqual(state.focus, "list")
+        handle_key(mgr, "[", state)  # normal mode again: switch to previous view
+        self.assertEqual(state.view, "settings")
+
+    def test_table_options_and_prefs_roundtrip(self):
+        from opendl.tui.app import _apply_tui_prefs, _load_tui_prefs, _save_tui_prefs
+        td = self.mktempdir()
+        p = os.path.join(td, "prefs.json")
+        state = _TuiState()
+        state.view = "schedules"
+        state.sort_by = "speed"
+        state.density = "compact"
+        state.columns = {"size"}
+        state.header_collapsed = True
+        _save_tui_prefs(state, p)
+        s2 = _TuiState()
+        _apply_tui_prefs(s2, _load_tui_prefs(p))
+        self.assertEqual(s2.view, "schedules")
+        self.assertEqual(s2.sort_by, "speed")
+        self.assertEqual(s2.density, "compact")
+        self.assertEqual(s2.columns, {"size"})
+        self.assertTrue(s2.header_collapsed)
+
+    def test_table_options_menu_toggles_columns(self):
+        _, _, mgr = self._mk_mgr()
+        state = _TuiState()
+        state.view = "settings"
+        rows = _settings_rows(mgr, state, mgr.get_config())
+        state.selected_idx = next(i for i, r in enumerate(rows) if r["key"] == "table_options")
+        handle_key(mgr, "\r", state)
+        self.assertEqual(state.modal.action_id, "table_options")
+        handle_key(mgr, "1", state)  # size column
+        self.assertNotIn("size", state.columns)
+        self.assertIsNotNone(state.modal)  # menu reopens for live feedback
+        handle_key(mgr, "5", state)  # density
+        self.assertEqual(state.density, "compact")
+        state.modal = None
+        for w, h in ((80, 24), (120, 32)):
+            out = _render_text(build_rich_renderable(mgr, state, term_width=w, term_height=h), width=w, height=h)
+            self.assertIn("DOWNLOADS", out)
+
 
 if __name__ == "__main__":
     unittest.main()

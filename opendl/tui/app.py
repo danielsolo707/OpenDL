@@ -20,6 +20,7 @@ from typing import Optional
 from ..core import default_state_dir
 from ..core.model import Queue, Schedule, Status
 from ..core.net import format_bytes, format_eta, parse_bytes
+from ..core.scheduler import next_fire_for
 from .modals import (
     FormField,
     ModalState,
@@ -128,6 +129,10 @@ class _TuiState:
         self.visual_anchor: Optional[int] = None
         self.speed_samples: list = []
         self.last_speed_sample: float = 0.0
+        self.focus: str = "list"  # list | inspector
+        self.header_collapsed: bool = False
+        self.density: str = "comfortable"  # comfortable | compact
+        self.columns: set = {"speed", "size", "eta", "queue"}
 
     def notify(self, msg: str, ttl: float = 4.5) -> None:
         self.toast = msg
@@ -151,6 +156,59 @@ def _mgr_config(mgr) -> dict:
         "domain_limits": {},
         "domain_auth": {},
     }
+
+
+_TUI_PREFS_FILE = "tui_prefs.json"
+_TUI_PREF_FIELDS = ("view", "status_filter", "sort_by", "inspector_tab", "density", "header_collapsed")
+
+
+def _tui_prefs_path() -> str:
+    return os.path.join(default_state_dir(), _TUI_PREFS_FILE)
+
+
+def _load_tui_prefs(path: Optional[str] = None) -> dict:
+    try:
+        with open(path or _tui_prefs_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _apply_tui_prefs(state: _TuiState, prefs: dict) -> None:
+    if not isinstance(prefs, dict):
+        return
+    if prefs.get("view") in _VIEWS:
+        state.view = prefs["view"]
+    if isinstance(prefs.get("status_filter"), str):
+        state.status_filter = prefs["status_filter"]
+    if prefs.get("sort_by") in _SORTS:
+        state.sort_by = prefs["sort_by"]
+    if prefs.get("inspector_tab") in ("overview", "segments", "events"):
+        state.inspector_tab = prefs["inspector_tab"]
+    if prefs.get("density") in ("comfortable", "compact"):
+        state.density = prefs["density"]
+    state.header_collapsed = bool(prefs.get("header_collapsed", False))
+    cols = prefs.get("columns")
+    if isinstance(cols, list):
+        state.columns = {c for c in cols if c in ("speed", "size", "eta", "queue")}
+
+
+def _save_tui_prefs(state: _TuiState, path: Optional[str] = None) -> None:
+    data = {k: getattr(state, k) for k in _TUI_PREF_FIELDS}
+    data["columns"] = sorted(state.columns)
+    p = path or _tui_prefs_path()
+    tmp = p + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, p)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
 
 def _sorted_jobs(jobs: list, sort_by: str) -> list:
@@ -186,6 +244,22 @@ def _filtered_jobs(mgr, state: Optional[_TuiState] = None) -> list:
     return _sorted_jobs(jobs, state.sort_by)
 
 
+def _as_schedule(obj) -> Schedule:
+    if isinstance(obj, Schedule):
+        return obj
+    data = obj if isinstance(obj, dict) else getattr(obj, "__dict__", {})
+    fields = {k: data.get(k) for k in Schedule.__dataclass_fields__ if k in data}
+    return Schedule(**fields)
+
+
+def _next_fire_label(obj) -> str:
+    try:
+        nxt = next_fire_for(_as_schedule(obj))
+    except Exception:
+        return "-"
+    return nxt.strftime("%m-%d %H:%M") if nxt else "-"
+
+
 def _settings_rows(mgr, state: _TuiState, cfg: dict) -> list[dict]:
     dom_lim = cfg.get("domain_limits") or {}
     dom_auth = cfg.get("domain_auth") or {}
@@ -201,6 +275,7 @@ def _settings_rows(mgr, state: _TuiState, cfg: dict) -> list[dict]:
         {"key": "download_dir", "label": "Download Directory", "val": str(cfg.get("download_dir", ".")), "kind": "form"},
         {"key": "auto_categorize", "label": "Auto Categorize", "val": "ON" if cfg.get("auto_categorize", True) else "OFF", "kind": "toggle"},
         {"key": "tui_theme", "label": "TUI Theme", "val": str(state.theme_override or cfg.get("tui_theme", "magenta")), "kind": "cycle"},
+        {"key": "table_options", "label": "Table Columns & Density", "val": f"{state.density} · " + ",".join(sorted(state.columns)), "kind": "action"},
         {"key": "interval", "label": "Refresh Interval", "val": f"{state.interval:.2f}s", "kind": "cycle"},
         {"key": "domain_limit", "label": "Per-Domain Speed Limit", "val": ", ".join(f"{k}={_human(v)}/s" for k, v in dom_lim.items()) or "(none)", "kind": "form"},
         {"key": "domain_auth", "label": "Per-Domain Auth / TLS", "val": ", ".join(dom_auth.keys()) or "(none)", "kind": "form"},
@@ -400,6 +475,8 @@ def _ui_btn(label: str, hit: tuple, variant: str = "link", accent: str = "cyan")
 def _mode_line(state: _TuiState, mgr) -> "Text":
     mode = "VISUAL" if state.visual_anchor is not None else "NORMAL"
     bits = [f"-- {mode} --", str(state.view).upper()]
+    if state.focus == "inspector":
+        bits.append("focus:insp")
     if state.marked:
         bits.append(f"marked:{len(state.marked)}")
     if state.view == "downloads":
@@ -413,27 +490,20 @@ def _mode_line(state: _TuiState, mgr) -> "Text":
 
 
 def _build_footer_bar(state: _TuiState, mgr, accent2: str, width: int) -> tuple["Text", int]:
-    seq_on = (getattr(mgr, "max_concurrent", 4) == 1)
-    seq_var = "warn" if seq_on else "link"
     if state.view == "queues":
         btns = [
             ("+ New Queue [n]", ("key", "n"), "primary"),
-            ("Edit [e]", ("key", "e"), "link"),
-            ("Seq [s]", ("key", "s"), seq_var),
             ("Pause/Res [Space]", ("key", " "), "link"),
             ("Delete [d]", ("key", "d"), "danger"),
             ("More [:]", ("key", ":"), "link"),
-            ("Help [?]", ("key", "?"), "link"),
             ("Quit [q]", ("key", "q"), "link"),
         ]
     elif state.view == "schedules":
         btns = [
             ("+ New Sched [n]", ("key", "n"), "primary"),
-            ("Edit [e]", ("key", "e"), "link"),
             ("On/Off [Space]", ("key", " "), "link"),
             ("Delete [d]", ("key", "d"), "danger"),
             ("More [:]", ("key", ":"), "link"),
-            ("Help [?]", ("key", "?"), "link"),
             ("Quit [q]", ("key", "q"), "link"),
         ]
     elif state.view == "events":
@@ -441,7 +511,6 @@ def _build_footer_bar(state: _TuiState, mgr, accent2: str, width: int) -> tuple[
             ("Filter [f]", ("key", "f"), "accent"),
             ("Inspect JSON [Enter]", ("key", "\r"), "link"),
             ("More [:]", ("key", ":"), "link"),
-            ("Help [?]", ("key", "?"), "link"),
             ("Quit [q]", ("key", "q"), "link"),
         ]
     elif state.view == "settings":
@@ -451,18 +520,15 @@ def _build_footer_bar(state: _TuiState, mgr, accent2: str, width: int) -> tuple[
             ("Next [Right]", ("key", "RIGHT"), "link"),
             ("Downloads [Esc]", ("tab", "downloads"), "link"),
             ("More [:]", ("key", ":"), "link"),
-            ("Help [?]", ("key", "?"), "link"),
             ("Quit [q]", ("key", "q"), "link"),
         ]
     else:
         btns = [
             ("+ Add [a]", ("key", "a"), "primary"),
             ("Play [Space]", ("key", " "), "link"),
-            ("Edit [e]", ("key", "e"), "link"),
             ("Del [d]", ("key", "d"), "danger"),
             ("Menu [m]", ("key", "m"), "link"),
             ("More [:]", ("key", ":"), "link"),
-            ("Help [?]", ("key", "?"), "link"),
             ("Quit [q]", ("key", "q"), "link"),
         ]
     bar = Text()
@@ -530,13 +596,24 @@ def _build_header_panel(mgr, state: _TuiState, stats: dict, theme: str, accent2:
     nav_grid.add_column(justify="left", ratio=1)
     nav_grid.add_column(justify="right", no_wrap=True)
     tabs = Text()
-    for idx, v in enumerate(_VIEWS):
-        is_cur = (v == state.view)
-        lbl = f" {v.upper()} " if is_cur else v.upper()
-        st = f"bold #0d1117 on {theme}" if is_cur else "grey58"
-        tabs.append_text(pill(lbl, ("tab", v), style=st))
-        if idx < len(_VIEWS) - 1:
-            tabs.append("   " if width >= 100 else "  ")
+    tabs.append_text(pill(
+        " ▸ " if state.header_collapsed else " ▾ ",
+        ("header_toggle", True), style="bold grey62",
+    ))
+    tabs.append(" ")
+    if state.header_collapsed:
+        tabs.append_text(pill(f" {state.view.upper()} ", ("header_toggle", True),
+                              style=f"bold #0d1117 on {theme}"))
+        if width >= 92:
+            tabs.append("  views hidden · click or [H] to expand", style="dim")
+    else:
+        for idx, v in enumerate(_VIEWS):
+            is_cur = (v == state.view)
+            lbl = f" {v.upper()} " if is_cur else v.upper()
+            st = f"bold #0d1117 on {theme}" if is_cur else "grey58"
+            tabs.append_text(pill(lbl, ("tab", v), style=st))
+            if idx < len(_VIEWS) - 1:
+                tabs.append("   " if width >= 100 else "  ")
     quick_r = Text()
     if width >= 94:
         quick_r = Text.assemble(
@@ -666,6 +743,7 @@ def _build_inspector_panel(mgr, state: _TuiState, theme: str, accent2: str, widt
         kv.add_row("Time / Int", str(sd.get("at") or f"{sd.get('interval_seconds', 0)}s"))
         kv.add_row("Window", f"{sd.get('start') or '-'} → {sd.get('stop') or '-'}")
         kv.add_row("Timezone", str(sd.get("tz") or "local"))
+        kv.add_row("Next fire", Text(_next_fire_label(ss[idx]), style=accent2))
         kv.add_row("Target / URL", str(sd.get("url") or sd.get("target") or "-"))
         acts = Text.assemble(
             _ui_btn("Enable [Space]" if not en else "Disable [Space]", ("key", " "), variant="primary" if not en else "danger", accent=accent2), (" · ", "grey35"),
@@ -739,6 +817,8 @@ def _build_inspector_panel(mgr, state: _TuiState, theme: str, accent2: str, widt
         _ui_btn("Delete [d]", ("key", "d"), variant="danger", accent=accent2),
     )
     tabs = Text()
+    if state.focus == "inspector":
+        tabs.append("◉ ", style=f"bold {accent2}")
     for name in ("overview", "segments", "events"):
         cur = state.inspector_tab == name
         tabs.append_text(pill(
@@ -809,7 +889,8 @@ def build_rich_renderable(
             ("f", "Choose Download Save Folder (1-click ~/Downloads, Desktop, browse or custom)"),
             ("v / V / A", "Toggle mark / Visual range select (↑/↓ extends) / Select or clear all filtered jobs"),
             ("s / +/-", "Toggle Sequential (1-by-1) mode / Adjust global max concurrent"),
-            ("i", "Cycle Inspector tab: Overview · Segments · Events"),
+            ("i / I", "Cycle Inspector tab / focus Inspector ([ ] switch tab, Esc back)"),
+            ("H", "Collapse or expand the view tab bar"),
             ("Ctrl+V", "Paste clipboard into the focused modal text field"),
             ("p / r / x", "Pause all / Resume all / Cancel all"),
             ("/ / o / 1..6", "Live search / Cycle sort order / Filter by status"),
@@ -868,6 +949,9 @@ def build_rich_renderable(
         st_tbl.add_column("Window", width=11)
         st_tbl.add_column("Target / URL", min_width=14)
         st_tbl.add_column("TZ", width=8)
+        show_next = width >= 100
+        if show_next:
+            st_tbl.add_column("Next", width=13, no_wrap=True)
         st_tbl.add_column("On", width=7)
         for idx, s in enumerate(ss[state.scroll_offset:state.scroll_offset + visible_rows], start=state.scroll_offset):
             sel = idx == state.selected_idx
@@ -884,10 +968,11 @@ def build_rich_renderable(
                 Text(win, style=hit_style("", hit_s)),
                 Text(str(sd.get("url") or sd.get("target") or "-"), style=hit_style("", hit_s)),
                 Text(str(sd.get("tz", "UTC")), style=hit_style("", hit_s)),
+                *([Text(_next_fire_label(s), style=hit_style("dim", hit_s))] if show_next else []),
                 pill(" YES " if en else " NO  ", ("sched_toggle", idx), style="bold #0d1117 on #3fb950" if en else "bold #ffffff on #da3633"),
             )
         if not ss:
-            st_tbl.add_row("", "—", "", "", "", pill("no schedules — click [n] New Schedule", ("key", "n"), style="dim"), "", "")
+            st_tbl.add_row("", "—", "", "", "", pill("no schedules — click [n] New Schedule", ("key", "n"), style="dim"), "", *([""] if show_next else []), "")
         middle_renderable = Panel(Group(tbar, st_tbl), title=f"[bold {theme}]Automated Schedules ({len(ss)})[/]", border_style=theme, box=box.ROUNDED, padding=(0, 1))
     elif state.view == "events":
         evs = mgr.store.list_events(100) if hasattr(mgr, "store") else []
@@ -1018,19 +1103,24 @@ def build_rich_renderable(
         prog_col_w = bar_w + 7
         table = Table(
             expand=True, header_style=f"bold {theme}", box=box.SIMPLE,
-            padding=(0, 1), collapse_padding=True, pad_edge=False, show_lines=False,
+            padding=(0, 0) if state.density == "compact" else (0, 1),
+            collapse_padding=True, pad_edge=False, show_lines=False,
         )
         table.add_column("", width=1 if compact else 2, no_wrap=True)
         table.add_column("ID", style="dim", width=6 if compact else 8, no_wrap=True)
         table.add_column("File", ratio=1, min_width=14 if compact else 18, overflow="ellipsis", no_wrap=True)
         table.add_column("Status", width=10 if compact else 11, no_wrap=True)
         table.add_column("Progress", width=prog_col_w, no_wrap=True)
-        table.add_column("Speed", width=7 if compact else 8, justify="right", no_wrap=True)
-        table.add_column("Size", width=6 if compact else 7, justify="right", no_wrap=True)
-        show_eta = (width >= 132) or (not wide_split and pane_width >= 88)
+        show_speed = "speed" in state.columns
+        show_size = "size" in state.columns
+        if show_speed:
+            table.add_column("Speed", width=7 if compact else 8, justify="right", no_wrap=True)
+        if show_size:
+            table.add_column("Size", width=6 if compact else 7, justify="right", no_wrap=True)
+        show_eta = ("eta" in state.columns) and ((width >= 132) or (not wide_split and pane_width >= 88))
         if show_eta:
             table.add_column("ETA", width=7, justify="right", no_wrap=True)
-        show_queue = width >= 140
+        show_queue = ("queue" in state.columns) and width >= 140
         if show_queue:
             table.add_column("Queue", width=10, no_wrap=True)
 
@@ -1038,7 +1128,8 @@ def build_rich_renderable(
         _clamp_scroll(state, len(jobs), visible_rows)
         if not jobs:
             table.add_row("", "—", pill("no matching downloads — click + Add [a] or Menu [m]", ("key", "a"), style="dim"),
-                          "", "", "", "", *([""] if show_eta else []), *([""] if show_queue else []))
+                          "", "", *([""] if show_speed else []), *([""] if show_size else []),
+                          *([""] if show_eta else []), *([""] if show_queue else []))
         else:
             window = jobs[state.scroll_offset:state.scroll_offset + visible_rows]
             for offset_i, j in enumerate(window):
@@ -1061,9 +1152,11 @@ def build_rich_renderable(
                     Text(fn, style=hit_style("bold" if sel else "", hit_row)),
                     Text(f"{icon} {st}", style=hit_style(style, hit_row)),
                     _bar(j.progress, width=bar_w, color=barcolor),
-                    Text(speed, style=hit_style("", hit_row)),
-                    Text(size, style=hit_style("", hit_row)),
                 ]
+                if show_speed:
+                    cells.append(Text(speed, style=hit_style("", hit_row)))
+                if show_size:
+                    cells.append(Text(size, style=hit_style("", hit_row)))
                 if show_eta:
                     cells.append(Text(_eta_of(j), style=hit_style("", hit_row)))
                 if show_queue:
@@ -1294,6 +1387,23 @@ def _open_job_detail_modal(job, checksum_info: Optional[dict] = None) -> ModalSt
     )
 
 
+def _open_table_options(state: _TuiState) -> ModalState:
+    def mark(on: bool) -> str:
+        return "ON " if on else "OFF"
+
+    return ModalState(
+        kind="menu", action_id="table_options", title="Table Columns & Density",
+        items=[
+            {"cat": "Column", "label": f"Size column: {mark('size' in state.columns)}", "cmd": "toggle_column", "column": "size"},
+            {"cat": "Column", "label": f"Speed column: {mark('speed' in state.columns)}", "cmd": "toggle_column", "column": "speed"},
+            {"cat": "Column", "label": f"ETA column: {mark('eta' in state.columns)}", "cmd": "toggle_column", "column": "eta"},
+            {"cat": "Column", "label": f"Queue column (wide): {mark('queue' in state.columns)}", "cmd": "toggle_column", "column": "queue"},
+            {"cat": "Layout", "label": f"Density: {state.density} (toggle)", "cmd": "toggle_density"},
+            {"cat": "Layout", "label": f"Header tabs: {'collapsed' if state.header_collapsed else 'expanded'} (toggle)", "cmd": "toggle_header", "hint": "H"},
+        ],
+    )
+
+
 def _open_queue_modal(q=None) -> ModalState:
     qd = (q if isinstance(q, dict) else q.__dict__) if q else {}
     is_edit = bool(qd.get("name"))
@@ -1475,6 +1585,20 @@ def _execute_command(mgr, state: _TuiState, cmd: str, data: dict) -> None:
     elif cmd in ("do_purge_done_keep", "do_purge_done_files"):
         cnt = mgr.purge_completed(remove_files=(cmd == "do_purge_done_files")) if hasattr(mgr, "purge_completed") else 0
         state.notify(f"cleared {cnt} finished job(s)")
+    elif cmd == "toggle_column":
+        col = str(data.get("column") or "")
+        if col:
+            if col in state.columns:
+                state.columns.discard(col)
+            else:
+                state.columns.add(col)
+        state.modal = _open_table_options(state)
+    elif cmd == "toggle_density":
+        state.density = "compact" if state.density == "comfortable" else "comfortable"
+        state.modal = _open_table_options(state)
+    elif cmd == "toggle_header":
+        state.header_collapsed = not state.header_collapsed
+        state.modal = _open_table_options(state)
     elif cmd == "open_new_queue":
         state.modal = _open_queue_modal(None)
     elif cmd == "open_new_sched":
@@ -1758,6 +1882,8 @@ def _handle_settings_key(mgr, state: _TuiState, key: str) -> bool:
             )
         elif sk == "purge_done" and key in ("\r", "\n", " "):
             _execute_command(mgr, state, "open_purge_done", {})
+        elif sk == "table_options" and key in ("\r", "\n", " "):
+            state.modal = _open_table_options(state)
         elif sk == "web_server" and key in ("\r", "\n", " "):
             _start_stop_local_web(mgr, state)
     return True
@@ -1875,6 +2001,9 @@ def _handle_mouse_click(mgr, state: Optional[_TuiState], btn: int, col: int, row
             state.view = hit[1]
             state.selected_idx = 0
             state.scroll_offset = 0
+            return True
+        if kind == "header_toggle":
+            state.header_collapsed = not state.header_collapsed
             return True
         if kind == "filter":
             state.show_help = False
@@ -2003,6 +2132,27 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
             except (ValueError, OSError) as e:
                 state.notify(f"error: {e}")
         return True
+
+    if state is not None and state.modal is None and not state.search_mode:
+        if key == "I" and state.view == "downloads":
+            state.focus = "inspector" if state.focus == "list" else "list"
+            state.notify(f"focus: {state.focus}")
+            return True
+        if state.focus == "inspector":
+            tabs = ("overview", "segments", "events")
+            cur = tabs.index(state.inspector_tab) if state.inspector_tab in tabs else 0
+            if key in ("\x1b", "I"):
+                state.focus = "list"
+                return True
+            if key in ("[", "LEFT", "h"):
+                state.inspector_tab = tabs[(cur - 1) % len(tabs)]
+                return True
+            if key in ("]", "RIGHT", "l"):
+                state.inspector_tab = tabs[(cur + 1) % len(tabs)]
+                return True
+        if key == "H":
+            state.header_collapsed = not state.header_collapsed
+            return True
 
     if state is not None and state.search_mode:
         if key in ("\r", "\n", "\x1b"):
@@ -2676,6 +2826,7 @@ class _RawStdin:
 
 def run_tui(mgr, interval: float = 1.0):
     state = _TuiState(interval=interval)
+    _apply_tui_prefs(state, _load_tui_prefs())
     _, sout = _real_stdio()
 
     if _HAS_RICH and sout and sout.isatty():
@@ -2708,6 +2859,7 @@ def run_tui(mgr, interval: float = 1.0):
         except KeyboardInterrupt:
             return
         finally:
+            _save_tui_prefs(state)
             if state.web_server is not None:
                 try:
                     state.web_server.shutdown()
@@ -2745,6 +2897,7 @@ def run_tui(mgr, interval: float = 1.0):
         except KeyboardInterrupt:
             pass
         finally:
+            _save_tui_prefs(state)
             if state.web_server is not None:
                 try:
                     state.web_server.shutdown()

@@ -91,6 +91,56 @@ def should_fire(sched: Schedule, now: datetime.datetime, last_fired: float) -> b
     return False
 
 
+def next_fire(sched: Schedule, now: datetime.datetime) -> Optional[datetime.datetime]:
+    """Best-effort next fire time after `now` (None when disabled or never)."""
+    if not sched.enabled:
+        return None
+    if sched.kind == "interval":
+        if sched.interval_seconds <= 0:
+            return None
+        ts = (sched.last_fired or now.timestamp()) + sched.interval_seconds
+        while ts <= now.timestamp():
+            ts += sched.interval_seconds
+        return datetime.datetime.fromtimestamp(ts, now.tzinfo)
+    if sched.kind == "at":
+        if not sched.at:
+            return None
+        try:
+            target = datetime.datetime.fromisoformat(sched.at)
+            if target.tzinfo is None:
+                target = target.replace(tzinfo=now.tzinfo)
+            return target if target > now else None
+        except ValueError:
+            pass
+        try:
+            h, m = parse_hm(sched.at)
+        except Exception:
+            return None
+        cand = now.replace(hour=h, minute=m, second=0, microsecond=0)
+        return cand if cand > now else cand + datetime.timedelta(days=1)
+    if sched.kind in ("daily", "weekly"):
+        h, m = 0, 0
+        if sched.at:
+            try:
+                h, m = parse_hm(sched.at)
+            except Exception:
+                pass
+        days = sched.days or list(range(7))
+        for off in range(0, 8):
+            cand = (now + datetime.timedelta(days=off)).replace(hour=h, minute=m, second=0, microsecond=0)
+            if cand <= now:
+                continue
+            if sched.kind == "weekly" and cand.weekday() not in days:
+                continue
+            return cand
+    return None
+
+
+def next_fire_for(sched: Schedule, tzname: Optional[str] = None) -> Optional[datetime.datetime]:
+    """`next_fire` evaluated in the schedule's own timezone."""
+    return next_fire(sched, _now(tzname or sched.tz or "UTC"))
+
+
 class Scheduler(threading.Thread):
     def __init__(self, get_schedules: Callable[[], list], on_fire: Callable[[Schedule], None],
                  tick: float = 5.0, get_last_fired: Optional[Callable[[str], float]] = None,
