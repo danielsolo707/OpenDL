@@ -16,7 +16,18 @@ import time
 from typing import Optional
 
 from ..core import default_state_dir
-from ..core.model import Queue, Schedule, Status
+from ..core.model import (
+    PRIORITY_HIGH,
+    PRIORITY_LOW,
+    PRIORITY_NORMAL,
+    Queue,
+    Schedule,
+    Status,
+    cycle_priority,
+    parse_priority,
+    priority_label,
+    step_priority,
+)
 from ..core.net import parse_bytes
 from .modals import (
     FormField,
@@ -421,6 +432,8 @@ def _open_unified_menu(mgr, state: _TuiState, tab: str = "actions") -> ModalStat
         # DOWNLOADS
         {"section": "DOWNLOADS", "label": "Add download / batch URLs", "cmd": "open_add", "hint": "a"},
         {"section": "DOWNLOADS", "label": "Pause / resume selected", "cmd": "job_toggle", "hint": "Space"},
+        {"section": "DOWNLOADS", "label": "Cycle priority (Low / Normal / High)", "cmd": "job_priority_cycle", "hint": "P"},
+        {"section": "DOWNLOADS", "label": "Download first (start now)", "cmd": "job_prioritize_now", "hint": "!"},
         {"section": "DOWNLOADS", "label": "Edit selected", "cmd": "open_edit_job", "hint": "e"},
         {"section": "DOWNLOADS", "label": "Verify checksum", "cmd": "verify_checksum", "hint": ""},
         {"section": "DOWNLOADS", "label": "Retry / re-download selected", "cmd": "job_retry", "hint": "R"},
@@ -462,11 +475,20 @@ def _open_job_menu(job) -> ModalState:
     elif st == "completed":
         items.append({"label": "Verify checksum", "cmd": "verify_checksum", "hint": ""})
     elif st in ("active", "queued"):
+        if st == "queued":
+            items.append({"label": "Download first (start now)", "cmd": "job_prioritize_now", "hint": "!"})
         items.append({"label": "Pause", "cmd": "job_toggle", "hint": "Space"})
+        items.append({"label": "Priority: High", "cmd": "job_set_priority", "priority": PRIORITY_HIGH, "hint": ">"})
+        items.append({"label": "Priority: Normal", "cmd": "job_set_priority", "priority": PRIORITY_NORMAL, "hint": ""})
+        items.append({"label": "Priority: Low", "cmd": "job_set_priority", "priority": PRIORITY_LOW, "hint": "<"})
         items.append({"label": "Edit", "cmd": "open_edit_job", "hint": "e"})
         items.append({"label": "Cancel (keep partial)", "cmd": "job_cancel", "hint": "c"})
     elif st == "paused":
+        items.append({"label": "Download first (start now)", "cmd": "job_prioritize_now", "hint": "!"})
         items.append({"label": "Resume", "cmd": "job_toggle", "hint": "Space"})
+        items.append({"label": "Priority: High", "cmd": "job_set_priority", "priority": PRIORITY_HIGH, "hint": ">"})
+        items.append({"label": "Priority: Normal", "cmd": "job_set_priority", "priority": PRIORITY_NORMAL, "hint": ""})
+        items.append({"label": "Priority: Low", "cmd": "job_set_priority", "priority": PRIORITY_LOW, "hint": "<"})
         items.append({"label": "Edit", "cmd": "open_edit_job", "hint": "e"})
         items.append({"label": "Cancel (keep partial)", "cmd": "job_cancel", "hint": "c"})
     else:  # failed | canceled
@@ -517,7 +539,7 @@ def _open_add_modal(mgr, state: _TuiState) -> ModalState:
             FormField("backend", "Backend", "cycle", cfg.get("backend", "auto"), options=_BACKENDS),
             FormField("connections", "Connections", "text", str(cfg.get("default_connections", 4))),
             FormField("speed_limit", "Speed Limit", "text", "0", placeholder="0, 500K, 2M"),
-            FormField("priority", "Priority", "text", "0"),
+            FormField("priority", "Priority", "text", "normal", placeholder="low / normal / high"),
             FormField("checksum", "Checksum", "text", "", placeholder="optional expected hash"),
             FormField("checksum_type", "Checksum Type", "cycle", "sha256", options=_CSUM_TYPES),
             FormField("extract", "Extract Archive", "toggle", False),
@@ -807,6 +829,39 @@ def _execute_command(mgr, state: _TuiState, cmd: str, data: dict) -> None:
             mgr.refresh(target.id)
             verb = "re-downloading" if was_missing else "requeued"
             state.notify(f"{verb} {target.filename or target.id}")
+    elif cmd in ("job_set_priority", "job_priority_cycle", "job_priority_step"):
+        targets = [mgr.get(jid) for jid in state.marked] if state.marked else ([sel_job] if sel_job else [])
+        targets = [t for t in targets if t is not None]
+        if targets:
+            last_lbl = ""
+            for tj in targets:
+                cur_p = int(getattr(tj, "priority", 0) or 0)
+                if cmd == "job_set_priority":
+                    new_p = parse_priority(data.get("priority", PRIORITY_NORMAL))
+                elif cmd == "job_priority_cycle":
+                    new_p = cycle_priority(cur_p)
+                else:
+                    new_p = step_priority(cur_p, int(data.get("delta", 0)))
+                if hasattr(mgr, "set_priority"):
+                    mgr.set_priority(tj.id, new_p)
+                elif hasattr(mgr, "update_job"):
+                    mgr.update_job(tj.id, priority=new_p)
+                last_lbl = priority_label(new_p)
+            if len(targets) == 1:
+                state.notify(f"priority: {last_lbl} · {targets[0].filename or targets[0].id[:8]}")
+            else:
+                state.notify(f"priority: {last_lbl} ({len(targets)} jobs)")
+    elif cmd == "job_prioritize_now":
+        target = mgr.get(data.get("job_id")) if data.get("job_id") else sel_job
+        if target is not None:
+            if hasattr(mgr, "prioritize_now"):
+                ok = mgr.prioritize_now(target.id)
+            elif hasattr(mgr, "set_priority"):
+                ok = mgr.set_priority(target.id, PRIORITY_HIGH, preempt=True)
+            else:
+                ok = False
+            if ok:
+                state.notify(f"downloading first (High): {target.filename or target.id[:8]}")
     elif cmd == "job_cancel" and sel_job is not None:
         mgr.cancel(sel_job.id)
         state.notify(f"canceled {sel_job.filename or sel_job.id}")
@@ -913,7 +968,7 @@ def _execute_command(mgr, state: _TuiState, cmd: str, data: dict) -> None:
                 mgr.max_concurrent = 1
         sl = parse_bytes(data.get("speed_limit", 0))
         conns = max(1, int(str(data.get("connections") or "4").strip() or "4"))
-        prio = int(str(data.get("priority") or "0").strip() or "0")
+        prio = parse_priority(data.get("priority", 0))
         meta = {"post_process": {"extract": True}} if data.get("extract") else None
         out_dir = str(data.get("output") or "").strip() or None
         fname = str(data.get("filename") or "").strip() or None
@@ -959,7 +1014,7 @@ def _execute_command(mgr, state: _TuiState, cmd: str, data: dict) -> None:
                 jid,
                 url=str(data.get("url") or "").strip() or None,
                 queue=data.get("queue"),
-                priority=int(str(data.get("priority") or "0").strip() or "0"),
+                priority=parse_priority(data.get("priority", 0)),
                 connections=max(1, int(str(data.get("connections") or "4").strip() or "4")),
                 speed_limit=parse_bytes(data.get("speed_limit", 0)),
                 backend=data.get("backend"),
@@ -1735,6 +1790,18 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
                 return True
             if key == "R" and sel_job is not None:
                 _execute_command(mgr, state, "job_retry", {})
+                return True
+            if key == "P" and (sel_job is not None or state.marked):
+                _execute_command(mgr, state, "job_priority_cycle", {})
+                return True
+            if key == ">" and (sel_job is not None or state.marked):
+                _execute_command(mgr, state, "job_priority_step", {"delta": 1})
+                return True
+            if key == "<" and (sel_job is not None or state.marked):
+                _execute_command(mgr, state, "job_priority_step", {"delta": -1})
+                return True
+            if key == "!" and sel_job is not None:
+                _execute_command(mgr, state, "job_prioritize_now", {})
                 return True
             if k == "l" and sel_job is not None:
                 state.modal = _open_edit_job_modal(mgr, sel_job)

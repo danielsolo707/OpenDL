@@ -30,6 +30,8 @@ HELP_SECTIONS: list[tuple[str, list[tuple[str, str]]]] = [
         ("Right Click", "Row context menu"),
     ]),
     ("Edit", [
+        ("P / < >", "Priority: Low / Normal / High"),
+        ("!", "Download first (start now)"),
         ("c", "Cancel selected download(s)"),
         ("y", "Copy full URL to clipboard"),
         ("l", "Edit speed limit & options"),

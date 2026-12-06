@@ -342,6 +342,12 @@ body.sb-collapsed .sb-foot-btn{width:42px;height:36px;flex:none;padding:0}
   font-size:10.5px;padding:1px 6px;border-radius:6px;
   background:var(--pill-bg, rgba(255,255,255,.08));border:1px solid var(--border-sub, rgba(255,255,255,.08));
 }
+.prio-tag{
+  display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;
+  font-size:10.5px;font-weight:700;
+}
+.prio-tag.p-high{background:color-mix(in srgb, var(--amb-acc) 22%, transparent);color:var(--amb-acc)}
+.prio-tag.p-low {background:var(--pill-bg, rgba(255,255,255,.07));opacity:.68}
 
 .status-pill{
   display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;

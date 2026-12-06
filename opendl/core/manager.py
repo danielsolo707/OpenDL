@@ -25,7 +25,7 @@ from urllib.request import url2pathname
 from .categorize import categorize, category_dir
 from .errors import DownloadError, DownloadPaused, file_checksum, validate_checksum_type
 from .hooks import run_hook
-from .model import Event, Job, Queue, Schedule, Status
+from .model import Event, Job, PRIORITY_HIGH, Queue, Schedule, Status, parse_priority
 from .probe import detect_protocol, probe, sanitize_filename
 from .ratelimit import RateLimiter
 from .scheduler import Scheduler
@@ -809,10 +809,12 @@ class DownloadManager:
                         ev = self._stop_flags.get(jid)
                         if ev:
                             ev.set()
+                        self._wake_event.set()
                 elif cur.status == Status.PAUSED:
                     p = self._pause_flags.get(jid)
                     if p and not p.is_set():
                         p.set()
+                        self._wake_event.set()
                 elif cur.status == Status.ACTIVE:
                     p = self._pause_flags.get(jid)
                     if p and p.is_set():
@@ -868,7 +870,8 @@ class DownloadManager:
         in_q = 0
         for jid in self._active:
             p = self._pause_flags.get(jid)
-            if p is not None and p.is_set() and jid not in self._releases_on_pause:
+            s = self._stop_flags.get(jid)
+            if (p is not None and p.is_set()) or (s is not None and s.is_set()):
                 continue
             aj = self.store.get_job(jid)
             if aj is not None and aj.queue == queue_name:
@@ -879,7 +882,8 @@ class DownloadManager:
         cnt = 0
         for jid in self._active:
             p = self._pause_flags.get(jid)
-            if p is not None and p.is_set() and jid not in self._releases_on_pause:
+            s = self._stop_flags.get(jid)
+            if (p is not None and p.is_set()) or (s is not None and s.is_set()):
                 continue
             cnt += 1
         return cnt
@@ -1293,10 +1297,15 @@ class DownloadManager:
                     cur.heartbeat = 0.0
                     self.store.upsert_job(cur)
                 else:
-                    self.store.set_job_status(
-                        job_id, Status.QUEUED, speed=0.0, clear_worker=True,
-                        only_if=(Status.QUEUED,),
-                    )
+                    # Yielded back to QUEUED (e.g., preempted by a higher-priority job): keep progress & stats.
+                    cur.downloaded = job.downloaded if job.downloaded > 0 else cur.downloaded
+                    if job.total > 0:
+                        cur.total = job.total
+                    _merge_session_stats(cur)
+                    cur.speed = 0.0
+                    cur.worker = None
+                    cur.heartbeat = 0.0
+                    self.store.upsert_job(cur)
         except Exception as e:  # noqa
             with self._lock:
                 if job_id in self._removed:
@@ -1304,10 +1313,14 @@ class DownloadManager:
                 cur_err = self.store.get_job(job_id)
                 if cur_err:
                     if cur_err.status == Status.QUEUED:
-                        self.store.set_job_status(
-                            job_id, Status.QUEUED, speed=0.0, clear_worker=True,
-                            only_if=(Status.QUEUED,),
-                        )
+                        cur_err.downloaded = job.downloaded if job.downloaded > 0 else cur_err.downloaded
+                        if job.total > 0:
+                            cur_err.total = job.total
+                        _merge_session_stats(cur_err)
+                        cur_err.speed = 0.0
+                        cur_err.worker = None
+                        cur_err.heartbeat = 0.0
+                        self.store.upsert_job(cur_err)
                     elif cur_err.status == Status.CANCELED:
                         cur_err.error = cur_err.error or "canceled"
                         cur_err.finished = cur_err.finished or time.time()
@@ -1433,6 +1446,7 @@ class DownloadManager:
                 ev = self._pause_flags.get(job_id)
                 if ev:
                     ev.set()
+                self._wake_event.set()
                 return True
             if job.status not in (Status.QUEUED, Status.ACTIVE):
                 return False
@@ -1446,10 +1460,14 @@ class DownloadManager:
             ):
                 job.status = Status.PAUSED
                 job.speed = 0.0
+                self._wake_event.set()
                 self._emit("job.paused", job)
                 return True
             cur = self.store.get_job(job_id)
-            return cur is not None and cur.status == Status.PAUSED
+            if cur is not None and cur.status == Status.PAUSED:
+                self._wake_event.set()
+                return True
+            return False
 
     def resume(self, job_id: str) -> bool:
         with self._lock:
@@ -1500,6 +1518,7 @@ class DownloadManager:
                 # Immediately reflect cancellation in DB so a slow/blocked thread can't finish unobserved.
                 self.store.set_job_status(job_id, Status.CANCELED, error="canceled", speed=0.0,
                                           only_if=(Status.ACTIVE, Status.PAUSED, Status.QUEUED))
+            self._wake_event.set()
             return True
 
     def remove(self, job_id: str, purge: bool = False) -> bool:
@@ -1786,6 +1805,104 @@ class DownloadManager:
             fields["category"] = category.strip() or None
         if fields:
             self.store.update_job_fields(job_id, **fields)
+            if "priority" in fields or "queue" in fields:
+                self._wake_event.set()
+        return True
+
+    def _preempt_if_needed_locked(self, target: Job) -> Optional[str]:
+        """If concurrency slots are full with lower-priority active jobs, yield one back to QUEUED."""
+        global_full = self._running_unpaused_count() >= self.max_concurrent
+        queue_full = self._queue_active_count(target.queue) >= self._queue_concurrency(target.queue)
+        if not global_full and not queue_full:
+            return None
+
+        candidates: list[Job] = []
+        for jid in self._active:
+            if jid == target.id:
+                continue
+            p = self._pause_flags.get(jid)
+            s = self._stop_flags.get(jid)
+            if (p is not None and p.is_set()) or (s is not None and s.is_set()):
+                continue
+            aj = self.store.get_job(jid)
+            if aj is None or aj.status != Status.ACTIVE:
+                continue
+            if queue_full and not global_full and aj.queue != target.queue:
+                continue
+            if aj.priority < target.priority:
+                candidates.append(aj)
+
+        if not candidates:
+            return None
+        victim = min(candidates, key=lambda j: (j.priority, -(j.created or 0.0)))
+        if self.store.set_job_status(
+            victim.id, Status.QUEUED, speed=0.0, clear_worker=True, only_if=(Status.ACTIVE,)
+        ):
+            ev = self._pause_flags.get(victim.id)
+            if ev is not None:
+                ev.set()
+            self._wake_event.set()
+            self._emit("job.preempted", victim, data={"by": target.id, "priority": target.priority})
+            return victim.id
+        return None
+
+    def set_priority(self, job_id: str, priority, *, preempt: bool = False) -> bool:
+        """Set a job's download priority (Low=-1, Normal=0, High=1, or custom int).
+
+        Queued jobs immediately reorder by `priority DESC, created ASC`.
+        When `preempt=True` and the job is queued, a lower-priority active job yields back
+        to QUEUED so this job can start right away.
+        """
+        prio = parse_priority(priority)
+        with self._lock:
+            job = self.store.get_job(job_id)
+            if not job:
+                return False
+            self.store.update_job_fields(job_id, priority=prio)
+            job.priority = prio
+            if preempt and job.status == Status.QUEUED:
+                self._preempt_if_needed_locked(job)
+            self._wake_event.set()
+        self._emit("job.priority", job, data={"priority": prio})
+        return True
+
+    def prioritize_now(self, job_id: str) -> bool:
+        """Set High priority (top of queue), ensure queued, and preempt a lower-priority active job."""
+        with self._lock:
+            job = self.store.get_job(job_id)
+            if not job:
+                return False
+            if job.status == Status.COMPLETED and not job.file_missing:
+                return False
+            others = [
+                j.priority for j in self.store.list_jobs()
+                if j.id != job_id and j.status in (Status.ACTIVE, Status.QUEUED)
+            ]
+            new_prio = max(PRIORITY_HIGH, job.priority)
+            if others and max(others) >= new_prio:
+                new_prio = max(others) + 1
+            fields: dict = {"priority": new_prio}
+            if job.status == Status.COMPLETED and job.file_missing:
+                meta = dict(job.meta) if isinstance(job.meta, dict) else {}
+                meta["elapsed_seconds"] = 0.0
+                meta["retry_count"] = 0
+                fields.update({"downloaded": 0, "started": None, "meta": meta})
+            self.store.update_job_fields(job_id, **fields)
+            if job.status in (Status.PAUSED, Status.FAILED, Status.CANCELED, Status.COMPLETED):
+                self.store.set_job_status(
+                    job_id, Status.QUEUED, clear_error=True, clear_finished=True,
+                    speed=0.0, clear_worker=True,
+                    only_if=(Status.PAUSED, Status.FAILED, Status.CANCELED, Status.COMPLETED),
+                )
+                if job_id not in self._active:
+                    ev = self._pause_flags.get(job_id)
+                    if ev is not None:
+                        ev.clear()
+            updated = self.store.get_job(job_id) or job
+            if updated.status == Status.QUEUED:
+                self._preempt_if_needed_locked(updated)
+            self._wake_event.set()
+        self._emit("job.priority", updated, data={"priority": updated.priority, "preempt": True})
         return True
 
     def remove_queue(self, name: str) -> bool:

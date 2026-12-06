@@ -18,6 +18,69 @@ class Status(str, Enum):
     CANCELED = "canceled"
 
 
+PRIORITY_LOW = -1
+PRIORITY_NORMAL = 0
+PRIORITY_HIGH = 1
+PRIORITY_LEVELS = (PRIORITY_LOW, PRIORITY_NORMAL, PRIORITY_HIGH)
+
+_PRIORITY_NAMES = {
+    "low": PRIORITY_LOW,
+    "normal": PRIORITY_NORMAL,
+    "default": PRIORITY_NORMAL,
+    "high": PRIORITY_HIGH,
+}
+
+
+def parse_priority(val) -> int:
+    """Parse an integer or priority name ('low', 'normal', 'high')."""
+    if isinstance(val, bool):
+        return PRIORITY_HIGH if val else PRIORITY_NORMAL
+    if isinstance(val, int):
+        return val
+    s = str(val or "").strip().lower()
+    if not s:
+        return PRIORITY_NORMAL
+    if s in _PRIORITY_NAMES:
+        return _PRIORITY_NAMES[s]
+    try:
+        return int(s)
+    except ValueError:
+        return PRIORITY_NORMAL
+
+
+def priority_label(p: int) -> str:
+    """Human-readable label for a numeric job priority (Low / Normal / High)."""
+    try:
+        v = int(p or 0)
+    except (TypeError, ValueError):
+        v = 0
+    if v < 0:
+        return "Low"
+    if v > 0:
+        return "High"
+    return "Normal"
+
+
+def step_priority(current: int, delta: int) -> int:
+    """Move a job's priority one level up (+1) or down (-1): Low <-> Normal <-> High."""
+    v = int(current or 0)
+    if delta > 0:
+        return PRIORITY_NORMAL if v < 0 else PRIORITY_HIGH
+    if delta < 0:
+        return PRIORITY_NORMAL if v > 0 else PRIORITY_LOW
+    return v
+
+
+def cycle_priority(current: int) -> int:
+    """Cycle priority: Normal -> High -> Low -> Normal."""
+    v = int(current or 0)
+    if v == PRIORITY_NORMAL:
+        return PRIORITY_HIGH
+    if v > 0:
+        return PRIORITY_LOW
+    return PRIORITY_NORMAL
+
+
 def new_id() -> str:
     return uuid.uuid4().hex[:16]
 
@@ -97,10 +160,15 @@ class Job:
                 return max(0, int(val))
         return 0
 
+    @property
+    def priority_label(self) -> str:
+        return priority_label(self.priority)
+
     def to_dict(self) -> dict:
         d = asdict(self)
         d["status"] = self.status.value
         d["progress"] = self.progress
+        d["priority_label"] = self.priority_label
         d["file_missing"] = self.file_missing
         d["duration"] = self.duration
         d["avg_speed"] = self.avg_speed

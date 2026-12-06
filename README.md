@@ -114,6 +114,7 @@ opendl -o ~/Downloads        # Launch with explicit download folder
 | `Space` / `Enter` | Pause or Resume selected / Focus the Inspector panel |
 | `s` / `+` / `-` | Toggle Sequential mode (`concurrency=1`) / Adjust concurrency |
 | `e` / `c` / `d` / `R` / `y` | Edit / Cancel / Delete (Keep or Purge) / Retry or Re-download missing / Copy full URL |
+| `P` / `<` `>` / `!` | Cycle or adjust priority (`Low / Normal / High`) / Download First (preempt) |
 | `v` / `V` / `A` | Mark / Visual range select / Select all filtered |
 | `i` / `I` | Cycle Inspector tab / Show or hide the Inspector panel (`Esc` back to list) |
 | `T` | Collapse or expand the Downloads filter bar |

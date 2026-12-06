@@ -8,7 +8,7 @@ import shutil
 import time
 from typing import Optional
 
-from ..core.model import Schedule, Status
+from ..core.model import Schedule, Status, priority_label
 from ..core.scheduler import next_fire_for
 from .modals import hit_style, pill, render_modal_rich
 from .widgets import (
@@ -425,6 +425,11 @@ def _inspector_overview_rows(sj, state, accent2: str, val_width: int, bar_w: int
 
     rows.append(("File", Text(sj.filename or "-", style="bold white")))
 
+    prio = int(getattr(sj, "priority", 0) or 0)
+    prio_lbl = priority_label(prio)
+    prio_style = "bold #f0883e" if prio > 0 else ("dim" if prio < 0 else "white")
+    q_prio_val = Text.assemble((f"{sj.queue} · ", "grey74"), (prio_lbl, prio_style))
+
     if st == "active":
         rows.append((
             "Progress",
@@ -441,7 +446,7 @@ def _inspector_overview_rows(sj, state, accent2: str, val_width: int, bar_w: int
             rows.append(("Size", _human(sj.total)))
         if sl_val:
             rows.append(("Limit", f"{_human(sl_val)}/s"))
-        rows.append(("Queue/Prio", f"{sj.queue} (prio {getattr(sj, 'priority', 0)})"))
+        rows.append(("Queue/Prio", q_prio_val))
         rows.append(("Engine", f"{sj.backend} · {sj.protocol} · {getattr(sj, 'connections', 4)} conns"))
 
     elif st in ("paused", "queued"):
@@ -457,7 +462,7 @@ def _inspector_overview_rows(sj, state, accent2: str, val_width: int, bar_w: int
             ))
         if sj.total:
             rows.append(("Size", _human(sj.total)))
-        rows.append(("Queue/Prio", f"{sj.queue} (prio {getattr(sj, 'priority', 0)})"))
+        rows.append(("Queue/Prio", q_prio_val))
         if sl_val:
             rows.append(("Limit", f"{_human(sl_val)}/s"))
 
@@ -529,12 +534,16 @@ def _inspector_actions_grid(sj, accent2: str) -> "Table":
     elif st == "paused":
         btns = [
             _ui_btn("Resume [Space]", ("key", " "), variant="link", accent=accent2),
+            _ui_btn("Download First [!]", ("key", "!"), variant="link", accent=accent2),
+            _ui_btn("Priority [P]", ("key", "P"), variant="link", accent=accent2),
             _ui_btn("Edit [e]", ("key", "e"), variant="link", accent=accent2),
             _ui_btn("Copy URL [y]", ("inspector_cmd", "copy_url"), variant="link", accent=accent2),
             _ui_btn("Delete [d]", ("key", "d"), variant="danger", accent=accent2),
         ]
     elif st == "queued":
         btns = [
+            _ui_btn("Download First [!]", ("key", "!"), variant="link", accent=accent2),
+            _ui_btn("Priority [P]", ("key", "P"), variant="link", accent=accent2),
             _ui_btn("Pause [Space]", ("key", " "), variant="link", accent=accent2),
             _ui_btn("Edit [e]", ("key", "e"), variant="link", accent=accent2),
             _ui_btn("Copy URL [y]", ("inspector_cmd", "copy_url"), variant="link", accent=accent2),
@@ -1016,7 +1025,10 @@ def build_rich_renderable(
                 disp_st = _job_display_status(j)
                 st_style = _STATUS_STYLE.get(disp_st, "white")
                 icon = _STATUS_ICON.get(disp_st, "")
-                fn_disp = _format_filename(j.filename or j.url or "", file_budget, common_suffix=common_suf)
+                prio = int(getattr(j, "priority", 0) or 0)
+                prio_tag = ("▲ ", "bold #f0883e") if prio > 0 else (("▽ ", "grey46") if prio < 0 else None)
+                name_budget = max(10, file_budget - (2 if prio_tag else 0))
+                fn_disp = _format_filename(j.filename or j.url or "", name_budget, common_suffix=common_suf)
 
                 is_act = j.status == Status.ACTIVE
                 speed_txt = f"{_human(j.speed)}/s" if (is_act and j.speed and j.speed > 0) else ""
@@ -1028,10 +1040,17 @@ def build_rich_renderable(
                 hit_row = ("row", idx)
                 mark_st = "bold #4ea864" if marked else (sel_marker_style if sel else "")
                 fn_st = "bold white" if sel else ("grey58" if disp_st in ("paused", "canceled") else "grey85")
+                if prio_tag:
+                    file_cell = Text.assemble(
+                        (prio_tag[0], hit_style(prio_tag[1], hit_row)),
+                        (fn_disp, hit_style(fn_st, hit_row)),
+                    )
+                else:
+                    file_cell = Text(fn_disp, style=hit_style(fn_st, hit_row))
 
                 cells = [
                     Text(mark_glyph, style=hit_style(mark_st, ("mark_row", idx))),
-                    Text(fn_disp, style=hit_style(fn_st, hit_row)),
+                    file_cell,
                     Text(f"{icon} {disp_st}", style=hit_style(st_style, hit_row)),
                 ]
                 if "progress" in opt_cols:

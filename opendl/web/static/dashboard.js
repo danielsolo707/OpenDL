@@ -441,16 +441,31 @@ function originTagHtml(j){
   return `<span class="origin-tag sys">OpenDL</span>`;
 }
 
+function prioLabelFor(p){
+  const v = Number(p) || 0;
+  if(v > 0) return 'High';
+  if(v < 0) return 'Low';
+  return 'Normal';
+}
+function prioTagHtml(j){
+  const v = Number(j.priority) || 0;
+  if(v > 0) return '<span class="prio-tag p-high">▲ High</span>';
+  if(v < 0) return '<span class="prio-tag p-low">▽ Low</span>';
+  return '';
+}
+
 function buildRowActionsHtml(j){
   const st = j.status;
   const isAct = st === 'active', isPaused = st === 'paused', isQueued = st === 'queued';
   const isMissing = st === 'completed' && Boolean(j.file_missing);
   const canPause = isAct || isQueued;
   const canResume = isPaused;
+  const canPrioNow = isQueued || isPaused;
   const canRetry = st === 'failed' || st === 'canceled' || isMissing;
   const canCancel = isAct || isQueued || isPaused;
   const retryTitle = isMissing ? 'File missing — Re-download' : 'Retry';
   return `
+    ${canPrioNow ? `<button class="ico-btn" type="button" data-act="prioritize_now" data-id="${esc(j.id)}" title="Download First (High Priority)"><svg class="i"><use href="#i-prio-up"/></svg></button>` : ''}
     ${canPause ? `<button class="ico-btn" type="button" data-act="pause" data-id="${esc(j.id)}" title="Pause"><svg class="i"><use href="#i-pause"/></svg></button>` : ''}
     ${canResume ? `<button class="ico-btn" type="button" data-act="resume" data-id="${esc(j.id)}" title="Resume"><svg class="i"><use href="#i-play"/></svg></button>` : ''}
     ${canRetry ? `<button class="ico-btn" type="button" data-act="retry" data-id="${esc(j.id)}" title="${retryTitle}"><svg class="i"><use href="#i-retry"/></svg></button>` : ''}
@@ -505,11 +520,11 @@ function patchJobRow(tr, j){
   const wantIco = '#' + catIconId(j);
   if(icoUse.getAttribute('href') !== wantIco) icoUse.setAttribute('href', wantIco);
 
-  const subKey = `${j.queue}|${j.connections}|${j.backend}|${j.category||''}|${(j.meta&&j.meta.origin)||''}`;
+  const subKey = `${j.queue}|${j.priority||0}|${j.connections}|${j.backend}|${j.category||''}|${(j.meta&&j.meta.origin)||''}`;
   if(tr.dataset.subKey !== subKey){
     tr.dataset.subKey = subKey;
     const cat = j.category ? `<span class="cat-tag">${esc(j.category)}</span>` : '';
-    tr.querySelector('.file-sub').innerHTML = `${originTagHtml(j)}${cat}<span>${esc(j.queue)}</span><span>· ${esc(j.connections)}x · ${esc(j.backend)}</span>`;
+    tr.querySelector('.file-sub').innerHTML = `${originTagHtml(j)}${prioTagHtml(j)}${cat}<span>${esc(j.queue)}</span><span>· ${esc(j.connections)}x · ${esc(j.backend)}</span>`;
   }
 
   const isMissing = j.status === 'completed' && Boolean(j.file_missing);
@@ -982,7 +997,7 @@ function renderInspectorData(j){
     ['ID', j.id],
     ['Status', isMissing ? 'completed (file missing on disk)' : j.status],
     ['Origin', originTxt],
-    ['Queue', `${j.queue} (prio ${j.priority ?? 0})`],
+    ['Queue / Priority', `${j.queue} · ${j.priority_label || prioLabelFor(j.priority)}`],
     ['Engine', `${j.backend} (${j.protocol})`],
     ...(j.category ? [['Category', j.category]] : []),
     ['Save Path', j.dest || '—'],
@@ -1006,7 +1021,8 @@ function renderInspectorData(j){
     $('#drLimitKB').value = j.speed_limit ? Math.round(j.speed_limit / KB) : 0;
     populateQueueSelects();
     $('#drEditQueue').value = j.queue || 'default';
-    $('#drEditPrio').value = j.priority ?? 0;
+    const pv = Number(j.priority) || 0;
+    $('#drEditPrio').value = pv > 0 ? '1' : (pv < 0 ? '-1' : '0');
     $('#drChecksumBox').style.display = 'none';
   }
 
@@ -1019,6 +1035,7 @@ function renderInspectorData(j){
   } else {
     toggleBtn.style.display = 'none';
   }
+  $('#drPrioNowBtn').style.display = (st === 'queued' || st === 'paused') ? 'inline-flex' : 'none';
   const retryBtn = $('#drRetryBtn');
   retryBtn.style.display = (st === 'failed' || st === 'canceled' || isMissing) ? 'inline-flex' : 'none';
   retryBtn.textContent = isMissing ? 'Re-download' : 'Retry';
@@ -1064,6 +1081,7 @@ async function jobAction(act, id){
   try{
     if(act === 'pause') await api('/api/pause', {id});
     else if(act === 'resume') await api('/api/resume', {id});
+    else if(act === 'prioritize_now'){ await api('/api/prioritize_now', {id}); toast('Downloading first (High priority)'); }
     else if(act === 'retry') await api('/api/refresh', {id});
     else if(act === 'cancel') await api('/api/cancel', {id});
     else if(act === 'delete'){
@@ -1108,6 +1126,7 @@ $('#drToggleBtn').addEventListener('click', () => {
   if(!j) return;
   jobAction((j.status === 'active' || j.status === 'queued') ? 'pause' : 'resume', j.id);
 });
+$('#drPrioNowBtn').addEventListener('click', () => state.selectedId && jobAction('prioritize_now', state.selectedId));
 $('#drRetryBtn').addEventListener('click', () => state.selectedId && jobAction('retry', state.selectedId));
 $('#drCancelBtn').addEventListener('click', () => state.selectedId && jobAction('cancel', state.selectedId));
 $('#drDelBtn').addEventListener('click', () => state.selectedId && jobAction('delete', state.selectedId));

@@ -1278,6 +1278,103 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         self.assertNotIn("Speed / ETA", txt_done)
         self.assertNotIn("unlimited", txt_done)
 
+    def test_sequential_pause_starts_next_and_priority_order_and_preempt(self):
+        td, dl, mgr = self._mk_mgr()
+        srv_root = os.path.join(td, "srv")
+        os.makedirs(srv_root, exist_ok=True)
+        # Create payload big enough to stay active briefly under a tight speed limit on J1
+        with open(os.path.join(srv_root, "slow_first.bin"), "wb") as fp:
+            fp.write(b"A" * 200_000)
+        with open(os.path.join(srv_root, "second_low.bin"), "wb") as fp:
+            fp.write(b"B" * 8_192)
+        with open(os.path.join(srv_root, "third_high.bin"), "wb") as fp:
+            fp.write(b"C" * 8_192)
+        with open(os.path.join(srv_root, "fourth_preempt.bin"), "wb") as fp:
+            fp.write(b"D" * 8_192)
+        httpd, port = start_server(srv_root)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        # Sequential 1-by-1 mode
+        mgr.set_max_concurrent(1)
+        j1 = mgr.add(f"http://127.0.0.1:{port}/slow_first.bin", speed_limit=8192, connections=1)
+        j_low = mgr.add(f"http://127.0.0.1:{port}/second_low.bin", priority=-1, connections=1)
+        j_high = mgr.add(f"http://127.0.0.1:{port}/third_high.bin", priority=1, connections=1)
+        mgr.start()
+
+        # Wait for j1 to become ACTIVE (or j_high first since priority DESC!)
+        # Actually j_high has priority=1 > j1(0), so j_high runs first! Let's verify priority ordering:
+        self.assertTrue(mgr.wait([j_high.id], timeout=15))
+        # Now j1 (Normal, slow) should be active while j_low (Low) is queued behind it.
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            cur1 = mgr.get(j1.id)
+            if cur1 and cur1.status == Status.ACTIVE:
+                break
+            time.sleep(0.05)
+        self.assertEqual(mgr.get(j1.id).status, Status.ACTIVE)
+        self.assertEqual(mgr.get(j_low.id).status, Status.QUEUED)
+
+        # Pause active j1 in sequential 1-by-1 mode -> next queued job (j_low) MUST start automatically!
+        self.assertTrue(mgr.pause(j1.id))
+        self.assertTrue(mgr.wait([j_low.id], timeout=15))
+        self.assertEqual(mgr.get(j_low.id).status, Status.COMPLETED)
+        self.assertEqual(mgr.get(j1.id).status, Status.PAUSED)
+
+        # Now resume slow j1 and add j4, then call prioritize_now(j4) to preempt j1!
+        mgr.resume(j1.id)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if mgr.get(j1.id).status == Status.ACTIVE:
+                break
+            time.sleep(0.05)
+        self.assertEqual(mgr.get(j1.id).status, Status.ACTIVE)
+
+        j4 = mgr.add(f"http://127.0.0.1:{port}/fourth_preempt.bin", connections=1)
+        self.assertTrue(mgr.prioritize_now(j4.id))
+        # j4 should finish quickly while j1 yielded back to QUEUED (and then j1 resumes automatically!)
+        self.assertTrue(mgr.wait([j4.id], timeout=15))
+        self.assertEqual(mgr.get(j4.id).status, Status.COMPLETED)
+        # Lift speed limit on j1 so it finishes cleanly too
+        mgr.set_limit(j1.id, 0)
+        self.assertTrue(mgr.wait([j1.id], timeout=15))
+        self.assertEqual(mgr.get(j1.id).status, Status.COMPLETED)
+
+    def test_tui_priority_shortcuts_and_badges(self):
+        _, _, mgr = self._mk_mgr()
+        j = mgr.add("https://example.com/prio_file.zip")
+        state = _TuiState()
+        state.inspector_open = True
+
+        # Default is Normal (0)
+        self.assertEqual(mgr.get(j.id).priority, 0)
+        # 'P' cycles Normal -> High -> Low -> Normal
+        handle_key(mgr, "P", state)
+        self.assertEqual(mgr.get(j.id).priority, 1)
+        txt_hi = _render_text(build_rich_renderable(mgr, state, term_width=120, term_height=28), width=120, height=28)
+        self.assertIn("▲", txt_hi)
+        self.assertIn("High", txt_hi)
+
+        handle_key(mgr, "P", state)
+        self.assertEqual(mgr.get(j.id).priority, -1)
+        txt_lo = _render_text(build_rich_renderable(mgr, state, term_width=120, term_height=28), width=120, height=28)
+        self.assertIn("▽", txt_lo)
+        self.assertIn("Low", txt_lo)
+
+        handle_key(mgr, ">", state)  # Low -> Normal
+        self.assertEqual(mgr.get(j.id).priority, 0)
+        handle_key(mgr, ">", state)  # Normal -> High
+        self.assertEqual(mgr.get(j.id).priority, 1)
+        handle_key(mgr, "<", state)  # High -> Normal
+        self.assertEqual(mgr.get(j.id).priority, 0)
+
+        # '!' triggers Download First (High priority)
+        mgr.pause(j.id)
+        handle_key(mgr, "!", state)
+        after = mgr.get(j.id)
+        self.assertGreaterEqual(after.priority, 1)
+        self.assertEqual(after.status, Status.QUEUED)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -552,6 +552,21 @@ def _make_handler(mgr: DownloadManager, token: str):
                     if not jid:
                         raise _BadRequest("id is required")
                     self._send({"ok": mgr.refresh(str(jid), body.get("url"))})
+                elif path == "/api/priority":
+                    jid = body.get("id")
+                    if not jid:
+                        raise _BadRequest("id is required")
+                    ok = mgr.set_priority(
+                        str(jid),
+                        body.get("priority", 0),
+                        preempt=bool(body.get("preempt", False)),
+                    )
+                    self._send({"ok": ok})
+                elif path == "/api/prioritize_now":
+                    jid = body.get("id")
+                    if not jid:
+                        raise _BadRequest("id is required")
+                    self._send({"ok": mgr.prioritize_now(str(jid))})
                 elif path == "/api/queue_add":
                     name = body.get("name")
                     if not name:

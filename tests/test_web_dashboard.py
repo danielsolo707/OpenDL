@@ -235,6 +235,27 @@ class TestWebDashboardAndDaemon(unittest.TestCase):
         self.assertTrue(snap2["data"]["selected"]["file_missing"])
         self.assertEqual(snap2["data"]["stats"]["missing"], 1)
 
+    def test_priority_and_prioritize_now_endpoints(self):
+        j = self.mgr.add("http://example.invalid/prio-web.bin")
+        self.mgr.pause(j.id)
+        st1, r1 = self._call("/api/priority", {"id": j.id, "priority": "high"})
+        self.assertEqual(st1, 200)
+        self.assertTrue(r1["ok"])
+        self.assertEqual(self.mgr.get(j.id).priority, 1)
+        self.assertEqual(self.mgr.get(j.id).priority_label, "High")
+
+        st2, r2 = self._call("/api/priority", {"id": j.id, "priority": "low"})
+        self.assertEqual(st2, 200)
+        self.assertEqual(self.mgr.get(j.id).priority, -1)
+
+        st3, r3 = self._call("/api/prioritize_now", {"id": j.id})
+        self.assertEqual(st3, 200)
+        self.assertTrue(r3["ok"])
+        self.assertGreaterEqual(self.mgr.get(j.id).priority, 1)
+        self.assertEqual(self.mgr.get(j.id).status, Status.QUEUED)
+        self.assertIn("drPrioNowBtn", DASHBOARD_HTML)
+        self.assertIn("/api/prioritize_now", DASHBOARD_HTML)
+
 
 if __name__ == "__main__":
     unittest.main()

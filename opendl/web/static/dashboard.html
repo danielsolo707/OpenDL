@@ -44,6 +44,7 @@
   <symbol id="i-sweep" viewBox="0 0 24 24"><path d="M15 16h4v2h-4v-2zm0-8h7v2h-7V8zm0 4h6v2h-6v-2zM3 18c0 1.1.9 2 2 2h6c1.1 0 2-.9 2-2V8H3v10zM14 5h-3l-1-1H6L5 5H2v2h12V5z"/></symbol>
   <symbol id="i-fullscreen" viewBox="0 0 24 24"><path d="M5 19v-5h2v3h3v2H5zm10 0v-2h3v-3h2v5h-5zM5 10V5h5v2H7v3H5zm13 0V7h-3V5h5v5h-2z"/></symbol>
   <symbol id="i-fullscreen-exit" viewBox="0 0 24 24"><path d="M8 19v-3H5v-2h5v5H8zm6 0v-5h5v2h-3v3h-2zM5 10V8h3V5h2v5H5zm9 0V5h2v3h3v2h-5z"/></symbol>
+  <symbol id="i-prio-up" viewBox="0 0 24 24"><path d="M11 20V7.825l-5.6 5.6L4 12l8-8 8 8-1.4 1.425-5.6-5.6V20h-2z"/></symbol>
 </svg>
 
 <div id="spotlight-veil" aria-hidden="true"></div>
@@ -729,14 +730,18 @@
       </div>
       <button class="glass c-cyan tb-btn" id="drApplyLimitBtn" style="height:36px" type="button">Set Cap</button>
     </div>
-    <div style="display:grid;grid-template-columns:1fr 80px;gap:8px;margin-bottom:8px">
+    <div style="display:grid;grid-template-columns:1fr 120px;gap:8px;margin-bottom:8px">
       <div class="field">
         <label for="drEditQueue">Queue</label>
         <select id="drEditQueue"></select>
       </div>
       <div class="field">
         <label for="drEditPrio">Priority</label>
-        <input id="drEditPrio" class="mono" type="number" value="0">
+        <select id="drEditPrio">
+          <option value="1">High</option>
+          <option value="0" selected>Normal</option>
+          <option value="-1">Low</option>
+        </select>
       </div>
     </div>
     <div style="display:flex;justify-content:flex-end">
@@ -746,6 +751,7 @@
 
   <div style="display:flex;gap:8px;margin-top:16px;flex-wrap:wrap">
     <button class="glass c-indigo tb-btn" id="drToggleBtn" type="button">Pause</button>
+    <button class="glass c-amber tb-btn" id="drPrioNowBtn" type="button" style="display:none"><svg class="i"><use href="#i-prio-up"/></svg>Download First</button>
     <button class="glass c-cyan tb-btn" id="drRetryBtn" type="button" style="display:none"><svg class="i"><use href="#i-retry"/></svg>Retry</button>
     <button class="glass c-emerald tb-btn" id="drVerifyBtn" type="button" style="display:none"><svg class="i"><use href="#i-shield"/></svg>Verify Hash</button>
     <button class="glass c-surface tb-btn" id="drCopyBtn" type="button"><svg class="i"><use href="#i-copy"/></svg>Copy URL</button>

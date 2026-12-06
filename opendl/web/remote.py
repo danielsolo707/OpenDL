@@ -13,7 +13,7 @@ import urllib.parse
 import urllib.request
 from typing import Optional
 
-from ..core.model import Status
+from ..core.model import Status, priority_label
 from ..core.net import is_loopback_url, urlopen_safe
 
 
@@ -45,6 +45,7 @@ class _JobView:
         self.dest = d.get("dest")
         self.status = Status(d.get("status", "queued"))
         self.priority = d.get("priority", 0)
+        self.priority_label = str(d.get("priority_label") or priority_label(self.priority))
         self.queue = d.get("queue", "default")
         self.protocol = d.get("protocol", "http")
         self.backend = d.get("backend", "auto")
@@ -190,6 +191,12 @@ class RemoteMgr:
 
     def refresh(self, job_id: str, url: Optional[str] = None) -> bool:
         return bool(self._post("/api/refresh", {"id": job_id, "url": url}).get("ok"))
+
+    def set_priority(self, job_id: str, priority, *, preempt: bool = False) -> bool:
+        return bool(self._post("/api/priority", {"id": job_id, "priority": priority, "preempt": preempt}).get("ok"))
+
+    def prioritize_now(self, job_id: str) -> bool:
+        return bool(self._post("/api/prioritize_now", {"id": job_id}).get("ok"))
 
     def add_queue(self, q) -> None:
         self._post("/api/queue_add", {
