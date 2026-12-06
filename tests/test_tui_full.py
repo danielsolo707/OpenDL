@@ -856,11 +856,8 @@ class TestTuiControlCenter(_TempMixin, unittest.TestCase):
         os.makedirs(sub, exist_ok=True)
         state = _TuiState()
 
-        # Click Save Folder pill from main Downloads view
-        build_rich_renderable(mgr, state, term_width=120, term_height=32)
-        hit_f = next((h for h in state.hitboxes if h[3] == ("inspector_cmd", "open_folder_picker")), None)
-        self.assertIsNotNone(hit_f)
-        handle_key(mgr, ("MOUSE", 0, (hit_f[1] + hit_f[2]) // 2, hit_f[0]), state)
+        # Open the Save Folder picker from the main Downloads view (f shortcut)
+        handle_key(mgr, "f", state)
         self.assertIsNotNone(state.modal)
         self.assertEqual(state.modal.kind, "dir_picker")
 
@@ -1032,7 +1029,7 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         handle_key(mgr, "H", state)
         self.assertTrue(state.header_collapsed)
         txt2 = _render_text(build_rich_renderable(mgr, state, term_width=100, term_height=28), width=100, height=28)
-        self.assertIn("views hidden", txt2)
+        self.assertIn("DOWNLOADS", txt2)
         self.assertNotIn("SCHEDULES", txt2)
         hit = next(h for h in state.hitboxes if h[3] == ("header_toggle", True))
         handle_key(mgr, ("MOUSE", 0, (hit[1] + hit[2]) // 2, hit[0]), state)
@@ -1059,6 +1056,7 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         state.density = "compact"
         state.columns = {"size"}
         state.header_collapsed = True
+        state.filters_collapsed = True
         _save_tui_prefs(state, p)
         s2 = _TuiState()
         _apply_tui_prefs(s2, _load_tui_prefs(p))
@@ -1067,6 +1065,33 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         self.assertEqual(s2.density, "compact")
         self.assertEqual(s2.columns, {"size"})
         self.assertTrue(s2.header_collapsed)
+        self.assertTrue(s2.filters_collapsed)
+
+    def test_downloads_filter_bar_collapses(self):
+        _, _, mgr = self._mk_mgr()
+        state = _TuiState()
+        txt = _render_text(build_rich_renderable(mgr, state, term_width=100, term_height=28), width=100, height=28)
+        self.assertIn("2:active", txt)
+        self.assertNotIn("Save:", txt)  # save location lives in Settings now
+        handle_key(mgr, "T", state)
+        self.assertTrue(state.filters_collapsed)
+        txt2 = _render_text(build_rich_renderable(mgr, state, term_width=100, term_height=28), width=100, height=28)
+        self.assertNotIn("2:active", txt2)
+        self.assertIn("Filters:all", txt2)
+        hit = next(h for h in state.hitboxes if h[3] == ("toolbar_toggle", True))
+        handle_key(mgr, ("MOUSE", 0, (hit[1] + hit[2]) // 2, hit[0]), state)
+        self.assertFalse(state.filters_collapsed)
+
+    def test_sparkline_hidden_when_idle(self):
+        from opendl.tui.app import _sparkline
+        self.assertEqual(_sparkline([0, 0, 0]), "▁▁▁")
+        _, _, mgr = self._mk_mgr()
+        state = _TuiState()
+        for _ in range(2):
+            state.last_speed_sample = 0.0
+            build_rich_renderable(mgr, state, term_width=120, term_height=30)
+        txt = _render_text(build_rich_renderable(mgr, state, term_width=120, term_height=30), width=120, height=30)
+        self.assertNotIn("▁▁▁", txt)  # no flat cyan line when nothing is downloading
 
     def test_table_options_menu_toggles_columns(self):
         _, _, mgr = self._mk_mgr()

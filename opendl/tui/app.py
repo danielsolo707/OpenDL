@@ -131,6 +131,7 @@ class _TuiState:
         self.last_speed_sample: float = 0.0
         self.focus: str = "list"  # list | inspector
         self.header_collapsed: bool = False
+        self.filters_collapsed: bool = False
         self.density: str = "comfortable"  # comfortable | compact
         self.columns: set = {"speed", "size", "eta", "queue"}
 
@@ -159,7 +160,7 @@ def _mgr_config(mgr) -> dict:
 
 
 _TUI_PREFS_FILE = "tui_prefs.json"
-_TUI_PREF_FIELDS = ("view", "status_filter", "sort_by", "inspector_tab", "density", "header_collapsed")
+_TUI_PREF_FIELDS = ("view", "status_filter", "sort_by", "inspector_tab", "density", "header_collapsed", "filters_collapsed")
 
 
 def _tui_prefs_path() -> str:
@@ -189,6 +190,7 @@ def _apply_tui_prefs(state: _TuiState, prefs: dict) -> None:
     if prefs.get("density") in ("comfortable", "compact"):
         state.density = prefs["density"]
     state.header_collapsed = bool(prefs.get("header_collapsed", False))
+    state.filters_collapsed = bool(prefs.get("filters_collapsed", False))
     cols = prefs.get("columns")
     if isinstance(cols, list):
         state.columns = {c for c in cols if c in ("speed", "size", "eta", "queue")}
@@ -561,17 +563,17 @@ def _build_header_panel(mgr, state: _TuiState, stats: dict, theme: str, accent2:
     top_grid = Table.grid(expand=True)
     top_grid.add_column(justify="left", ratio=1)
     top_grid.add_column(justify="right", no_wrap=True)
-    mode_pill = (
-        pill(" SEQ 1-BY-1 ", ("key", "s"), style="bold #0d1117 on #d29922")
-        if mgr.max_concurrent == 1
-        else pill(f" [conc: {mgr.max_concurrent}] ", ("key", "s"), style="grey66")
-    )
     brand = Text.assemble(
         ("◆ OpenDL", f"bold {theme}"),
         ("  Control Center  ", "grey54") if width >= 92 else ("  ", ""),
-    ) + mode_pill
+    )
     if spark and width >= 110:
         brand.append("  " + spark, style=accent2)
+    conc_pill = (
+        pill(" SEQ 1-BY-1 ", ("key", "s"), style="bold #0d1117 on #d29922")
+        if mgr.max_concurrent == 1
+        else pill(f" conc {mgr.max_concurrent} ", ("key", "s"), style="grey66")
+    )
 
     failed_n = stats.get("failed", 0)
     if width < 92:
@@ -590,6 +592,8 @@ def _build_header_panel(mgr, state: _TuiState, stats: dict, theme: str, accent2:
             (f"{failed_n}", "bold #ff7b72") if failed_n else ("", ""),
             ("  ·  ", "grey35"), (f"{_human(stats['downloading_bytes_per_sec'])}/s", f"bold {accent2}" if stats["downloading_bytes_per_sec"] else "bold grey85"),
         )
+    summary.append("   ")
+    summary.append_text(conc_pill)
     top_grid.add_row(brand, summary)
 
     nav_grid = Table.grid(expand=True)
@@ -604,8 +608,6 @@ def _build_header_panel(mgr, state: _TuiState, stats: dict, theme: str, accent2:
     if state.header_collapsed:
         tabs.append_text(pill(f" {state.view.upper()} ", ("header_toggle", True),
                               style=f"bold #0d1117 on {theme}"))
-        if width >= 92:
-            tabs.append("  views hidden · click or [H] to expand", style="dim")
     else:
         for idx, v in enumerate(_VIEWS):
             is_cur = (v == state.view)
@@ -854,7 +856,9 @@ def build_rich_renderable(
         state.speed_samples.append(float(stats.get("downloading_bytes_per_sec") or 0.0))
         del state.speed_samples[:-16]
         state.last_speed_sample = now_t
-    spark = _sparkline(state.speed_samples) if len(state.speed_samples) >= 2 else ""
+    spark = _sparkline(state.speed_samples) if (
+        len(state.speed_samples) >= 2 and any(v > 0 for v in state.speed_samples)
+    ) else ""
 
     header_panel = _build_header_panel(mgr, state, stats, theme, accent2, width, spark=spark)
     footer_bar, footer_lines = _build_footer_bar(state, mgr, accent2, width)
@@ -891,6 +895,7 @@ def build_rich_renderable(
             ("s / +/-", "Toggle Sequential (1-by-1) mode / Adjust global max concurrent"),
             ("i / I", "Cycle Inspector tab / focus Inspector ([ ] switch tab, Esc back)"),
             ("H", "Collapse or expand the view tab bar"),
+            ("T", "Collapse or expand the Downloads filter bar"),
             ("Ctrl+V", "Paste clipboard into the focused modal text field"),
             ("p / r / x", "Pause all / Resume all / Cancel all"),
             ("/ / o / 1..6", "Live search / Cycle sort order / Filter by status"),
@@ -1066,21 +1071,29 @@ def build_rich_renderable(
         )
         middle_renderable = Panel(Group(stbl, engines), title=f"[bold {theme}]Control Center Settings[/]", border_style=theme, box=box.ROUNDED, padding=(0, 2))
     else:
-        # Filter + Sort + Search + Save Folder Bar inside Downloads Panel
-        f_pills = []
-        for i, f in enumerate(_FILTERS, 1):
-            if state.status_filter == f:
-                f_pills.append(pill(f" {i}:{f} ", ("filter", f), style=f"bold #0d1117 on {accent2}"))
-            else:
-                f_pills.append(pill(f"{i}:{f}", ("filter", f), style="grey58"))
-        f_pills.append(_ui_btn(f"Sort:{state.sort_by} [o]", ("key", "o"), variant="link", accent=accent2))
-        if state.search_query or state.search_mode:
-            cursor = "▌" if state.search_mode else ""
-            f_pills.append(pill(f" /{state.search_query}{cursor} ", ("key", "/"), style="bold #0d1117 on #d29922"))
+        # Collapsible filter / sort / search bar inside the Downloads panel
+        f_pills = [pill(
+            " ▾ " if not state.filters_collapsed else " ▸ ",
+            ("toolbar_toggle", True), style="bold grey62",
+        )]
+        if state.filters_collapsed:
+            q_txt = f' · search:"{state.search_query}"' if (state.search_query or state.search_mode) else ""
+            f_pills.append(Text(
+                f"Filters:{state.status_filter} · sort:{state.sort_by}{q_txt} · [T] expand",
+                style="dim",
+            ))
         else:
-            f_pills.append(_ui_btn("Search [/]", ("key", "/"), variant="link", accent=accent2))
-        save_lbl = _short_dir(str(cfg.get("download_dir", ".")), 24)
-        f_pills.append(_ui_btn(f"Save:{save_lbl} [f]", ("inspector_cmd", "open_folder_picker"), variant="link", accent=accent2))
+            for i, f in enumerate(_FILTERS, 1):
+                if state.status_filter == f:
+                    f_pills.append(pill(f" {i}:{f} ", ("filter", f), style=f"bold #0d1117 on {accent2}"))
+                else:
+                    f_pills.append(pill(f"{i}:{f}", ("filter", f), style="grey58"))
+            f_pills.append(_ui_btn(f"Sort:{state.sort_by} [o]", ("key", "o"), variant="link", accent=accent2))
+            if state.search_query or state.search_mode:
+                cursor = "▌" if state.search_mode else ""
+                f_pills.append(pill(f" /{state.search_query}{cursor} ", ("key", "/"), style="bold #0d1117 on #d29922"))
+            else:
+                f_pills.append(_ui_btn("Search [/]", ("key", "/"), variant="link", accent=accent2))
 
         fbar = Text()
         fbar_max_w = max(36, pane_width - 4)
@@ -2005,6 +2018,9 @@ def _handle_mouse_click(mgr, state: Optional[_TuiState], btn: int, col: int, row
         if kind == "header_toggle":
             state.header_collapsed = not state.header_collapsed
             return True
+        if kind == "toolbar_toggle":
+            state.filters_collapsed = not state.filters_collapsed
+            return True
         if kind == "filter":
             state.show_help = False
             state.view = "downloads"
@@ -2386,6 +2402,9 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
                 else:
                     state.visual_anchor = None
                     state.notify("visual selection ended")
+                return True
+            if key == "T":
+                state.filters_collapsed = not state.filters_collapsed
                 return True
             if key == "i":
                 tabs = ("overview", "segments", "events")

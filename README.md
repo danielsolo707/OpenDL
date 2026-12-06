@@ -5,10 +5,10 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![MCP: 28 Tools](https://img.shields.io/badge/MCP-28%20Tools%20%C2%B7%208%20Resources-38e8df.svg)](#4-mcp-server-ai-agents)
-[![Tests: 180](https://img.shields.io/badge/tests-180%20unit%20%26%20regression-34d399.svg)](#testing)
+[![Tests: 182](https://img.shields.io/badge/tests-182%20unit%20%26%20regression-34d399.svg)](#testing)
 [![CI](https://github.com/danielsolo707/OpenDL/actions/workflows/ci.yml/badge.svg)](https://github.com/danielsolo707/OpenDL/actions/workflows/ci.yml)
 
-**OpenDL** unites a **mouse-enabled interactive TUI Control Center**, a scriptable **CLI**, a headless **HTTP JSON daemon with a Dark Sea Glass Web Dashboard**, and a security-hardened **Model Context Protocol (MCP) server** — all powered by a pure Python standard-library core with SQLite WAL persistence and optional `aria2c`, `yt-dlp`, and `qBittorrent` backends.
+**OpenDL** unites a **mouse-enabled interactive TUI Control Center**, a scriptable **CLI**, a headless **HTTP JSON daemon with a Dark Sea Glass Web Dashboard**, and a security-hardened **Model Context Protocol (MCP) server** â€” all powered by a pure Python standard-library core with SQLite WAL persistence and optional `aria2c`, `yt-dlp`, and `qBittorrent` backends.
 
 ![OpenDL Architecture](docs/screenshots/architecture.svg)
 
@@ -33,10 +33,10 @@
   - Progressive-disclosure UX: **OpenDL** typographic wordmark toggles a slim collapsible icon-rail sidebar, compact live throughput sparkline, dedicated `+ New Download` modal (Single URL/Magnet + Batch + Duplicate Policy + Advanced Options), slide-over **Parallel Segment Chunk Inspector** (reads v2 `.opendl` spans & legacy `.opendl-parts` progress from disk), and a full **Settings** view with Proxy Mode (`system` / `direct` / `custom`), Duplicate URL Policy, live **Bearer Token Rotation** (`POST /api/token_rotate`), and 1-click Claude/Cursor/OpenCode MCP JSON config copy.
   - Optimized for speed & zero external stalls: system font stacks (instant first paint), single-request `/api/snapshot` polling, idle-pausing `rAF` wave animation, tab-visibility awareness (`visibilitychange`), and full XSS escaping.
 - **Interactive Live TUI Control Center** (`opendl` or `opendl tui`)
-  - Full-viewport split workspace with live transfer inspector, multi-tab management (**Downloads · Queues · Schedules · Events · Settings**), and keyboard + mouse click/wheel support (Linux/macOS ANSI SGR and native Windows ConPTY/Console).
+  - Full-viewport split workspace with live transfer inspector, multi-tab management (**Downloads Â· Queues Â· Schedules Â· Events Â· Settings**), and keyboard + mouse click/wheel support (Linux/macOS ANSI SGR and native Windows ConPTY/Console).
   - Automatically attaches to a live `opendl web`/`opendl server` daemon via `RemoteMgr`, includes an in-TUI folder picker (`[f]`), sequential 1-by-1 mode (`[s]`), batch URL/file queues (`[a]`), multi-select (`[v]`/`[A]`), checksum verification, and live search (`[/]`).
 - **High-Reliability FDM-Style Download Core**
-  - Multi-connection HTTP(S) segmented downloads writing to a pre-allocated `.part` file with v2 `.opendl` byte-span metadata — preserves progress across connection-count changes, dynamic work-stealing, CDN redirect URL rotation, and `HTTP 416` range boundaries.
+  - Multi-connection HTTP(S) segmented downloads writing to a pre-allocated `.part` file with v2 `.opendl` byte-span metadata â€” preserves progress across connection-count changes, dynamic work-stealing, CDN redirect URL rotation, and `HTTP 416` range boundaries.
   - Built-in pure-stdlib **SOCKS5 (`ATYP=0x03`) / SOCKS4a / HTTP `CONNECT`** proxy tunneling (`proxy_mode="system"` default with automatic loopback bypass and optional `"direct"` / `"custom"` override).
   - Smart duplicate-URL & existing-file policy (`smart` resume/skip, `resume`, `skip`, `rename`, `overwrite`, `error`) unified across CLI, TUI, Web UI, and MCP on shared `opendl.db`.
   - Token-bucket bandwidth limiting: global, per-queue, per-job, and per-domain (`--domain-limit`).
@@ -108,7 +108,7 @@ opendl -o ~/Downloads        # Launch with explicit download folder
 | :--- | :--- |
 | `Mouse Click` / `Wheel` | Click tabs, filters, rows, inspector controls, settings, modals & scroll |
 | `Right Click` row | Job context menu (details, pause, edit, retry, cancel, delete) |
-| `:` / `Ctrl+K` | Command Palette — search every action, job, and view |
+| `:` / `Ctrl+K` | Command Palette â€” search every action, job, and view |
 | `a` / `f` / `m` | Add URL(s) or batch / Save Folder Picker / Action Menu |
 | `Space` / `Enter` | Pause or Resume selected / Job Details & Checksum Verify |
 | `s` / `+` / `-` | Toggle Sequential mode (`concurrency=1`) / Adjust concurrency |
@@ -116,6 +116,7 @@ opendl -o ~/Downloads        # Launch with explicit download folder
 | `v` / `V` / `A` | Mark / Visual range select / Select all filtered |
 | `i` / `I` | Cycle Inspector tab / Focus Inspector (`[` `]` switch tab, `Esc` back) |
 | `H` | Collapse or expand the view tab bar |
+| `T` | Collapse or expand the Downloads filter bar |
 | `Ctrl+V` | Paste clipboard into the focused modal field |
 | `/` / `o` / `1..6` | Live search / Cycle sort order / Filter by status |
 | `Tab` / `?` / `q` | Switch views / Toggle Help / Quit |
@@ -174,21 +175,21 @@ Example MCP client configuration (`~/.config/opencode/opencode.json`, Claude Des
 
 ```text
 OpenDL/
-├── docs/screenshots/             # TUI SVG captures & architecture diagram
-├── opendl/
-│   ├── cli.py                    # Unified CLI entrypoint (`opendl`)
-│   ├── core/                     # Pure-stdlib DownloadManager, SQLite WAL store, rate limiter,
-│   │                             # scheduler, probe, hooks, categorization
-│   ├── engine/                   # Protocol & external CLI engines (http, aria2, ytdlp, qbittorrent)
-│   ├── tui/                      # Full-viewport interactive Control Center & modal dialogs
-│   ├── web/                      # Headless HTTP JSON daemon, Sea Glass dashboard (static assets) & RemoteMgr
-│   ├── mcp/                      # FastMCP AI-agent server (28 tools) & SSRF/root-confinement guards
-│   └── extras/                   # Mirrors, per-domain auth/rate, post-processing, SSH/Colab helpers
-├── scripts/                      # Screenshot & Colab test helpers
-├── tests/                        # Unit, integration, regression, MCP, Web & TUI suites (180 tests)
-├── CONTRIBUTING.md
-├── LICENSE
-└── pyproject.toml
+â”œâ”€â”€ docs/screenshots/             # TUI SVG captures & architecture diagram
+â”œâ”€â”€ opendl/
+â”‚   â”œâ”€â”€ cli.py                    # Unified CLI entrypoint (`opendl`)
+â”‚   â”œâ”€â”€ core/                     # Pure-stdlib DownloadManager, SQLite WAL store, rate limiter,
+â”‚   â”‚                             # scheduler, probe, hooks, categorization
+â”‚   â”œâ”€â”€ engine/                   # Protocol & external CLI engines (http, aria2, ytdlp, qbittorrent)
+â”‚   â”œâ”€â”€ tui/                      # Full-viewport interactive Control Center & modal dialogs
+â”‚   â”œâ”€â”€ web/                      # Headless HTTP JSON daemon, Sea Glass dashboard (static assets) & RemoteMgr
+â”‚   â”œâ”€â”€ mcp/                      # FastMCP AI-agent server (28 tools) & SSRF/root-confinement guards
+â”‚   â””â”€â”€ extras/                   # Mirrors, per-domain auth/rate, post-processing, SSH/Colab helpers
+â”œâ”€â”€ scripts/                      # Screenshot & Colab test helpers
+â”œâ”€â”€ tests/                        # Unit, integration, regression, MCP, Web & TUI suites (182 tests)
+â”œâ”€â”€ CONTRIBUTING.md
+â”œâ”€â”€ LICENSE
+â””â”€â”€ pyproject.toml
 ```
 
 ---
@@ -203,7 +204,7 @@ OpenDL/
 
 ## Testing
 
-All 180 tests run locally against an embedded Range-capable HTTP server and temporary SQLite databases (no external network required):
+All 182 tests run locally against an embedded Range-capable HTTP server and temporary SQLite databases (no external network required):
 
 ```bash
 python -m unittest discover -s tests -t . -v
