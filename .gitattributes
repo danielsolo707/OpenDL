@@ -1,0 +1,14 @@
+# Normalize text files to LF in the repository, native endings on checkout.
+* text=auto
+*.py text
+*.md text
+*.toml text
+*.yml text
+*.yaml text
+*.json text
+*.svg text
+*.sh text eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.png binary
+*.db binary

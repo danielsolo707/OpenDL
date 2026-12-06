@@ -5,7 +5,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![MCP: 28 Tools](https://img.shields.io/badge/MCP-28%20Tools%20%C2%B7%208%20Resources-38e8df.svg)](#4-mcp-server-ai-agents)
-[![Tests: 163](https://img.shields.io/badge/tests-163%20unit%20%26%20regression-34d399.svg)](#testing)
+[![Tests: 169](https://img.shields.io/badge/tests-169%20unit%20%26%20regression-34d399.svg)](#testing)
 [![CI](https://github.com/danielsolo707/OpenDL/actions/workflows/ci.yml/badge.svg)](https://github.com/danielsolo707/OpenDL/actions/workflows/ci.yml)
 
 **OpenDL** unites a **mouse-enabled interactive TUI Control Center**, a scriptable **CLI**, a headless **HTTP JSON daemon with a Dark Sea Glass Web Dashboard**, and a security-hardened **Model Context Protocol (MCP) server** — all powered by a pure Python standard-library core with SQLite WAL persistence and optional `aria2c`, `yt-dlp`, and `qBittorrent` backends.
@@ -76,6 +76,8 @@ pip install -e ".[all]"
 Optional system binaries on `PATH`:
 - **`aria2c`** for BitTorrent (`.torrent` / `magnet:`), Metalink, FTP, and SFTP.
 - **`ffmpeg`** / **`gpg`** / **`cosign`** for optional media conversion and signature verification helpers.
+
+Windows note: install **`tzdata`** (`pip install tzdata`) so named IANA timezones work in schedules; without it OpenDL warns once and falls back to UTC.
 
 ---
 
@@ -173,11 +175,11 @@ OpenDL/
 │   │                             # scheduler, probe, hooks, categorization
 │   ├── engine/                   # Protocol & external CLI engines (http, aria2, ytdlp, qbittorrent)
 │   ├── tui/                      # Full-viewport interactive Control Center & modal dialogs
-│   ├── web/                      # Headless HTTP JSON daemon, Dark Sea Glass dashboard & RemoteMgr
+│   ├── web/                      # Headless HTTP JSON daemon, Sea Glass dashboard (static assets) & RemoteMgr
 │   ├── mcp/                      # FastMCP AI-agent server (28 tools) & SSRF/root-confinement guards
 │   └── extras/                   # Mirrors, per-domain auth/rate, post-processing, SSH/Colab helpers
 ├── scripts/                      # Screenshot & Colab test helpers
-├── tests/                        # Unit, integration, regression, MCP, Web & TUI suites (163 tests)
+├── tests/                        # Unit, integration, regression, MCP, Web & TUI suites (169 tests)
 ├── CONTRIBUTING.md
 ├── LICENSE
 └── pyproject.toml
@@ -195,7 +197,7 @@ OpenDL/
 
 ## Testing
 
-All 163 tests run locally against an embedded Range-capable HTTP server and temporary SQLite databases (no external network required):
+All 169 tests run locally against an embedded Range-capable HTTP server and temporary SQLite databases (no external network required):
 
 ```bash
 python -m unittest discover -s tests -t . -v

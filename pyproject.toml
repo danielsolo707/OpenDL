@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,8 @@ name = "opendl"
 version = "0.1.0"
 description = "OpenDL — unified terminal download manager (pure-stdlib core; optional aria2c/yt-dlp/qBittorrent backends)"
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [{ name = "OpenDL" }]
 keywords = ["download", "download-manager", "terminal", "tui", "cli", "aria2", "bittorrent", "yt-dlp"]
@@ -15,7 +16,6 @@ classifiers = [
   "Environment :: Console",
   "Intended Audience :: End Users/Desktop",
   "Intended Audience :: Developers",
-  "License :: OSI Approved :: MIT License",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
   "Topic :: Internet",
@@ -50,3 +50,11 @@ packages = [
 [tool.setuptools.package-data]
 opendl = ["py.typed"]
 "opendl.web" = ["static/*.html", "static/*.css", "static/*.js"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+check_untyped_defs = true
+warn_unused_ignores = true
+files = ["opendl"]
+# Opt-in for now: run `mypy` locally. No CI gate until the baseline is clean.
