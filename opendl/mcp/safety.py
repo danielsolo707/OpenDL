@@ -140,12 +140,3 @@ def assert_inside_root(root: str, path: str) -> str:
         raise UnsafePath(f"path outside allowed root: {path}")
     return dest
 
-
-def redact(obj, keys=("token", "password", "secret", "api_key", "authorization", "key")):
-    """Recursively redact secret-looking keys for safe output/logging."""
-    if isinstance(obj, dict):
-        return {k: ("***" if any(t in k.lower() for t in keys) else redact(v, keys)) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [redact(v, keys) for v in obj]
-    return obj
-

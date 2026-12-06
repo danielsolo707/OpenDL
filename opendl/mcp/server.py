@@ -226,7 +226,7 @@ def build_mcp(mgr: DownloadManager, token: Optional[str] = None, allowed_roots: 
             if backend == "auto":
                 for j in reversed(mgr.list()):
                     if j.dest and os.path.abspath(j.dest) == os.path.abspath(dest):
-                        actual_backend = mgr._pick_engine(j).name
+                        actual_backend = mgr.pick_engine(j).name
                         break
             return {"ok": True, "dest": dest, "filename": os.path.basename(dest), "size": size,
                     "sha256": sha, "checksum_type": checksum_type if checksum else None,

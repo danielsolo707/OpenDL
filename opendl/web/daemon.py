@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlparse
 from .. import __version__
 from ..core import DownloadManager, aria2c_available, ytdlp_available
 from ..core.model import Queue, Schedule, Status
+from ..core.metrics import render_job_metrics
 from ..core.net import urlopen_safe
 from ..core.fsutil import secure_file_permissions
 
@@ -367,17 +368,7 @@ def _make_handler(mgr: DownloadManager, token: str):
                 self._send({"ok": False, "error": "unauthorized"}, 401)
                 return
             if path == "/metrics":
-                s = mgr.stats()
-                body = (
-                    f"opendl_total {s['total']}\n"
-                    f"opendl_active {s['active']}\n"
-                    f"opendl_queued {s['queued']}\n"
-                    f"opendl_paused {s.get('paused', 0)}\n"
-                    f"opendl_completed {s['completed']}\n"
-                    f"opendl_failed {s['failed']}\n"
-                    f"opendl_canceled {s['canceled']}\n"
-                    f"opendl_downloading_bytes_per_second {s['downloading_bytes_per_sec']}\n"
-                ).encode()
+                body = render_job_metrics(mgr.stats()).encode()
                 self._send_bytes(body, "text/plain", code=200)
                 return
             try:

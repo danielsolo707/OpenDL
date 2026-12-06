@@ -1827,5 +1827,17 @@ class TestFsUtil(unittest.TestCase):
                 pass
 
 
+class TestMetricsText(unittest.TestCase):
+    def test_render_job_metrics(self):
+        from opendl.core.metrics import render_job_metrics
+        text = render_job_metrics({
+            "total": 2, "active": 1, "queued": 1, "paused": 0, "completed": 0,
+            "failed": 0, "canceled": 0, "downloading_bytes_per_sec": 10.5,
+        })
+        self.assertIn("opendl_total 2", text)
+        self.assertIn("opendl_paused 0", text)
+        self.assertIn("opendl_downloading_bytes_per_second 10.5", text)
+
+
 if __name__ == "__main__":
     unittest.main()

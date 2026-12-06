@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime
+import logging
 import sys
 import threading
 from typing import Callable, Optional
@@ -10,6 +11,7 @@ from .model import Schedule
 from .net import in_time_window, parse_hm
 
 _TZ_WARNED: set = set()
+_log = logging.getLogger("opendl.scheduler")
 
 
 def _now(tzname: str = "UTC") -> datetime.datetime:
@@ -127,7 +129,7 @@ class Scheduler(threading.Thread):
                         try:
                             self.on_fire(sched)
                         except Exception:
-                            pass
+                            _log.debug("schedule %s on_fire failed", sched.id, exc_info=True)
             except Exception:
-                pass
+                _log.debug("scheduler tick failed", exc_info=True)
             self.stop_event.wait(self.tick)

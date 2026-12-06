@@ -55,6 +55,9 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY, value TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+CREATE INDEX IF NOT EXISTS idx_jobs_queue ON jobs(queue);
+CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created);
 """
 
 

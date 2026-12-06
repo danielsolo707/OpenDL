@@ -13,6 +13,7 @@ from typing import Optional
 from . import __version__
 from .core import DownloadManager, aria2c_available, default_db_path, default_state_dir, ytdlp_available
 from .core.model import Queue, Schedule, Status
+from .core.metrics import render_job_metrics
 from .core.net import format_bytes, format_eta, parse_bytes
 
 OUTPUT_SCHEMA_VERSION = 1
@@ -825,17 +826,7 @@ def main(argv: Optional[list] = None) -> int:
             return 0
 
         if cmd == "metrics":
-            s = mgr.stats()
-            print(
-                f"opendl_total {s['total']}\n"
-                f"opendl_active {s['active']}\n"
-                f"opendl_queued {s['queued']}\n"
-                f"opendl_paused {s.get('paused', 0)}\n"
-                f"opendl_completed {s['completed']}\n"
-                f"opendl_failed {s['failed']}\n"
-                f"opendl_canceled {s['canceled']}\n"
-                f"opendl_downloading_bytes_per_second {s['downloading_bytes_per_sec']}"
-            )
+            print(render_job_metrics(mgr.stats()), end="")
             return 0
 
         if cmd == "config":

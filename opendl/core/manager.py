@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 import os
 import shutil
 import socket
@@ -33,6 +34,8 @@ from .store import Store
 CORE_PROTOCOLS = {"http", "https", "file"}
 VALID_PROXY_MODES = {"system", "direct", "custom"}
 VALID_DUPLICATE_POLICIES = {"smart", "resume", "skip", "rename", "overwrite", "error"}
+
+_log = logging.getLogger("opendl.manager")
 
 
 class _WorkerLock:
@@ -311,7 +314,7 @@ class DownloadManager:
             try:
                 self.on_event(ev)
             except Exception:
-                pass
+                _log.debug("on_event callback failed for %s", type_, exc_info=True)
 
     # ---------------- queues ----------------
     def add_queue(self, q: Queue) -> Queue:
@@ -853,7 +856,7 @@ class DownloadManager:
                         self._emit("recovered", data={"count": n})
                     last_recover = now
             except Exception:
-                pass
+                _log.debug("dispatcher loop iteration failed", exc_info=True)
             self._wake_event.wait(0.2)
             self._wake_event.clear()
 
@@ -920,6 +923,10 @@ class DownloadManager:
             t.start()
 
     # ---------------- run ----------------
+    def pick_engine(self, job: Job):
+        """Public engine selection (used by integrations such as MCP)."""
+        return self._pick_engine(job)
+
     def _pick_engine(self, job: Job):
         backend = (job.backend or "auto").lower()
         if backend == "auto":
