@@ -379,6 +379,7 @@ class HttpEngine:
         probe_info: Optional[ProbeInfo] = None,
         release_on_pause: bool = False,
         on_probe=None,
+        on_retry=None,
     ) -> str:
         dest = os.path.abspath(dest)
         os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
@@ -678,6 +679,11 @@ class HttpEngine:
                             return
                         last_err = e
                         if attempt + 1 < max_attempts:
+                            if on_retry is not None:
+                                try:
+                                    on_retry(attempt + 1, e)
+                                except Exception:
+                                    pass
                             _sleep_interruptible(_retry_delay(attempt, e), stop_event, pause_event, release_on_pause)
                         attempt += 1
                     finally:
@@ -964,6 +970,11 @@ class HttpEngine:
                         _abort_if_needed(stop_event, pause_event, release_on_pause)
                         last_err = e
                         if attempt + 1 < max_attempts:
+                            if on_retry is not None:
+                                try:
+                                    on_retry(attempt + 1, e)
+                                except Exception:
+                                    pass
                             _sleep_interruptible(_retry_delay(attempt, e), stop_event, pause_event, release_on_pause)
                     finally:
                         _close_conn_now(conn, active_conns, conn_lock)

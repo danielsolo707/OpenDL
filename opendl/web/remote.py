@@ -63,6 +63,10 @@ class _JobView:
         self.category = d.get("category")
         self.error = d.get("error")
         self.meta = d.get("meta", {})
+        self.file_missing = bool(d.get("file_missing", False))
+        self.duration = d.get("duration")
+        self.avg_speed = d.get("avg_speed")
+        self.retry_count = int(d.get("retry_count", self.meta.get("retry_count", 0) if isinstance(self.meta, dict) else 0) or 0)
         self._duplicate = bool(d.get("duplicate", False))
         self._duplicate_action = str(d.get("duplicate_action", "queued"))
 

@@ -1004,10 +1004,38 @@ class DownloadManager:
                 if job.status != Status.ACTIVE:
                     return
                 now_ts = time.time()
-                job.started = now_ts
+                session_start = now_ts
+                if not job.started:
+                    job.started = now_ts
                 job.error = None
-                self.store.update_job_fields(job_id, started=now_ts, error=None)
+                # If partial files disappeared from disk before resume, reset stale downloaded counter.
+                if (
+                    job.downloaded > 0
+                    and job.dest
+                    and not os.path.exists(job.dest)
+                    and not os.path.exists(job.dest + ".part")
+                    and not os.path.isdir(job.dest + ".opendl-parts")
+                ):
+                    job.downloaded = 0
+                    self.store.update_job_fields(job_id, started=job.started, downloaded=0, error=None)
+                else:
+                    self.store.update_job_fields(job_id, started=job.started, error=None)
             self._emit("job.started", job)
+
+            session_retries = [0]
+
+            def _merge_session_stats(target_job: Job, end_ts: Optional[float] = None) -> None:
+                if not isinstance(target_job.meta, dict):
+                    target_job.meta = {}
+                prev_el = float(target_job.meta.get("elapsed_seconds") or 0.0)
+                dt_sess = max(0.0, (end_ts or time.time()) - session_start)
+                target_job.meta["elapsed_seconds"] = round(prev_el + dt_sess, 3)
+                if session_retries[0] > 0:
+                    prev_rc = int(target_job.meta.get("retry_count") or 0)
+                    target_job.meta["retry_count"] = prev_rc + session_retries[0]
+
+            def on_retry_cb(_attempt, _err):
+                session_retries[0] += 1
 
             engine = self._pick_engine(job)
             mirrors = job.meta.get("mirrors", []) if isinstance(job.meta, dict) else []
@@ -1160,6 +1188,7 @@ class DownloadManager:
                 "probe_info": probe_info,
                 "release_on_pause": True,
                 "on_probe": on_probe_cb,
+                "on_retry": on_retry_cb,
             }
             if engine.name == "aria2" and isinstance(job.meta, dict) and job.meta.get("aria2_args"):
                 extra_kw["aria2_args"] = job.meta["aria2_args"]
@@ -1219,6 +1248,7 @@ class DownloadManager:
 
             job.status = Status.COMPLETED
             job.finished = time.time()
+            _merge_session_stats(job, job.finished)
             job.speed = 0.0
             job.error = None
             job.worker = None
@@ -1244,6 +1274,7 @@ class DownloadManager:
                     cur.status = Status.CANCELED
                     cur.error = "canceled"
                     cur.finished = time.time()
+                    _merge_session_stats(cur, cur.finished)
                     cur.speed = 0.0
                     cur.worker = None
                     cur.heartbeat = 0.0
@@ -1252,9 +1283,10 @@ class DownloadManager:
                 elif cur.status != Status.QUEUED:
                     # Preserve QUEUED if resume() was called concurrently while worker was stopping.
                     cur.status = Status.PAUSED
-                    cur.downloaded = max(cur.downloaded, job.downloaded)
+                    cur.downloaded = job.downloaded if job.downloaded > 0 else cur.downloaded
                     if job.total > 0:
                         cur.total = job.total
+                    _merge_session_stats(cur)
                     cur.error = None
                     cur.speed = 0.0
                     cur.worker = None
@@ -1279,15 +1311,17 @@ class DownloadManager:
                     elif cur_err.status == Status.CANCELED:
                         cur_err.error = cur_err.error or "canceled"
                         cur_err.finished = cur_err.finished or time.time()
+                        _merge_session_stats(cur_err, cur_err.finished)
                         cur_err.speed = 0.0
                         cur_err.worker = None
                         cur_err.heartbeat = 0.0
                         self.store.upsert_job(cur_err)
                     elif cur_err.status == Status.PAUSED or pause.is_set():
                         cur_err.status = Status.PAUSED
-                        cur_err.downloaded = max(cur_err.downloaded, job.downloaded)
+                        cur_err.downloaded = job.downloaded if job.downloaded > 0 else cur_err.downloaded
                         if job.total > 0:
                             cur_err.total = job.total
+                        _merge_session_stats(cur_err)
                         cur_err.error = None
                         cur_err.speed = 0.0
                         cur_err.worker = None
@@ -1296,9 +1330,10 @@ class DownloadManager:
                     elif stop.is_set() and job_id not in self._explicit_cancels and self._global_stop.is_set():
                         # Graceful daemon/TUI shutdown: return job to QUEUED for restart-resume.
                         cur_err.status = Status.QUEUED
-                        cur_err.downloaded = max(cur_err.downloaded, job.downloaded)
+                        cur_err.downloaded = job.downloaded if job.downloaded > 0 else cur_err.downloaded
                         if job.total > 0:
                             cur_err.total = job.total
+                        _merge_session_stats(cur_err)
                         cur_err.error = None
                         cur_err.speed = 0.0
                         cur_err.worker = None
@@ -1308,6 +1343,7 @@ class DownloadManager:
                         cur_err.status = Status.CANCELED
                         cur_err.error = "canceled"
                         cur_err.finished = time.time()
+                        _merge_session_stats(cur_err, cur_err.finished)
                         cur_err.speed = 0.0
                         cur_err.worker = None
                         cur_err.heartbeat = 0.0
@@ -1316,11 +1352,12 @@ class DownloadManager:
                         self._run_queue_events(cur_err.queue, "on_stop", cur_err)
                     else:
                         cur_err.status = Status.FAILED
-                        cur_err.downloaded = max(cur_err.downloaded, job.downloaded)
+                        cur_err.downloaded = job.downloaded if job.downloaded > 0 else cur_err.downloaded
                         if job.total > 0:
                             cur_err.total = job.total
                         cur_err.error = str(e)
                         cur_err.finished = time.time()
+                        _merge_session_stats(cur_err, cur_err.finished)
                         cur_err.speed = 0.0
                         cur_err.worker = None
                         cur_err.heartbeat = 0.0
@@ -1382,6 +1419,10 @@ class DownloadManager:
 
     def list(self, status: Optional[str] = None, queue: Optional[str] = None) -> list:
         return self.store.list_jobs(status=status, queue=queue)
+
+    def missing_files(self) -> list:
+        """Return completed jobs whose output file is no longer present on disk."""
+        return [j for j in self.store.list_jobs(status=Status.COMPLETED.value) if j.file_missing]
 
     def pause(self, job_id: str) -> bool:
         with self._lock:
@@ -1512,10 +1553,28 @@ class DownloadManager:
                 job.url = new_url
             if job.status in (Status.FAILED, Status.PAUSED, Status.CANCELED):
                 # Conditional transition: never clobber a concurrent pause/cancel.
+                if job.status == Status.FAILED:
+                    meta = dict(job.meta) if isinstance(job.meta, dict) else {}
+                    meta["retry_count"] = int(meta.get("retry_count") or 0) + 1
+                    self.store.update_job_fields(job_id, meta=meta)
                 if self.store.set_job_status(
                     job_id, Status.QUEUED, clear_error=True, clear_finished=True,
                     speed=0.0, clear_worker=True,
                     only_if=(Status.FAILED, Status.PAUSED, Status.CANCELED),
+                ):
+                    self._wake_event.set()
+                    updated = self.store.get_job(job_id) or job
+                    self._emit("job.refreshed", updated)
+            elif job.status == Status.COMPLETED and job.file_missing:
+                # Re-download a completed job whose output file was deleted/moved on disk.
+                meta = dict(job.meta) if isinstance(job.meta, dict) else {}
+                meta["elapsed_seconds"] = 0.0
+                meta["retry_count"] = 0
+                self.store.update_job_fields(job_id, downloaded=0, started=None, meta=meta)
+                if self.store.set_job_status(
+                    job_id, Status.QUEUED, clear_error=True, clear_finished=True,
+                    speed=0.0, clear_worker=True,
+                    only_if=(Status.COMPLETED,),
                 ):
                     self._wake_event.set()
                     updated = self.store.get_job(job_id) or job
@@ -1841,6 +1900,7 @@ class DownloadManager:
             "completed": sum(1 for j in jobs if j.status == Status.COMPLETED),
             "failed": sum(1 for j in jobs if j.status == Status.FAILED),
             "canceled": sum(1 for j in jobs if j.status == Status.CANCELED),
+            "missing": sum(1 for j in jobs if j.file_missing),
             "downloading_bytes_per_sec": round(sum(j.speed for j in jobs if j.status == Status.ACTIVE), 2),
             "max_concurrent": self.max_concurrent,
         }

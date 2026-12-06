@@ -425,7 +425,8 @@ function wavePath(pct, active){
   return d;
 }
 
-function strokeColorFor(status){
+function strokeColorFor(status, fileMissing){
+  if(status === 'completed' && fileMissing) return 'var(--amb-acc)';
   if(status === 'completed') return 'var(--eme-acc)';
   if(status === 'failed') return 'var(--cor-acc)';
   if(status === 'paused') return 'var(--vio-acc)';
@@ -443,14 +444,16 @@ function originTagHtml(j){
 function buildRowActionsHtml(j){
   const st = j.status;
   const isAct = st === 'active', isPaused = st === 'paused', isQueued = st === 'queued';
+  const isMissing = st === 'completed' && Boolean(j.file_missing);
   const canPause = isAct || isQueued;
   const canResume = isPaused;
-  const canRetry = st === 'failed' || st === 'canceled';
+  const canRetry = st === 'failed' || st === 'canceled' || isMissing;
   const canCancel = isAct || isQueued || isPaused;
+  const retryTitle = isMissing ? 'File missing — Re-download' : 'Retry';
   return `
     ${canPause ? `<button class="ico-btn" type="button" data-act="pause" data-id="${esc(j.id)}" title="Pause"><svg class="i"><use href="#i-pause"/></svg></button>` : ''}
     ${canResume ? `<button class="ico-btn" type="button" data-act="resume" data-id="${esc(j.id)}" title="Resume"><svg class="i"><use href="#i-play"/></svg></button>` : ''}
-    ${canRetry ? `<button class="ico-btn" type="button" data-act="retry" data-id="${esc(j.id)}" title="Retry"><svg class="i"><use href="#i-retry"/></svg></button>` : ''}
+    ${canRetry ? `<button class="ico-btn" type="button" data-act="retry" data-id="${esc(j.id)}" title="${retryTitle}"><svg class="i"><use href="#i-retry"/></svg></button>` : ''}
     ${canCancel ? `<button class="ico-btn" type="button" data-act="cancel" data-id="${esc(j.id)}" title="Cancel"><svg class="i"><use href="#i-stop"/></svg></button>` : ''}
     <button class="ico-btn" type="button" data-act="inspect" data-id="${esc(j.id)}" title="Inspect"><svg class="i"><use href="#i-info"/></svg></button>
     <button class="ico-btn danger" type="button" data-act="delete" data-id="${esc(j.id)}" title="Remove"><svg class="i"><use href="#i-trash"/></svg></button>
@@ -509,18 +512,26 @@ function patchJobRow(tr, j){
     tr.querySelector('.file-sub').innerHTML = `${originTagHtml(j)}${cat}<span>${esc(j.queue)}</span><span>· ${esc(j.connections)}x · ${esc(j.backend)}</span>`;
   }
 
+  const isMissing = j.status === 'completed' && Boolean(j.file_missing);
   const errEl = tr.querySelector('.file-err');
   if(j.error){
     errEl.style.display = 'block';
+    errEl.style.color = 'var(--cor-acc)';
     if(errEl.textContent !== j.error){ errEl.textContent = j.error; errEl.title = j.error; }
+  } else if(isMissing){
+    const msg = 'File missing on disk (deleted or moved)';
+    errEl.style.display = 'block';
+    errEl.style.color = 'var(--amb-acc)';
+    if(errEl.textContent !== msg){ errEl.textContent = msg; errEl.title = j.dest || msg; }
   } else {
     errEl.style.display = 'none';
   }
 
   const pill = tr.querySelector('.status-pill');
-  const pillCls = 'status-pill st-' + j.status;
+  const pillCls = 'status-pill ' + (isMissing ? 'st-missing' : ('st-' + j.status));
+  const pillTxt = isMissing ? 'missing' : j.status;
   if(pill.className !== pillCls) pill.className = pillCls;
-  if(pill.textContent !== j.status) pill.textContent = j.status;
+  if(pill.textContent !== pillTxt) pill.textContent = pillTxt;
 
   const targetPct = Math.min(100, Math.max(0, Number(j.progress) || 0));
   if(!state.visualPct.has(j.id)) state.visualPct.set(j.id, targetPct);
@@ -530,7 +541,7 @@ function patchJobRow(tr, j){
 
   const wave = tr.querySelector('.dl-wave');
   wave.dataset.wid = j.id;
-  wave.setAttribute('stroke', strokeColorFor(j.status));
+  wave.setAttribute('stroke', strokeColorFor(j.status, isMissing));
   if(j.status !== 'active'){
     state.visualPct.set(j.id, targetPct);
     wave.setAttribute('d', wavePath(targetPct, false));
@@ -547,8 +558,9 @@ function patchJobRow(tr, j){
   tr.querySelector('.js-size').textContent = j.total > 0 ? fmtBytes(j.total) : '—';
   tr.querySelector('.js-eta').textContent = fmtEta(j);
 
-  if(tr.dataset.actStatus !== j.status){
-    tr.dataset.actStatus = j.status;
+  const actKey = j.status + (isMissing ? ':missing' : '');
+  if(tr.dataset.actStatus !== actKey){
+    tr.dataset.actStatus = actKey;
     tr.querySelector('.row-acts').innerHTML = buildRowActionsHtml(j);
   }
 }
@@ -964,25 +976,30 @@ function renderInspectorData(j){
   }
 
   const meta = j.meta && typeof j.meta === 'object' ? j.meta : {};
+  const isMissing = j.status === 'completed' && Boolean(j.file_missing);
   const originTxt = meta.origin === 'mcp' ? `MCP Agent (${meta.actor || 'opendl-mcp'})` : (meta.origin === 'human' ? 'Human (Web UI)' : 'OpenDL');
   const kvRows = [
     ['ID', j.id],
-    ['Status', j.status],
+    ['Status', isMissing ? 'completed (file missing on disk)' : j.status],
     ['Origin', originTxt],
     ['Queue', `${j.queue} (prio ${j.priority ?? 0})`],
     ['Engine', `${j.backend} (${j.protocol})`],
-    ['Category', j.category || '—'],
+    ...(j.category ? [['Category', j.category]] : []),
     ['Save Path', j.dest || '—'],
     ['Transferred', `${fmtBytes(j.downloaded)} / ${j.total ? fmtBytes(j.total) : '?'} (${(j.progress||0).toFixed(1)}%)`],
-    ['Speed / ETA', j.status === 'active' ? `${fmtSpeed(j.speed)} · ETA ${fmtEta(j)}` : '—'],
-    ['Speed Cap', j.speed_limit ? fmtSpeed(j.speed_limit) : 'Unlimited'],
-    ['Checksum', j.checksum ? `${j.checksum_type}: ${j.checksum}` : 'None'],
-    ['Error', j.error || '—'],
+    ...(j.status === 'active' ? [['Speed / ETA', `${fmtSpeed(j.speed)} · ETA ${fmtEta(j)}`]] : []),
+    ...(j.status === 'completed' && j.duration ? [['Duration', `${j.duration < 60 ? j.duration.toFixed(1) + 's' : Math.round(j.duration) + 's'}`]] : []),
+    ...(j.status === 'completed' && j.avg_speed ? [['Avg Speed', fmtSpeed(j.avg_speed)]] : []),
+    ...(j.speed_limit ? [['Speed Cap', fmtSpeed(j.speed_limit)]] : []),
+    ...(j.checksum ? [['Checksum', `${j.checksum_type}: ${j.checksum}`]] : []),
+    ...(j.status === 'failed' && j.retry_count ? [['Retries', String(j.retry_count)]] : []),
+    ...(j.error ? [['Error', j.error]] : []),
     ['URL', j.url]
   ];
-  $('#drMeta').innerHTML = kvRows.map(([k, v]) =>
-    `<div class="kv"><span>${esc(k)}</span><span class="mono"${k==='Error'&&j.error?' style="color:var(--cor-acc)"':''}>${esc(v)}</span></div>`
-  ).join('');
+  $('#drMeta').innerHTML = kvRows.map(([k, v]) => {
+    const style = (k === 'Error' && j.error) ? ' style="color:var(--cor-acc)"' : (k === 'Status' && isMissing ? ' style="color:var(--amb-acc)"' : '');
+    return `<div class="kv"><span>${esc(k)}</span><span class="mono"${style}>${esc(v)}</span></div>`;
+  }).join('');
 
   if($('#drawer').dataset.jobId !== j.id){
     $('#drawer').dataset.jobId = j.id;
@@ -1002,8 +1019,10 @@ function renderInspectorData(j){
   } else {
     toggleBtn.style.display = 'none';
   }
-  $('#drRetryBtn').style.display = (st === 'failed' || st === 'canceled') ? 'inline-flex' : 'none';
-  $('#drVerifyBtn').style.display = st === 'completed' ? 'inline-flex' : 'none';
+  const retryBtn = $('#drRetryBtn');
+  retryBtn.style.display = (st === 'failed' || st === 'canceled' || isMissing) ? 'inline-flex' : 'none';
+  retryBtn.textContent = isMissing ? 'Re-download' : 'Retry';
+  $('#drVerifyBtn').style.display = (st === 'completed' && !isMissing) ? 'inline-flex' : 'none';
   $('#drCancelBtn').style.display = (st === 'active' || st === 'queued' || st === 'paused') ? 'inline-flex' : 'none';
 }
 

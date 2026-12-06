@@ -209,6 +209,31 @@ class TestWebDashboardAndDaemon(unittest.TestCase):
         self.assertIn("optOnDup", DASHBOARD_HTML)
         self.assertIn("x.queue||''", DASHBOARD_HTML)
         self.assertIn("@media (max-width:1360px)", DASHBOARD_HTML)
+        self.assertIn("st-missing", DASHBOARD_HTML)
+        self.assertIn("file_missing", DASHBOARD_HTML)
+
+    def test_snapshot_exposes_missing_file_on_disk(self):
+        fpath = os.path.join(self.dl, "vanished.bin")
+        with open(fpath, "wb") as fp:
+            fp.write(b"hello-world")
+        j = self.mgr.add("http://example.invalid/vanished.bin")
+        j.dest = fpath
+        j.status = Status.COMPLETED
+        j.total = 11
+        j.downloaded = 11
+        self.mgr.store.upsert_job(j)
+
+        st1, snap1 = self._call(f"/api/snapshot?job_id={j.id}")
+        self.assertEqual(st1, 200)
+        self.assertFalse(snap1["data"]["selected"]["file_missing"])
+        self.assertEqual(snap1["data"]["stats"]["missing"], 0)
+
+        # Delete the completed file externally
+        os.remove(fpath)
+        st2, snap2 = self._call(f"/api/snapshot?job_id={j.id}")
+        self.assertEqual(st2, 200)
+        self.assertTrue(snap2["data"]["selected"]["file_missing"])
+        self.assertEqual(snap2["data"]["stats"]["missing"], 1)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,8 @@ from .modals import (
     ModalState,
     handle_modal_key,
     hit_style,
+    menu_matches,
+    palette_matches,
     pill,
     render_modal_rich,
     submit_modal_form,

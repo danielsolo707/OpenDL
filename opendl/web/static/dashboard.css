@@ -351,6 +351,7 @@ body.sb-collapsed .sb-foot-btn{width:42px;height:36px;flex:none;padding:0}
 .st-queued    {background:color-mix(in srgb, var(--amb-acc) 18%, transparent); color:var(--amb-acc)}
 .st-paused    {background:color-mix(in srgb, var(--vio-acc) 18%, transparent); color:var(--vio-acc)}
 .st-completed {background:color-mix(in srgb, var(--eme-acc) 18%, transparent); color:var(--eme-acc)}
+.st-missing   {background:color-mix(in srgb, var(--amb-acc) 22%, transparent); color:var(--amb-acc)}
 .st-failed    {background:color-mix(in srgb, var(--cor-acc) 18%, transparent); color:var(--cor-acc)}
 .st-canceled  {background:var(--pill-bg, rgba(255,255,255,.09)); opacity:.72}
 

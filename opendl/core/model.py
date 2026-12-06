@@ -1,6 +1,7 @@
 """Data model for OpenDL."""
 from __future__ import annotations
 
+import os
 import time
 import uuid
 from dataclasses import dataclass, field, asdict
@@ -62,10 +63,48 @@ class Job:
             return 100.0 if self.status == Status.COMPLETED else 0.0
         return round(min(100.0, self.downloaded * 100.0 / self.total), 2)
 
+    @property
+    def file_missing(self) -> bool:
+        """True when a completed job's output file no longer exists on disk."""
+        return self.status == Status.COMPLETED and bool(self.dest) and not os.path.exists(self.dest)
+
+    @property
+    def duration(self) -> Optional[float]:
+        """Active download duration in seconds (accumulated across pauses, or finished - started)."""
+        if isinstance(self.meta, dict):
+            elapsed = self.meta.get("elapsed_seconds")
+            if isinstance(elapsed, (int, float)) and elapsed > 0:
+                return float(elapsed)
+        if self.started is not None and self.finished is not None and self.finished >= self.started:
+            return float(self.finished - self.started)
+        return None
+
+    @property
+    def avg_speed(self) -> Optional[float]:
+        """Average transfer speed in bytes/sec for completed transfers."""
+        dur = self.duration
+        size = self.downloaded or self.total
+        if dur is None or dur <= 0 or size <= 0:
+            return None
+        return float(size) / dur
+
+    @property
+    def retry_count(self) -> int:
+        """Actual number of retry attempts recorded for this job."""
+        if isinstance(self.meta, dict):
+            val = self.meta.get("retry_count", 0)
+            if isinstance(val, (int, float)):
+                return max(0, int(val))
+        return 0
+
     def to_dict(self) -> dict:
         d = asdict(self)
         d["status"] = self.status.value
         d["progress"] = self.progress
+        d["file_missing"] = self.file_missing
+        d["duration"] = self.duration
+        d["avg_speed"] = self.avg_speed
+        d["retry_count"] = self.retry_count
         return d
 
 

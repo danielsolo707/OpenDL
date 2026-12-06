@@ -362,13 +362,13 @@ class Store:
             "url", "priority", "queue", "connections", "speed_limit",
             "backend", "category", "filename", "dest",
             "total", "downloaded", "speed", "started", "finished",
-            "error", "worker", "heartbeat",
+            "error", "meta", "worker", "heartbeat",
         }
         sets, args = [], []
         for k, v in fields.items():
             if k in allowed:
                 sets.append(f"{k}=?")
-                args.append(v)
+                args.append(json.dumps(v) if k == "meta" and not isinstance(v, str) else v)
         if not sets:
             return False
         args.append(job_id)
