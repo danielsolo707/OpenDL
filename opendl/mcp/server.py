@@ -571,8 +571,12 @@ def main(argv: Optional[list] = None) -> int:
     p = argparse.ArgumentParser(prog="opendl-mcp", description="OpenDL MCP server (stdio default; --http for streamable-http)")
     p.add_argument("--root", default=os.environ.get("OPENDL_ROOT") or default_download_dir(), help="download root (allowed root)")
     p.add_argument("--db", default=os.environ.get("OPENDL_DB") or default_db_path())
-    p.add_argument("--max-concurrent", type=int, default=int(os.environ.get("OPENDL_MAX_CONCURRENT", "4")))
-    p.add_argument("--connections", type=int, default=int(os.environ.get("OPENDL_CONNECTIONS", "4")))
+    p.add_argument("--max-concurrent", type=int,
+                   default=int(os.environ["OPENDL_MAX_CONCURRENT"]) if os.environ.get("OPENDL_MAX_CONCURRENT") else None,
+                   help="max concurrent jobs (default: saved setting / 4)")
+    p.add_argument("--connections", type=int,
+                   default=int(os.environ["OPENDL_CONNECTIONS"]) if os.environ.get("OPENDL_CONNECTIONS") else None,
+                   help="default connections per job (default: saved setting / 4)")
     p.add_argument("--http", action="store_true", help="streamable-http transport instead of stdio")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)

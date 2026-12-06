@@ -98,10 +98,9 @@ class _WorkerLock:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         finally:
             fh.close()
-        try:
-            os.unlink(self.path)
-        except OSError:
-            pass
+        # The lock file is intentionally kept: unlinking it after unlock lets a
+        # waiting process lock the old inode while another locks a freshly
+        # created file, giving two dispatchers for the same DB.
 
 
 def aria2c_available() -> bool:

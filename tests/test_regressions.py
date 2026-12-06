@@ -266,6 +266,23 @@ class TestManagerRegressions(_Temp):
         self.assertFalse(mgr.wait([job.id], timeout=5))
         self.assertLess(time.time() - started, 3.0)
 
+    def test_saved_settings_survive_none_defaults(self):
+        """Explicit None (e.g. MCP without flags) must not reset persisted settings."""
+        dl = os.path.join(self.tmp, "dl")
+        db = os.path.join(self.tmp, "settings.db")
+        m1 = DownloadManager(download_dir=dl, db_path=db)
+        try:
+            m1.set_max_concurrent(7)
+            m1.update_config(default_connections=9)
+        finally:
+            m1.store.close()
+        m2 = DownloadManager(download_dir=dl, db_path=db, max_concurrent=None, default_connections=None)
+        try:
+            self.assertEqual(m2.max_concurrent, 7)
+            self.assertEqual(m2.default_connections, 9)
+        finally:
+            m2.store.close()
+
     def test_engine_return_path_is_used(self):
         class FakeEngine:
             name = "fake"
@@ -831,9 +848,12 @@ class TestAuditFixes(_Temp):
         m2 = DownloadManager(download_dir=dl, db_path=db)
         try:
             m1.start()
+            self.assertTrue(os.path.exists(db + ".worker.lock"))
             with self.assertRaises(RuntimeError):
                 m2.start()
             m1.stop()
+            # The lock file must outlive release: unlinking it races two dispatchers.
+            self.assertTrue(os.path.exists(db + ".worker.lock"))
             m2.start()
             m2.stop()
         finally:
