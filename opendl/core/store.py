@@ -73,19 +73,30 @@ class Store:
         self.lock = threading.RLock()
         self.db = sqlite3.connect(path, check_same_thread=False, timeout=30)
         self.db.row_factory = sqlite3.Row
-        with self.lock:
+        try:
+            with self.lock:
+                try:
+                    self.db.execute("PRAGMA secure_delete=ON")
+                    self.db.execute("PRAGMA journal_mode=WAL")
+                    self.db.execute("PRAGMA busy_timeout=30000")
+                    self.db.execute("PRAGMA synchronous=NORMAL")
+                except sqlite3.Error:
+                    pass
+                self.db.executescript(SCHEMA)
+                migrated_secrets = self._migrate()
+                self.db.commit()
+                if migrated_secrets:
+                    self._scrub_db_plaintext()
+        except Exception:
             try:
-                self.db.execute("PRAGMA secure_delete=ON")
-                self.db.execute("PRAGMA journal_mode=WAL")
-                self.db.execute("PRAGMA busy_timeout=30000")
-                self.db.execute("PRAGMA synchronous=NORMAL")
-            except sqlite3.Error:
+                self.db.rollback()
+            except Exception:
                 pass
-            self.db.executescript(SCHEMA)
-            migrated_secrets = self._migrate()
-            self.db.commit()
-            if migrated_secrets:
-                self._scrub_db_plaintext()
+            try:
+                self.db.close()
+            except Exception:
+                pass
+            raise
         self._secure_db_files()
 
     def _secure_db_files(self) -> None:

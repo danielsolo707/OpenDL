@@ -36,6 +36,10 @@ _RAW_PREFIX = "raw:v1:"
 _KEYRING_SERVICE = "opendl-credential-key"
 
 
+class SecretKeyError(ValueError):
+    """Raised when an existing credential master key file cannot be read or unwrapped."""
+
+
 def is_encrypted(value: object) -> bool:
     return isinstance(value, str) and value.startswith(ENC_PREFIX)
 
@@ -196,17 +200,28 @@ def _load_or_create_key(db_path: str) -> bytes:
                 unwrapped = _dpapi_unprotect(blob)
                 if unwrapped and len(unwrapped) == 32:
                     return unwrapped
-            elif text.startswith(_RAW_PREFIX):
+                raise SecretKeyError(
+                    f"failed to unwrap DPAPI master key from {key_file}; "
+                    "restore the original Windows user profile or set OPENDL_MASTER_KEY"
+                )
+            if text.startswith(_RAW_PREFIX):
                 raw = base64.urlsafe_b64decode(text[len(_RAW_PREFIX):].encode("ascii"))
                 if len(raw) == 32:
                     return raw
-            elif text.startswith("keyring:v1:"):
+                raise SecretKeyError(f"invalid raw master key length in {key_file}")
+            if text.startswith("keyring:v1:"):
                 account = text[len("keyring:v1:"):].strip()
                 k = _keyring_get(account)
                 if k and len(k) == 32:
                     return k
-        except Exception:
-            pass
+                raise SecretKeyError(
+                    f"OS keyring entry for {key_file} is unavailable; unlock the keyring or set OPENDL_MASTER_KEY"
+                )
+            raise SecretKeyError(f"unrecognized master key format in {key_file}")
+        except SecretKeyError:
+            raise
+        except Exception as exc:
+            raise SecretKeyError(f"failed to load master key from {key_file}: {exc}") from exc
 
     # Generate new 32-byte random master key and persist securely.
     new_key = secrets.token_bytes(32)

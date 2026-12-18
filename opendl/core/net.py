@@ -50,11 +50,20 @@ _SENSITIVE_QUERY_KEYS = {
 def url_has_credentials(url: str) -> bool:
     if not url or not isinstance(url, str):
         return False
+    raw = url.strip()
     try:
-        p = urlparse(url.strip())
+        p = urlparse(raw)
+        if p.username is not None or p.password is not None:
+            return True
     except Exception:
-        return False
-    return bool(p.username is not None or p.password is not None)
+        pass
+    # Also catch raw userinfo containing unescaped '#' or '?' before '@' in the authority segment.
+    if "://" in raw:
+        after_scheme = raw.split("://", 1)[1]
+        authority = after_scheme.split("/", 1)[0]
+        if "@" in authority:
+            return True
+    return False
 
 
 def redact_url(url: str, *, redact_query: bool = False) -> str:
@@ -62,6 +71,23 @@ def redact_url(url: str, *, redact_query: bool = False) -> str:
     if not url or not isinstance(url, str):
         return ""
     raw = url.strip()
+    if "://" in raw:
+        scheme_part, rest = raw.split("://", 1)
+        if "/" in rest:
+            auth_part, tail = rest.split("/", 1)
+            tail = "/" + tail
+        else:
+            auth_part, tail = rest, ""
+        if "@" in auth_part:
+            userinfo, hostport = auth_part.rsplit("@", 1)
+            # Only use this fallback when urlparse would mis-split unescaped '#'/'?' inside userinfo.
+            if "#" in userinfo or "?" in userinfo:
+                if redact_query:
+                    return f"{scheme_part}://{hostport}{tail}"
+                if ":" in userinfo:
+                    uname = userinfo.split(":", 1)[0]
+                    return f"{scheme_part}://{uname}:***@{hostport}{tail}"
+                return f"{scheme_part}://***@{hostport}{tail}"
     try:
         p = urlparse(raw)
     except Exception:
