@@ -7,9 +7,12 @@ Run locally with: python scripts/scan_secrets.py
 """
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 PATTERNS = [
     ("private key", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----")),
@@ -24,7 +27,7 @@ PATTERNS = [
     )),
 ]
 ALLOW = re.compile(
-    r"(?i)(change[_-]?me|placeholder|example|dummy|test|tok-secret|adminadmin|your[_-]|<[^>]+>|x{6,})"
+    r"(?i)(change[_-]?me|placeholder|example|dummy|\btest(?:s|ing)?\b|tok-secret|your[_-]|<[^>]+>|x{6,})"
 )
 SKIP_SUFFIXES = (
     ".png", ".jpg", ".jpeg", ".gif", ".ico", ".db", ".lock", ".pdf",
@@ -33,14 +36,15 @@ SKIP_SUFFIXES = (
 
 
 def tracked_files() -> list:
-    out = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True).stdout
+    out = subprocess.run(["git", "-C", REPO_ROOT, "ls-files", "-z"], capture_output=True, check=True).stdout
     return [p.decode("utf-8", "replace") for p in out.split(b"\0") if p]
 
 
 def scan(path: str) -> list:
     findings = []
+    full_path = os.path.join(REPO_ROOT, path)
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(full_path, encoding="utf-8", errors="replace") as f:
             for lineno, line in enumerate(f, 1):
                 if ALLOW.search(line):
                     continue

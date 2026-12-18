@@ -17,9 +17,9 @@ tui_prefs.json
 *.sqlite3
 opendl.token
 *.token
+opendl.key
 # downloads
 /downloads/
-/DanielEmpire-downloads/
 # secrets
 .env
 *.key
@@ -40,7 +40,6 @@ Program/
 Image/
 Other/
 Downloads/
-/downloads/
 *.part
 *.aria2
 *.torrent

@@ -18,6 +18,10 @@ classifiers = [
   "Intended Audience :: Developers",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
   "Topic :: Internet",
   "Topic :: System :: Networking",
 ]
@@ -43,13 +47,14 @@ packages = [
   "opendl.engine",
   "opendl.tui",
   "opendl.web",
+  "opendl.web.static",
   "opendl.mcp",
   "opendl.extras",
 ]
 
 [tool.setuptools.package-data]
 opendl = ["py.typed"]
-"opendl.web" = ["static/*.html", "static/*.css", "static/*.js"]
+"opendl.web.static" = ["*.html", "*.css", "*.js"]
 
 [tool.mypy]
 python_version = "3.10"

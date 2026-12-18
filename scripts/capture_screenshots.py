@@ -63,9 +63,41 @@ def main() -> int:
         mgr.store.upsert_job(j)
 
     tok = "screenshot-demo-token"
-    httpd = _ReuseThreadingHTTPServer(("127.0.0.1", 0), _make_handler(mgr, tok))
+    base_handler = _make_handler(mgr, tok)
+    login_cookie_holder: list[str] = []
+
+    class _ScreenshotHandler(base_handler):  # type: ignore[misc, valid-type]
+        def do_GET(self):
+            if self.path == "/__screenshot_login":
+                cookie = login_cookie_holder[0] if login_cookie_holder else ""
+                self.send_response(302)
+                if cookie:
+                    self.send_header("Set-Cookie", cookie)
+                self.send_header("Location", "/")
+                self.end_headers()
+                return
+            super().do_GET()
+
+    httpd = _ReuseThreadingHTTPServer(("127.0.0.1", 0), _ScreenshotHandler)
     port = httpd.server_address[1]
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    # Exchange token via POST /api/auth/login for an HttpOnly session cookie (no ?token= query auth).
+    import urllib.request
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/api/auth/login",
+        data=json.dumps({"token": tok}).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "X-OpenDL-CSRF": "1",
+            "Origin": f"http://127.0.0.1:{port}",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        set_cookie = resp.headers.get("Set-Cookie") or ""
+        if set_cookie:
+            login_cookie_holder.append(set_cookie)
 
     out_dir = os.path.abspath(os.path.join("docs", "screenshots"))
     os.makedirs(out_dir, exist_ok=True)
@@ -76,7 +108,7 @@ def main() -> int:
             "--no-first-run", "--no-default-browser-check",
             f"--user-data-dir={profile_dir}", "--window-size=1280,800",
             "--virtual-time-budget=2500",
-            f"--screenshot={out_png}", f"http://127.0.0.1:{port}/?token={tok}",
+            f"--screenshot={out_png}", f"http://127.0.0.1:{port}/__screenshot_login",
         ], check=True)
         if not os.path.isfile(out_png) or os.path.getsize(out_png) == 0:
             raise RuntimeError(f"Browser exited 0 but did not write screenshot: {out_png}")
