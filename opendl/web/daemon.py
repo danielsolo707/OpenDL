@@ -810,6 +810,8 @@ def _make_handler(
                         proxy_url=body.get("proxy_url"),
                         duplicate_policy=body.get("duplicate_policy"),
                         user_agent=body.get("user_agent"),
+                        max_connections_per_host=body.get("max_connections_per_host"),
+                        max_total_connections=body.get("max_total_connections"),
                     )
                     self._send({"ok": True, "data": cfg})
                 elif path == "/api/job_edit":

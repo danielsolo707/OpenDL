@@ -39,7 +39,7 @@ from .policy import (
     validate_policy_url,
 )
 from .probe import detect_protocol, probe, sanitize_filename
-from .ratelimit import RateLimiter
+from .ratelimit import ConnectionGovernor, RateLimiter
 from .scheduler import Scheduler
 from .store import Store
 
@@ -266,8 +266,12 @@ class DownloadManager:
         saved_pu = self.store.get_setting("proxy_url", "")
         saved_dp = self.store.get_setting("duplicate_policy", "smart")
         saved_ua = self.store.get_setting("user_agent", "")
+        saved_max_host = self.store.get_setting("max_connections_per_host", 8)
+        saved_max_total = self.store.get_setting("max_total_connections", 32)
 
         self.default_connections = max(1, int(default_connections if default_connections is not None else saved_conn))
+        self.max_connections_per_host = max(0, int(saved_max_host if saved_max_host is not None else 8))
+        self.max_total_connections = max(0, int(saved_max_total if saved_max_total is not None else 32))
         self.backend = str(backend if backend is not None else saved_backend)
         self.speed_limit = max(0, int(speed_limit if speed_limit is not None else saved_limit))
         self.auto_categorize = bool(auto_categorize if auto_categorize is not None else saved_cat)
@@ -290,6 +294,10 @@ class DownloadManager:
         self._limiters: dict = {}
         self._queue_limiters: dict[str, RateLimiter] = {}
         self._global_limiter = RateLimiter(self.speed_limit)
+        self.connection_governor = ConnectionGovernor(
+            max_per_host=self.max_connections_per_host,
+            max_total=self.max_total_connections,
+        )
         self._removed: set = set()
         self._global_stop = threading.Event()
         self._wake_event = threading.Event()
@@ -905,6 +913,14 @@ class DownloadManager:
                 self.duplicate_policy = str(s["duplicate_policy"]).lower()
             if "user_agent" in s:
                 self.user_agent = str(s["user_agent"] or "").strip()
+            if "max_connections_per_host" in s:
+                self.max_connections_per_host = max(0, int(s["max_connections_per_host"] or 0))
+            if "max_total_connections" in s:
+                self.max_total_connections = max(0, int(s["max_total_connections"] or 0))
+            self.connection_governor.update_limits(
+                max_per_host=self.max_connections_per_host,
+                max_total=self.max_total_connections,
+            )
             for qobj in self.store.list_queues():
                 qlim = self._queue_limiters.get(qobj.name)
                 if qlim is not None:
@@ -1386,6 +1402,8 @@ class DownloadManager:
                 "release_on_pause": True,
                 "on_probe": on_probe_cb,
                 "on_retry": on_retry_cb,
+                "connection_governor": self.connection_governor,
+                "job_id": job.id,
             }
             if job_policy is not None:
                 extra_kw["max_bytes"] = job_policy.get("max_bytes_per_job")
@@ -1955,6 +1973,9 @@ class DownloadManager:
             "has_proxy_credentials": url_has_credentials(getattr(self, "proxy_url", "")),
             "duplicate_policy": getattr(self, "duplicate_policy", "smart"),
             "user_agent": getattr(self, "user_agent", ""),
+            "max_connections_per_host": getattr(self, "max_connections_per_host", 8),
+            "max_total_connections": getattr(self, "max_total_connections", 32),
+            "connection_stats": self.connection_governor.stats(),
             "domain_limits": dom_limits,
             "domain_auth": safe_auth,
             "aria2c_available": aria2c_available(),
@@ -1975,6 +1996,8 @@ class DownloadManager:
         proxy_url: Optional[str] = None,
         duplicate_policy: Optional[str] = None,
         user_agent: Optional[str] = None,
+        max_connections_per_host: Optional[int] = None,
+        max_total_connections: Optional[int] = None,
     ) -> dict:
         if max_concurrent is not None:
             self.set_max_concurrent(int(max_concurrent))
@@ -2020,6 +2043,14 @@ class DownloadManager:
         if user_agent is not None:
             self.user_agent = str(user_agent).strip()
             self.store.set_setting("user_agent", self.user_agent)
+        if max_connections_per_host is not None:
+            self.max_connections_per_host = max(0, int(max_connections_per_host))
+            self.store.set_setting("max_connections_per_host", self.max_connections_per_host)
+            self.connection_governor.update_limits(max_per_host=self.max_connections_per_host)
+        if max_total_connections is not None:
+            self.max_total_connections = max(0, int(max_total_connections))
+            self.store.set_setting("max_total_connections", self.max_total_connections)
+            self.connection_governor.update_limits(max_total=self.max_total_connections)
         self._seen_settings_rev = self.store.bump_settings_rev()
         return self.get_config()
 

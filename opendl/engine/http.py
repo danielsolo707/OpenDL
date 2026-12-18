@@ -16,7 +16,7 @@ from typing import Optional
 from urllib.parse import urljoin
 
 from ..core.errors import ChecksumMismatchError, DownloadError, DownloadPaused, file_checksum, validate_checksum_type
-from ..core.fsutil import quarantine_file, replace_with_retry
+from ..core.fsutil import AsyncFileWriter, quarantine_file, replace_with_retry
 from ..core.net import (
     DEFAULT_USER_AGENT,
     ProxiedHTTPConnection,
@@ -30,6 +30,8 @@ from ..core.ratelimit import RateLimiter
 
 CHUNK = 65536
 MIN_SPLIT_BYTES = 307200  # 300 KiB minimum remaining bytes for splitting large files
+PREALLOC_WINDOW_BYTES = 30 * 1024 * 1024
+PREALLOC_HEADROOM_BYTES = 130 * 1024 * 1024
 _REDIRECT_CODES = (301, 302, 303, 307, 308)
 _PERMANENT_HTTP_ERRORS = {400, 401, 403, 404, 405, 410, 451}
 _RAMP_HALT_HTTP_ERRORS = {429, 503}
@@ -423,6 +425,73 @@ def _write_all_at(fp, offset: int, data: bytes) -> None:
         sent += n
 
 
+def _choose_split_offset(
+    span_cursor: int,
+    span_end: int,
+    *,
+    total: int,
+    allocated_bytes: Optional[int],
+    min_split: int,
+    prealloc_window: int = PREALLOC_WINDOW_BYTES,
+    prealloc_headroom: int = PREALLOC_HEADROOM_BYTES,
+) -> Optional[int]:
+    """Choose a byte offset to split `[span_cursor, span_end]` cleanly.
+
+    When background preallocation is still running (`allocated_bytes < total`):
+    - On large files (`total >= prealloc_headroom`), wait until at least `prealloc_headroom`
+      bytes are allocated ahead of `span_cursor`, and cap the split offset to
+      `allocated_bytes - prealloc_window` so new segments stay safely behind the frontier.
+    - Once preallocation finishes (`allocated_bytes >= total`) or is inactive (`None`),
+      split at the midpoint.
+    """
+    rem = span_end - span_cursor + 1
+    if rem < max(2, min_split):
+        return None
+    midpoint = span_cursor + rem // 2
+    if allocated_bytes is None or allocated_bytes >= total:
+        return midpoint if span_cursor < midpoint <= span_end else None
+    if total >= prealloc_headroom:
+        if allocated_bytes < span_cursor + prealloc_headroom:
+            return None
+        capped = min(midpoint, allocated_bytes - prealloc_window)
+    else:
+        capped = min(midpoint, allocated_bytes)
+    if capped <= span_cursor or capped > span_end:
+        return None
+    if (capped - span_cursor) < min_split or (span_end - capped + 1) < min_split:
+        return None
+    return capped
+
+
+def _acquire_primary_lease(governor, url: str, *, job_id: Optional[str], stop_event, pause_event, release_on_pause: bool):
+    if governor is None:
+        return None
+    _scheme, host, port, _path = _split_host(url)
+    lease = governor.acquire(
+        host, port, job_id=job_id,
+        stop_event=stop_event, pause_event=pause_event,
+        release_on_pause=release_on_pause,
+    )
+    if lease is None:
+        _abort_if_needed(stop_event, pause_event, release_on_pause)
+    return lease
+
+
+def _try_acquire_secondary_lease(governor, url: str, *, job_id: Optional[str]):
+    if governor is None:
+        return None
+    _scheme, host, port, _path = _split_host(url)
+    return governor.try_acquire(host, port, job_id=job_id)
+
+
+def _release_lease(lease) -> None:
+    if lease is not None:
+        try:
+            lease.release()
+        except Exception:
+            pass
+
+
 class HttpEngine:
     name = "http"
 
@@ -453,6 +522,8 @@ class HttpEngine:
         on_retry=None,
         max_bytes: Optional[int] = None,
         byte_budget_check=None,
+        connection_governor=None,
+        job_id: Optional[str] = None,
     ) -> str:
         dest = os.path.abspath(dest)
         os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
@@ -470,7 +541,14 @@ class HttpEngine:
             # Warm probe-to-download handoff: open a single live GET (Range: bytes=0-) so
             # single-use signed URLs succeed in 1 GET and Section 0 avoids a duplicate round-trip.
             w_conn = None
+            w_lease = None
             try:
+                w_lease = _acquire_primary_lease(
+                    connection_governor, source_url, job_id=job_id,
+                    stop_event=stop_event, pause_event=pause_event,
+                    release_on_pause=release_on_pause,
+                )
+
                 def _warm_hdrs(u: str, *, initial_url: Optional[str] = None) -> dict:
                     h = _headers_for_url(u, base_headers, auth=auth, initial_url=initial_url or source_url)
                     h["Range"] = "bytes=0-"
@@ -485,6 +563,7 @@ class HttpEngine:
                 )
                 if w_resp.status in _PERMANENT_HTTP_ERRORS:
                     _close_conn_now(w_conn)
+                    _release_lease(w_lease)
                     raise _PermanentHttpError(f"HTTP {w_resp.status}")
                 if w_resp.status in (200, 206):
                     h = w_resp.headers
@@ -503,9 +582,10 @@ class HttpEngine:
                                 w_info.size = cr[2]
                             w_info.supports_ranges = True
                             info = w_info
-                            warm_stream = (w_conn, w_resp, w_url)
+                            warm_stream = (w_conn, w_resp, w_url, w_lease)
                         else:
                             _close_conn_now(w_conn)
+                            _release_lease(w_lease)
                             info = probe(
                                 source_url, headers=base_headers, timeout=timeout,
                                 redirect_guard=redirect_guard, auth=auth,
@@ -518,9 +598,10 @@ class HttpEngine:
                             w_info.size = int(cl)
                         w_info.supports_ranges = (h.get("Accept-Ranges") or "").lower() == "bytes"
                         info = w_info
-                        warm_stream = (w_conn, w_resp, w_url)
+                        warm_stream = (w_conn, w_resp, w_url, w_lease)
                 else:
                     _close_conn_now(w_conn)
+                    _release_lease(w_lease)
                     info = probe(
                         source_url, headers=base_headers, timeout=timeout,
                         redirect_guard=redirect_guard, auth=auth,
@@ -529,9 +610,11 @@ class HttpEngine:
                     )
             except (_Canceled, DownloadPaused, _PermanentHttpError):
                 _close_conn_now(w_conn)
+                _release_lease(w_lease)
                 raise
             except DownloadError as exc:
                 _close_conn_now(w_conn)
+                _release_lease(w_lease)
                 if "blocked redirect" in str(exc):
                     raise
                 info = probe(
@@ -542,6 +625,7 @@ class HttpEngine:
                 )
             except Exception:
                 _close_conn_now(w_conn)
+                _release_lease(w_lease)
                 info = probe(
                     source_url, headers=base_headers, timeout=timeout,
                     redirect_guard=redirect_guard, auth=auth,
@@ -560,6 +644,7 @@ class HttpEngine:
             nonlocal warm_stream
             if warm_stream is not None:
                 _close_conn_now(warm_stream[0])
+                _release_lease(warm_stream[3])
                 warm_stream = None
 
         try:
@@ -647,26 +732,25 @@ class HttpEngine:
                     _drop_warm()
 
             span_lock = threading.Lock()
-            io_lock = threading.Lock()
             meta_save_lock = threading.Lock()
             conn_lock = threading.Lock()
             active_conns: set = set()
             span_active = [False] * len(spans)
             last_meta_flush = [time.monotonic()]
+            last_ramp_probe = [0.0]
 
-            def _snapshot_meta(flush_fp=None, force: bool = False):
+            def _snapshot_meta(flush_writer: Optional[AsyncFileWriter] = None, force: bool = False):
                 now = time.monotonic()
                 if not force and now - last_meta_flush[0] < 0.5:
                     return
                 with meta_save_lock:
                     if not force and time.monotonic() - last_meta_flush[0] < 0.5:
                         return
-                    if flush_fp is not None:
-                        with io_lock:
-                            try:
-                                flush_fp.flush()
-                            except OSError:
-                                pass
+                    if flush_writer is not None:
+                        try:
+                            flush_writer.flush()
+                        except OSError:
+                            pass
                     with span_lock:
                         snap = {
                             "version": 2,
@@ -686,21 +770,17 @@ class HttpEngine:
                 progress(counter[0], total)
 
             existed = os.path.exists(part_path)
-            part_mode = "r+b" if existed else "w+b"
             try:
-                part_fp = open(part_path, part_mode, buffering=0)
-                if not existed and total > 0:
-                    try:
-                        if hasattr(os, "posix_fallocate"):
-                            os.posix_fallocate(part_fp.fileno(), 0, total)
-                        else:
-                            part_fp.truncate(total)
-                    except OSError:
-                        part_fp.truncate(total)
+                writer = AsyncFileWriter(
+                    part_path,
+                    target_size=total,
+                    preallocate=(not existed and total > 0),
+                    truncate=(not existed),
+                )
             except Exception:
                 _drop_warm()
                 raise
-            _snapshot_meta(part_fp, force=True)
+            _snapshot_meta(writer, force=True)
 
             done_ev = threading.Event()
             fail_ev = threading.Event()
@@ -754,8 +834,13 @@ class HttpEngine:
                         take = block[:rem_now] if len(block) > rem_now else block
                     if not take:
                         break
-                    with io_lock:
-                        _write_all_at(part_fp, cur, take)
+                    try:
+                        writer.write(cur, take, stop_event=eff_stop)
+                    except InterruptedError:
+                        _abort_if_needed(stop_event, pause_event, release_on_pause)
+                        if fail_ev.is_set():
+                            return resp_read
+                        raise _Canceled()
                     with span_lock:
                         spans[idx][1] += len(take)
                         counter[0] += len(take)
@@ -767,7 +852,16 @@ class HttpEngine:
                     if byte_budget_check is not None:
                         byte_budget_check(cur_total_done, len(take))
                     resp_read += len(take)
-                    _snapshot_meta(part_fp, force=False)
+                    _snapshot_meta(writer, force=False)
+                    if (
+                        ramp_state["active_threads"] < connections
+                        and not ramp_state["creating"]
+                        and not ramp_state["halted"]
+                    ):
+                        now_r = time.monotonic()
+                        if now_r - last_ramp_probe[0] >= 0.04:
+                            last_ramp_probe[0] = now_r
+                            _maybe_spawn_speculative()
                     if limiter.acquire(len(take), stop_event=eff_stop, pause_event=None if release_on_pause else pause_event) is False:
                         _abort_if_needed(stop_event, pause_event, release_on_pause)
                         if fail_ev.is_set():
@@ -828,13 +922,20 @@ class HttpEngine:
                     if cur_start > cur_end:
                         return
                     conn = None
+                    lease = None
                     try:
                         if preopened is not None:
-                            conn, resp, active_url = preopened
+                            conn, resp, active_url, lease = preopened
                             preopened = None
                             with conn_lock:
                                 active_conns.add(conn)
                         else:
+                            lease = _acquire_primary_lease(
+                                connection_governor, transfer_url, job_id=job_id,
+                                stop_event=stop_event, pause_event=pause_event,
+                                release_on_pause=release_on_pause,
+                            )
+
                             def _make_hdrs(u: str, *, initial_url: Optional[str] = None, _start: int = cur_start) -> dict:
                                 h = _headers_for_url(u, base_headers, auth=auth, initial_url=initial_url or source_url)
                                 h["Range"] = f"bytes={_start}-"
@@ -886,16 +987,23 @@ class HttpEngine:
                         attempt += 1
                     finally:
                         _close_conn_now(conn, active_conns, conn_lock)
+                        _release_lease(lease)
                 raise DownloadError(f"span {idx} failed after {retries} retries: {last_err}")
 
             def _run_speculative_child(parent_idx: int, cand_start: int) -> None:
                 strong_if_range = info.etag if _is_strong_etag(info.etag) else None
                 conn = None
+                lease = None
                 committed_idx: Optional[int] = None
                 try:
                     _abort_if_needed(stop_event, pause_event, release_on_pause)
                     if fail_ev.is_set():
                         return
+                    if connection_governor is not None:
+                        lease = _try_acquire_secondary_lease(connection_governor, transfer_url, job_id=job_id)
+                        if lease is None:
+                            # Per-host or global connection cap is currently full; do NOT halt ramp-up permanently.
+                            return
 
                     def _make_hdrs(u: str, *, initial_url: Optional[str] = None, _start: int = cand_start) -> dict:
                         h = _headers_for_url(u, base_headers, auth=auth, initial_url=initial_url or source_url)
@@ -939,6 +1047,8 @@ class HttpEngine:
                     resp_read = _stream_span_response(committed_idx, resp, active_url, cand_start, re_end)
                     _close_conn_now(conn, active_conns, conn_lock)
                     conn = None
+                    _release_lease(lease)
+                    lease = None
 
                     with span_lock:
                         s, done, e = spans[committed_idx]
@@ -981,6 +1091,7 @@ class HttpEngine:
                             fail_ev.set()
                 finally:
                     _close_conn_now(conn, active_conns, conn_lock)
+                    _release_lease(lease)
                     with span_lock:
                         if committed_idx is None:
                             ramp_state["creating"] = False
@@ -995,6 +1106,7 @@ class HttpEngine:
                     return
                 spec_target = None
                 pending_idx = None
+                alloc_now = writer.allocated_bytes if not writer.prealloc_complete else total
                 with span_lock:
                     if ramp_state["active_threads"] >= connections:
                         return
@@ -1018,8 +1130,13 @@ class HttpEngine:
                         if best_idx >= 0:
                             s, done, e = spans[best_idx]
                             cur = s + done
-                            cand = cur + best_rem // 2
-                            if cur < cand <= e:
+                            cand = _choose_split_offset(
+                                cur, e,
+                                total=total,
+                                allocated_bytes=alloc_now,
+                                min_split=min_split,
+                            )
+                            if cand is not None and cur < cand <= e:
                                 ramp_state["creating"] = True
                                 ramp_state["active_threads"] += 1
                                 spec_target = (best_idx, cand)
@@ -1087,13 +1204,13 @@ class HttpEngine:
                 _drop_warm()
                 done_ev.set()
                 watcher.join(timeout=1)
-                _snapshot_meta(part_fp, force=True)
-                with io_lock:
-                    try:
-                        part_fp.flush()
-                        part_fp.close()
-                    except OSError:
-                        pass
+                try:
+                    writer.flush()
+                except Exception as werr:
+                    with span_lock:
+                        errors.append(werr)
+                _snapshot_meta(writer, force=True)
+                writer.close()
 
             if canceled():
                 raise DownloadError("canceled")
@@ -1213,6 +1330,7 @@ class HttpEngine:
             try:
                 for attempt in range(max_attempts):
                     conn = None
+                    lease = None
                     try:
                         _abort_if_needed(stop_event, pause_event, release_on_pause)
                         start = os.path.getsize(part_path) if os.path.exists(part_path) else 0
@@ -1220,11 +1338,17 @@ class HttpEngine:
                         mode = "ab"
 
                         if attempt == 0 and start == 0 and warm_stream is not None:
-                            conn, resp, active_url = warm_stream
+                            conn, resp, active_url, lease = warm_stream
                             warm_stream = None
                             with conn_lock:
                                 active_conns.add(conn)
                         else:
+                            lease = _acquire_primary_lease(
+                                connection_governor, transfer_url, job_id=job_id,
+                                stop_event=stop_event, pause_event=pause_event,
+                                release_on_pause=release_on_pause,
+                            )
+
                             def _make_hdrs(u: str, *, initial_url: Optional[str] = None, _st: int = start, _et: Optional[str] = cur_etag) -> dict:
                                 h = _headers_for_url(u, base_headers, auth=auth, initial_url=initial_url or source_url)
                                 if _st > 0:
@@ -1375,6 +1499,7 @@ class HttpEngine:
                             _sleep_interruptible(_retry_delay(attempt, e), stop_event, pause_event, release_on_pause)
                     finally:
                         _close_conn_now(conn, active_conns, conn_lock)
+                        _release_lease(lease)
             finally:
                 _drop_warm()
                 done_ev.set()
