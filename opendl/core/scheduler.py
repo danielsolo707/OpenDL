@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import datetime
 import logging
-import sys
 import threading
 from typing import Callable, Optional
 
@@ -17,6 +16,7 @@ _log = logging.getLogger("opendl.scheduler")
 def _now(tzname: str = "UTC") -> datetime.datetime:
     if not tzname or tzname.lower() in ("local", "system"):
         return datetime.datetime.now().astimezone()
+    tz: datetime.tzinfo
     try:
         import zoneinfo
         tz = zoneinfo.ZoneInfo(tzname)

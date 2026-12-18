@@ -13,7 +13,7 @@ _JS_MARKER = "/*__OPENDL_DASHBOARD_JS__*/"
 
 
 def _asset(name: str) -> str:
-    return resources.files(__package__).joinpath("static", name).read_text(encoding="utf-8")
+    return resources.files(__package__).joinpath("static").joinpath(name).read_text(encoding="utf-8")
 
 
 def render_dashboard(nonce: str | None = None) -> str:

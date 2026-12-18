@@ -1,0 +1,29 @@
+{
+  "max_total_errors": {
+    "win32": 130,
+    "linux": 139,
+    "darwin": 139,
+    "default": 139
+  },
+  "zero_error_modules": [
+    "opendl/core/fsutil.py",
+    "opendl/core/model.py",
+    "opendl/core/net.py",
+    "opendl/core/policy.py",
+    "opendl/core/power.py",
+    "opendl/core/probe.py",
+    "opendl/core/ratelimit.py",
+    "opendl/core/scheduler.py",
+    "opendl/core/secrets.py",
+    "opendl/core/store.py",
+    "opendl/engine/hls.py",
+    "opendl/engine/http.py",
+    "opendl/engine/qbittorrent.py",
+    "opendl/mcp/safety.py",
+    "opendl/mcp/server.py",
+    "opendl/web/daemon.py",
+    "opendl/web/dashboard.py",
+    "opendl/web/native_host.py",
+    "opendl/web/remote.py"
+  ]
+}

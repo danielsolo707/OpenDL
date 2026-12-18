@@ -24,13 +24,17 @@ _ES_SYSTEM_REQUIRED = 0x00000001
 class _WindowsPowerBackend:
     def acquire(self) -> None:
         try:
-            ctypes.windll.kernel32.SetThreadExecutionState(_ES_CONTINUOUS | _ES_SYSTEM_REQUIRED)
+            windll = getattr(ctypes, "windll", None)
+            if windll is not None:
+                windll.kernel32.SetThreadExecutionState(_ES_CONTINUOUS | _ES_SYSTEM_REQUIRED)
         except Exception:
             pass
 
     def release(self) -> None:
         try:
-            ctypes.windll.kernel32.SetThreadExecutionState(_ES_CONTINUOUS)
+            windll = getattr(ctypes, "windll", None)
+            if windll is not None:
+                windll.kernel32.SetThreadExecutionState(_ES_CONTINUOUS)
         except Exception:
             pass
 

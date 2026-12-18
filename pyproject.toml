@@ -34,7 +34,7 @@ aria2 = []   # needs external `aria2c` binary on PATH
 ytdlp = ["yt-dlp>=2024.0.0"]
 mcp = ["fastmcp>=2"]
 all = ["rich>=13", "yt-dlp>=2024.0.0", "fastmcp>=2", "tzdata; sys_platform == 'win32'"]
-dev = ["rich>=13", "yt-dlp>=2024.0.0", "fastmcp>=2", "pytest>=7", "tzdata; sys_platform == 'win32'"]
+dev = ["rich>=13", "yt-dlp>=2024.0.0", "fastmcp>=2", "pytest>=7", "mypy>=1.10", "ruff>=0.6", "tzdata; sys_platform == 'win32'"]
 
 [project.scripts]
 opendl = "opendl.cli:main"
@@ -62,4 +62,12 @@ ignore_missing_imports = true
 check_untyped_defs = true
 warn_unused_ignores = true
 files = ["opendl"]
-# Opt-in for now: run `mypy` locally. No CI gate until the baseline is clean.
+# Enforced in CI via `python scripts/check_mypy_baseline.py` (.mypy-baseline.json).
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+# Deliberate high-signal correctness & hygiene rule set (avoids mass style/Optional churn).
+select = ["E4", "E71", "E72", "E73", "E74", "E9", "F", "W6", "B006", "B007", "B017", "B023", "UP041"]

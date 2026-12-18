@@ -130,7 +130,7 @@ class Job:
     @property
     def file_missing(self) -> bool:
         """True when a completed job's output file no longer exists on disk."""
-        return self.status == Status.COMPLETED and bool(self.dest) and not os.path.exists(self.dest)
+        return bool(self.status == Status.COMPLETED and self.dest and not os.path.exists(self.dest))
 
     @property
     def duration(self) -> Optional[float]:

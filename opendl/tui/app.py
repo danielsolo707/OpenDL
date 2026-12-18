@@ -34,38 +34,21 @@ from .modals import (
     FormField,
     ModalState,
     handle_modal_key,
-    hit_style,
-    menu_matches,
-    pill,
-    render_modal_rich,
     submit_modal_form,
 )
 from .views import (
     _FILTERS,
     _VIEWS,
-    _as_schedule,
-    _build_footer_bar,
-    _build_header_panel,
-    _build_inspector_panel,
-    _clamp_scroll,
-    _job_segment_pcts,
-    _next_fire_label,
-    _update_hitboxes,
     build_rich_renderable as _build_rich_renderable_impl,
 )
 from .widgets import (
-    _STATUS_ICON,
-    _STATUS_STYLE,
-    _THEMES,
     _THEME_LIST,
-    _bar,
     _eta_of,
     _format_duration,
     _format_timestamp,
     _human,
     _short_dir,
-    _sparkline,
-    _ui_btn,
+    _sparkline as _sparkline,
 )
 
 try:

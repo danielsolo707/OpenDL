@@ -15,7 +15,7 @@ from typing import Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .. import __version__
-from ..core import DownloadManager, aria2c_available, ytdlp_available
+from ..core import DownloadManager
 from ..core.model import Queue, Schedule, Status
 from ..core.metrics import render_job_metrics
 from ..core.net import is_loopback_host, is_loopback_url, urlopen_safe
@@ -153,7 +153,10 @@ def is_pid_alive(pid: int) -> bool:
     if os.name == "nt":
         try:
             import ctypes
-            k32 = ctypes.windll.kernel32
+            windll = getattr(ctypes, "windll", None)
+            if windll is None:
+                return False
+            k32 = windll.kernel32
             h = k32.OpenProcess(0x1000, False, int(pid))
             if not h:
                 return k32.GetLastError() == 5  # ACCESS_DENIED -> exists
@@ -552,7 +555,7 @@ def _make_handler(
                     cfg["allow_exec_hooks"] = bool(allow_exec_hooks)
                     self._send({"ok": True, "data": cfg})
                 elif path == "/api/snapshot":
-                    sel_id = (qs.get("job_id") or [None])[0]
+                    sel_id = (qs.get("job_id") or [""])[0] or None
                     sel_job = mgr.get(sel_id) if sel_id else None
                     self._send({
                         "ok": True,
@@ -576,8 +579,8 @@ def _make_handler(
                         },
                     })
                 elif path in ("/api/ls", "/api/list"):
-                    status = (qs.get("status") or [None])[0]
-                    queue = (qs.get("queue") or [None])[0]
+                    status = (qs.get("status") or [""])[0] or None
+                    queue = (qs.get("queue") or [""])[0] or None
                     self._send({"ok": True, "data": [j.to_dict() for j in mgr.list(status=status, queue=queue)]})
                 elif path.startswith("/api/jobs/"):
                     jid = unquote(path[len("/api/jobs/"):].strip("/"))
@@ -690,7 +693,7 @@ def _make_handler(
                             backend=body.get("backend"),
                             checksum=body.get("checksum"),
                             checksum_type=str(body.get("checksum_type") or "sha256"),
-                            retries=max(0, _opt_int(body.get("retries"), 3) if body.get("retries") is not None else 3),
+                            retries=max(0, (_opt_int(body.get("retries"), 3) or 0) if body.get("retries") is not None else 3),
                             category=body.get("category"),
                             dest_dir=body.get("output") or body.get("dest_dir"),
                             mirrors=body.get("mirrors") if isinstance(body.get("mirrors"), list) else None,

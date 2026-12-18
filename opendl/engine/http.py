@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import errno
-import http.client
 import json
 import os
 import random
@@ -12,10 +11,10 @@ import socket
 import threading
 import time
 from email.utils import parsedate_to_datetime
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import urljoin
 
-from ..core.errors import ChecksumMismatchError, DownloadError, DownloadPaused, file_checksum, validate_checksum_type
+from ..core.errors import ChecksumMismatchError, DownloadError, DownloadPaused, file_checksum
 from ..core.fsutil import AsyncFileWriter, check_disk_space_and_writable, quarantine_file, replace_with_retry
 from ..core.net import (
     DEFAULT_USER_AGENT,
@@ -122,7 +121,7 @@ def _split_host(url: str):
 
 
 def _is_strong_etag(etag: Optional[str]) -> bool:
-    return bool(etag) and not etag.lstrip().startswith("W/")
+    return bool(etag is not None and etag and not etag.lstrip().startswith("W/"))
 
 
 def _parse_content_range(value: str):
@@ -754,7 +753,7 @@ class HttpEngine:
             compatible = (old is not None and url_ok and total_ok and etag_ok and lm_ok)
 
             spans: Optional[list[list[int]]] = None
-            if compatible and os.path.isfile(part_path):
+            if compatible and isinstance(old, dict) and os.path.isfile(part_path):
                 part_size = os.path.getsize(part_path)
                 if old.get("version") == 2:
                     v2 = _validate_v2_spans(old.get("spans"), total, part_size)
@@ -1195,7 +1194,7 @@ class HttpEngine:
                     # Chain next speculative ramp-up now that this child succeeded!
                     _maybe_spawn_speculative()
 
-                    resp_read = _stream_span_response(committed_idx, resp, active_url, cand_start, re_end)
+                    _stream_span_response(committed_idx, resp, active_url, cand_start, re_end)
                     _close_conn_now(conn, active_conns, conn_lock)
                     conn = None
                     _release_lease(lease)
@@ -1325,7 +1324,7 @@ class HttpEngine:
                     _maybe_spawn_speculative()
 
             # Launch initial active span(s) (1 span on fresh download; up to `connections` on resumed multi-span).
-            initial_launches: list[tuple[int, object]] = []
+            initial_launches: list[tuple[int, Any]] = []
             with span_lock:
                 for idx, (s, done, e) in enumerate(spans):
                     if ramp_state["active_threads"] >= connections:
@@ -1448,24 +1447,24 @@ class HttpEngine:
 
             existing = os.path.getsize(part_path) if os.path.exists(part_path) else 0
             if total and existing > total:
-                with open(part_path, "r+b") as f:
-                    f.truncate(total)
+                with open(part_path, "r+b") as fb:
+                    fb.truncate(total)
                 existing = total
             lock = threading.Lock()
             if progress:
                 progress(existing, total)
 
-            conn_lock = threading.Lock()
-            active_conns: set = set()
+            s_conn_lock = threading.Lock()
+            s_active_conns: set = set()
             done_ev = threading.Event()
 
             def _single_watcher():
                 while not done_ev.wait(0.06):
                     if canceled() or paused():
-                        with conn_lock:
-                            conns_snap = list(active_conns)
+                        with s_conn_lock:
+                            conns_snap = list(s_active_conns)
                         for c in conns_snap:
-                            _close_conn_now(c, active_conns, conn_lock)
+                            _close_conn_now(c, s_active_conns, s_conn_lock)
 
             watcher = threading.Thread(target=_single_watcher, daemon=True)
             watcher.start()
@@ -1479,7 +1478,7 @@ class HttpEngine:
                         time.sleep(min(0.05, t))
                 eff_stop = _PauseOrStopS()
 
-            last_err = None
+            last_err: Optional[Exception] = None
             ok = False
             try:
                 for attempt in range(max_attempts):
@@ -1494,8 +1493,8 @@ class HttpEngine:
                         if attempt == 0 and start == 0 and warm_stream is not None:
                             conn, resp, active_url, lease = warm_stream
                             warm_stream = None
-                            with conn_lock:
-                                active_conns.add(conn)
+                            with s_conn_lock:
+                                s_active_conns.add(conn)
                         else:
                             lease = _acquire_primary_lease(
                                 connection_governor, transfer_url, job_id=job_id,
@@ -1518,7 +1517,7 @@ class HttpEngine:
                                 proxy_mode=proxy_mode, proxy_url=proxy_url,
                                 stop_event=stop_event, pause_event=pause_event,
                                 release_on_pause=release_on_pause,
-                                active_conns=active_conns, conn_lock=conn_lock,
+                                active_conns=s_active_conns, conn_lock=s_conn_lock,
                             )
                         if resp.status == 416:
                             r416_total = _parse_416_total(resp.headers.get("Content-Range", ""))
@@ -1653,7 +1652,7 @@ class HttpEngine:
                                     pass
                             _sleep_interruptible(_retry_delay(attempt, e), stop_event, pause_event, release_on_pause)
                     finally:
-                        _close_conn_now(conn, active_conns, conn_lock)
+                        _close_conn_now(conn, s_active_conns, s_conn_lock)
                         _release_lease(lease)
             finally:
                 _drop_warm()
@@ -1677,19 +1676,19 @@ class HttpEngine:
             if total and got_size != total:
                 raise DownloadError(f"size mismatch: got {got_size}, expected {total}")
             if checksum:
-                got = file_checksum(part_path, checksum_type)
-                if got.lower() != checksum.lower():
-                    qpath = quarantine_file(part_path, dest, actual_hash=got)
+                got_hash = file_checksum(part_path, checksum_type)
+                if got_hash.lower() != checksum.lower():
+                    qpath = quarantine_file(part_path, dest, actual_hash=got_hash)
                     try:
                         if os.path.exists(meta_path):
                             os.remove(meta_path)
                     except OSError:
                         pass
                     raise ChecksumMismatchError(
-                        f"checksum mismatch ({checksum_type}): got {got}, expected {checksum}; quarantined at {qpath}",
+                        f"checksum mismatch ({checksum_type}): got {got_hash}, expected {checksum}; quarantined at {qpath}",
                         quarantine_path=qpath,
                         checksum_type=checksum_type,
-                        actual=got,
+                        actual=got_hash,
                         expected=checksum,
                     )
             replace_with_retry(part_path, dest)

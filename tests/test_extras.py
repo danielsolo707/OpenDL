@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import os
 import shutil
@@ -13,6 +12,7 @@ import unittest
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from opendl.core.errors import DownloadError
 from opendl.engine.http import HttpEngine
 from opendl.extras import (
     CATEGORY_RULES, DEFAULT_PROFILES, DomainRateLimiter, Metrics, RssScheduler, WatchFolder,
@@ -55,7 +55,7 @@ class TestMirrors(Temp):
     def test_all_mirrors_fail(self):
         www = os.path.join(self.tmp, "empty"); os.makedirs(www)
         httpd, p = start_server(www); self.addCleanup(httpd.server_close); self.addCleanup(httpd.shutdown)
-        with self.assertRaises(Exception):
+        with self.assertRaises((DownloadError, RuntimeError)):
             download_with_mirrors(HttpEngine(), [f"http://127.0.0.1:{p}/nope1", f"http://127.0.0.1:{p}/nope2"],
                                   os.path.join(self.tmp, "x.bin"), connections=1, retries=1)
 

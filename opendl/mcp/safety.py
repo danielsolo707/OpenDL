@@ -77,7 +77,7 @@ def host_is_blocked(host: str) -> bool:
         return True  # cannot resolve -> block
     for info in infos:
         sockaddr = info[4]
-        if sockaddr and ip_is_blocked(sockaddr[0]):
+        if sockaddr and ip_is_blocked(str(sockaddr[0])):
             return True
     return False
 

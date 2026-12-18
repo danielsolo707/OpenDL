@@ -25,7 +25,7 @@ class QBittorrentAdapter:
         self.base = base_url.rstrip("/")
         self.username = username
         self.password = password
-        self._cookie = None
+        self._cookie: Optional[str] = None
 
     @staticmethod
     def _extract_sid(headers) -> Optional[str]:
@@ -131,7 +131,7 @@ class QBittorrentAdapter:
 
     def search_start(self, pattern: str, plugins: str = "all", category: str = "all") -> int:
         r = self._req("/api/v2/search/start", {"pattern": pattern, "plugins": plugins, "category": category})
-        return r.get("id") if isinstance(r, dict) else 0
+        return int(r.get("id") or 0) if isinstance(r, dict) else 0
 
     def search_results(self, search_id: int) -> dict:
         return self._req(f"/api/v2/search/results?id={search_id}", method="GET")

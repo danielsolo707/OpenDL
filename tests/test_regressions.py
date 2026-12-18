@@ -21,7 +21,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from opendl.core import DownloadManager
-from opendl.engine.http import DownloadError, HttpEngine, _retry_delay, file_checksum, validate_checksum_type
+from opendl.engine.http import DownloadError, HttpEngine, _retry_delay, validate_checksum_type
 from opendl.core.model import Job, Schedule, Status
 from opendl.core.probe import probe
 from opendl.core.scheduler import should_fire
@@ -1341,7 +1341,7 @@ class TestEngineOverhaulAndNetworkRegressions(_Temp):
             while not stop_proxies.is_set():
                 try:
                     cli, _ = s5_sock.accept()
-                except socket.timeout:
+                except TimeoutError:
                     continue
                 except OSError:
                     break
@@ -1397,7 +1397,7 @@ class TestEngineOverhaulAndNetworkRegressions(_Temp):
             while not stop_proxies.is_set():
                 try:
                     cli, _ = hp_sock.accept()
-                except socket.timeout:
+                except TimeoutError:
                     continue
                 except OSError:
                     break

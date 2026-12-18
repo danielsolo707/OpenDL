@@ -33,25 +33,34 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y aria2 || true
       - name: Compile check
-        run: python -m compileall -q opendl tests
-      - name: Test (unittest)
-        run: python -m unittest discover -v
-      - name: Test (pytest)
+        run: python -m compileall -q opendl tests scripts
+      - name: Lint (ruff)
+        run: ruff check opendl tests scripts
+      - name: Typecheck baseline (mypy)
+        run: python scripts/check_mypy_baseline.py
+      - name: Test (unittest, full extras)
+        run: python -m unittest discover -s tests -t . -v
+      - name: Test (pytest, full extras)
         run: python -m pytest -q
       - name: Secret scan
         run: python scripts/scan_secrets.py
-      - name: Clean wheel & sdist build check
+      - name: Clean wheel & sdist build + core-only test check
         run: |
-          pip install build
-          python -m build --no-isolation --outdir dist_ci
+          python -m venv .ci_build_venv
           python -m venv .ci_clean_venv
           if [ "${{ runner.os }}" = "Windows" ]; then
+            .ci_build_venv/Scripts/python -m pip install --upgrade pip build "setuptools>=77" wheel
+            .ci_build_venv/Scripts/python -m build --outdir dist_ci
             .ci_clean_venv/Scripts/python -m pip install --no-deps dist_ci/*.whl
             .ci_clean_venv/Scripts/opendl --version
             .ci_clean_venv/Scripts/python -c "from opendl.web.dashboard import render_dashboard; assert 'nonce-ci' in render_dashboard('nonce-ci')"
+            .ci_clean_venv/Scripts/python -m unittest discover -s tests -t .
           else
+            .ci_build_venv/bin/python -m pip install --upgrade pip build "setuptools>=77" wheel
+            .ci_build_venv/bin/python -m build --outdir dist_ci
             .ci_clean_venv/bin/python -m pip install --no-deps dist_ci/*.whl
             .ci_clean_venv/bin/opendl --version
             .ci_clean_venv/bin/python -c "from opendl.web.dashboard import render_dashboard; assert 'nonce-ci' in render_dashboard('nonce-ci')"
+            .ci_clean_venv/bin/python -m unittest discover -s tests -t .
           fi
         shell: bash

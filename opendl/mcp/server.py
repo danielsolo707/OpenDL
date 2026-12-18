@@ -13,7 +13,7 @@ import json
 import os
 import re
 import secrets
-from typing import Optional
+from typing import Any, Optional
 
 from .. import __version__
 from ..core import DownloadManager, aria2c_available, default_db_path, default_download_dir, ytdlp_available
@@ -42,15 +42,19 @@ from .safety import (
     validate_url,
 )
 
+FastMCP: Any = None
+AccessToken: Any = None
+TokenVerifier: Any = object
 try:
-    from fastmcp import FastMCP
-    from fastmcp.server.auth import AccessToken, TokenVerifier
+    from fastmcp import FastMCP as _FastMCP
+    from fastmcp.server.auth import AccessToken as _AccessToken
+    from fastmcp.server.auth import TokenVerifier as _TokenVerifier
+    FastMCP = _FastMCP
+    AccessToken = _AccessToken
+    TokenVerifier = _TokenVerifier
     _HAS_MCP = True
 except Exception:  # noqa
     _HAS_MCP = False
-    FastMCP = None
-    AccessToken = None
-    TokenVerifier = object  # type: ignore
 
 _URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.I)
 
@@ -77,14 +81,14 @@ def _make_verifier(token: Optional[str]):
     if not token or not _HAS_MCP:
         return None
 
-    class _StaticTokenVerifier(TokenVerifier):  # type: ignore
+    class _StaticTokenVerifier(TokenVerifier):
         def __init__(self, expected: str):
             super().__init__()
             self.expected = expected
 
         async def verify_token(self, tok: str):
             if secrets.compare_digest(tok, self.expected):
-                return AccessToken(token=tok, client_id="opendl-agent", scopes=[])  # type: ignore
+                return AccessToken(token=tok, client_id="opendl-agent", scopes=[])
             return None
 
     return _StaticTokenVerifier(token)
@@ -277,9 +281,9 @@ def build_mcp(
         raise RuntimeError("fastmcp not installed; pip install 'opendl[mcp]' or pip install fastmcp")
 
     try:
-        mcp = FastMCP("opendl", version=__version__, auth=_make_verifier(token))  # type: ignore
+        mcp = FastMCP("opendl", version=__version__, auth=_make_verifier(token))
     except TypeError:
-        mcp = FastMCP("opendl", auth=_make_verifier(token))  # type: ignore
+        mcp = FastMCP("opendl", auth=_make_verifier(token))
 
     root = os.path.abspath(os.path.expanduser(mgr.download_dir))
     roots = [os.path.abspath(os.path.expanduser(r)) for r in (allowed_roots or [root])]

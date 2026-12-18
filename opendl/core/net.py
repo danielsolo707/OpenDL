@@ -12,7 +12,7 @@ import ssl
 import struct
 import time
 import urllib.request
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlunparse
 
 DEFAULT_USER_AGENT = "OpenDL/0.1"
@@ -453,10 +453,13 @@ def open_proxied_socket(host: str, port: int, proxy_url: str, timeout: float = 3
     raise ValueError(f"unsupported proxy scheme: {scheme!r}")
 
 
+_DEFAULT_SOCKET_TIMEOUT: Any = getattr(socket, "_GLOBAL_DEFAULT_TIMEOUT", None)
+
+
 class ProxiedHTTPConnection(http.client.HTTPConnection):
     """HTTPConnection supporting SOCKS5, SOCKS4a, and HTTP(S) proxies."""
 
-    def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+    def __init__(self, host, port=None, timeout=_DEFAULT_SOCKET_TIMEOUT,
                  source_address=None, blocksize=8192, *,
                  proxy_url: Optional[str] = None, allow_direct_fallback: bool = False):
         super().__init__(host, port=port, timeout=timeout, source_address=source_address, blocksize=blocksize)
@@ -469,10 +472,12 @@ class ProxiedHTTPConnection(http.client.HTTPConnection):
             super().connect()
             return
         scheme, phost, pport, _u, _p = _proxy_host_port_creds(self._proxy_url)
-        t = 30 if self.timeout is socket._GLOBAL_DEFAULT_TIMEOUT else self.timeout
+        raw_t = self.timeout
+        t: float = 30.0 if (raw_t is _DEFAULT_SOCKET_TIMEOUT or raw_t is None) else float(raw_t)
+        src_addr = getattr(self, "source_address", None)
         if scheme in ("http", "https"):
             try:
-                sock = socket.create_connection((phost, pport), timeout=t, source_address=self.source_address)
+                sock = socket.create_connection((phost, pport), timeout=t, source_address=src_addr)
                 if scheme == "https":
                     ctx = ssl.create_default_context()
                     sock = ctx.wrap_socket(sock, server_hostname=phost)
@@ -511,7 +516,7 @@ class ProxiedHTTPSConnection(http.client.HTTPSConnection):
     """HTTPSConnection supporting SOCKS5, SOCKS4a, and HTTP(S) CONNECT proxies."""
 
     def __init__(self, host, port=None, *, context=None,
-                 timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, blocksize=8192,
+                 timeout=_DEFAULT_SOCKET_TIMEOUT, source_address=None, blocksize=8192,
                  proxy_url: Optional[str] = None, allow_direct_fallback: bool = False):
         super().__init__(host, port=port, context=context, timeout=timeout,
                          source_address=source_address, blocksize=blocksize)
@@ -522,15 +527,18 @@ class ProxiedHTTPSConnection(http.client.HTTPSConnection):
         if not self._proxy_url:
             super().connect()
             return
-        t = 30 if self.timeout is socket._GLOBAL_DEFAULT_TIMEOUT else self.timeout
+        raw_t = self.timeout
+        t: float = 30.0 if (raw_t is _DEFAULT_SOCKET_TIMEOUT or raw_t is None) else float(raw_t)
+        src_addr = getattr(self, "source_address", None)
         try:
             raw_sock = open_proxied_socket(self.host, self.port, self._proxy_url, timeout=t)
         except ProxyConnectError:
             if not self._allow_direct_fallback:
                 raise
-            raw_sock = socket.create_connection((self.host, self.port), timeout=t, source_address=self.source_address)
+            raw_sock = socket.create_connection((self.host, self.port), timeout=t, source_address=src_addr)
         try:
-            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+            ctx = getattr(self, "_context", None) or ssl.create_default_context()
+            self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
         except Exception:
             try:
                 raw_sock.close()
@@ -576,7 +584,7 @@ class _ProxiedHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(
             lambda host, **kw: ProxiedHTTPSConnection(host, proxy_url=purl, allow_direct_fallback=fallback, **kw),
             req,
-            context=self._context,
+            context=getattr(self, "_context", None),
         )
 
 

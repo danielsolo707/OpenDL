@@ -6,7 +6,13 @@ Usage (requires local Chrome/Chromium or Playwright):
 """
 from __future__ import annotations
 
-import json, os, shutil, subprocess, tempfile, threading, time
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
 from opendl.core import DownloadManager
 from opendl.core.model import Job, Queue, Schedule, Status
 from opendl.web.daemon import _ReuseThreadingHTTPServer, _make_handler

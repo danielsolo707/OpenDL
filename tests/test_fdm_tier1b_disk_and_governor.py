@@ -16,7 +16,7 @@ from opendl.core.fsutil import AsyncFileWriter
 from opendl.core.manager import DownloadManager
 from opendl.core.model import Status
 from opendl.core.ratelimit import ConnectionGovernor
-from opendl.engine.http import HttpEngine, _choose_split_offset
+from opendl.engine.http import _choose_split_offset
 
 
 class _Temp(unittest.TestCase):

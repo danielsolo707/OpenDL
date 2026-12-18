@@ -25,7 +25,7 @@ import shutil
 import struct
 import subprocess
 import sys
-from typing import Optional
+from typing import Optional, TypeGuard
 
 from .fsutil import secure_dir_permissions, write_secret_file
 
@@ -40,7 +40,7 @@ class SecretKeyError(ValueError):
     """Raised when an existing credential master key file cannot be read or unwrapped."""
 
 
-def is_encrypted(value: object) -> bool:
+def is_encrypted(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and value.startswith(ENC_PREFIX)
 
 
@@ -81,8 +81,11 @@ def _dpapi_protect(data: bytes) -> Optional[bytes]:
         class _DATA_BLOB(ctypes.Structure):
             _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
 
-        crypt32 = ctypes.windll.crypt32
-        kernel32 = ctypes.windll.kernel32
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return None
+        crypt32 = windll.crypt32
+        kernel32 = windll.kernel32
         buf = ctypes.create_string_buffer(data, len(data))
         in_blob = _DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
         out_blob = _DATA_BLOB()
@@ -110,8 +113,11 @@ def _dpapi_unprotect(data: bytes) -> Optional[bytes]:
         class _DATA_BLOB(ctypes.Structure):
             _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
 
-        crypt32 = ctypes.windll.crypt32
-        kernel32 = ctypes.windll.kernel32
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return None
+        crypt32 = windll.crypt32
+        kernel32 = windll.kernel32
         buf = ctypes.create_string_buffer(data, len(data))
         in_blob = _DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
         out_blob = _DATA_BLOB()

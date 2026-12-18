@@ -12,7 +12,7 @@ from tests.rangeserver import start_server
 
 try:
     from opendl.mcp.server import build_mcp, mcp_available
-    from opendl.mcp.safety import UnsafePath, UnsafeUrl, host_is_blocked, safe_output_path, validate_url, ip_is_blocked
+    from opendl.mcp.safety import UnsafeUrl, host_is_blocked, safe_output_path, validate_url, ip_is_blocked
 except Exception:  # noqa
     mcp_available = lambda: False  # noqa
 
@@ -298,7 +298,6 @@ class TestTokenVerifier(unittest.TestCase):
     def test_default_db_is_unified_and_purge_completed_blocks_outside_root(self):
         from opendl.core.manager import default_db_path
         from opendl.core.model import Job, Status
-        from opendl.mcp.server import main as mcp_main
 
         # Default DB unification: default_db_path() is opendl.db
         self.assertTrue(default_db_path().endswith(os.sep + "opendl.db"))

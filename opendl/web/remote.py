@@ -11,7 +11,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Optional
+from typing import Any, List, Optional, Sequence
 
 from ..core.model import Status, priority_label
 from ..core.net import is_loopback_url, urlopen_safe
@@ -148,10 +148,10 @@ class RemoteMgr:
                 return None
             raise
 
-    def list_queues(self) -> list:
+    def list_queues(self) -> List[Any]:
         return self.store.list_queues()
 
-    def list_schedules(self) -> list:
+    def list_schedules(self) -> List[Any]:
         return self.store.list_schedules()
 
     # ---- controls ----
@@ -268,9 +268,9 @@ class RemoteMgr:
         qs = f"?job_id={urllib.parse.quote(job_id)}" if job_id else ""
         return self._get("/api/snapshot" + qs).get("data", {})
 
-    def wait(self, job_ids: Optional[list] = None, timeout: Optional[float] = None) -> bool:
+    def wait(self, job_ids: Optional[Sequence[str]] = None, timeout: Optional[float] = None) -> bool:
         end = None if timeout is None else time.time() + timeout
-        ids = set(job_ids) if job_ids else None
+        ids: Optional[set[str]] = set(job_ids) if job_ids else None
         while True:
             jobs = self.list()
             if ids is not None:

@@ -171,10 +171,11 @@ class TestChecksumQuarantineAndCoreFixes(unittest.TestCase):
                 parse_bytes(bad)
 
     def test_redirect_handler_blocks_non_http_schemes_without_guard(self):
+        from urllib.error import HTTPError
         handler = _SafeRedirectHandler("http://example.com/start", guard=None)
         req = mock.MagicMock()
         req.full_url = "http://example.com/start"
-        with self.assertRaises(Exception):
+        with self.assertRaises(HTTPError):
             handler.redirect_request(req, None, 302, "Found", {}, "ftp://example.com/evil")
         self.assertEqual(handler.blocked_target, "ftp://example.com/evil")
 

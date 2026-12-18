@@ -11,7 +11,6 @@ import tempfile
 import unittest
 import zipfile
 from contextlib import redirect_stdout
-from unittest import mock
 
 from opendl import cli
 from opendl.core import DownloadManager
