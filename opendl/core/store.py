@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   downloaded INTEGER, speed REAL, connections INTEGER, speed_limit INTEGER,
   retries INTEGER, checksum_type TEXT, checksum TEXT, category TEXT,
   schedule_id TEXT, created REAL, started REAL, finished REAL, error TEXT, meta TEXT,
-  worker TEXT, heartbeat REAL
+  worker TEXT, heartbeat REAL, origin_policy TEXT
 );
 CREATE TABLE IF NOT EXISTS queues (
   name TEXT PRIMARY KEY, concurrency INTEGER, priority INTEGER, speed_limit INTEGER,
@@ -50,7 +50,7 @@ CREATE TABLE IF NOT EXISTS queues (
 CREATE TABLE IF NOT EXISTS schedules (
   id TEXT PRIMARY KEY, target TEXT, kind TEXT, at TEXT, interval_seconds INTEGER,
   days TEXT, start TEXT, stop TEXT, tz TEXT, enabled INTEGER, queue TEXT, url TEXT,
-  last_fired REAL
+  last_fired REAL, origin_policy TEXT
 );
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT, job_id TEXT, queue TEXT, time REAL, data TEXT
@@ -211,9 +211,13 @@ class Store:
             self.db.execute("ALTER TABLE jobs ADD COLUMN worker TEXT")
         if "heartbeat" not in job_cols:
             self.db.execute("ALTER TABLE jobs ADD COLUMN heartbeat REAL")
+        if "origin_policy" not in job_cols:
+            self.db.execute("ALTER TABLE jobs ADD COLUMN origin_policy TEXT")
         sch_cols = cols("schedules")
         if "last_fired" not in sch_cols:
             self.db.execute("ALTER TABLE schedules ADD COLUMN last_fired REAL")
+        if "origin_policy" not in sch_cols:
+            self.db.execute("ALTER TABLE schedules ADD COLUMN origin_policy TEXT")
         return self._migrate_plaintext_secrets()
 
     def close(self):
@@ -222,6 +226,15 @@ class Store:
 
     # ---------- jobs ----------
     def _job_from_row(self, r) -> Job:
+        raw_pol = r["origin_policy"] if "origin_policy" in r.keys() else None
+        pol = None
+        if raw_pol:
+            try:
+                parsed = json.loads(raw_pol)
+                if isinstance(parsed, dict):
+                    pol = parsed
+            except Exception:
+                pol = None
         return Job(
             id=r["id"], url=r["url"], filename=r["filename"], dest=r["dest"],
             status=Status(r["status"]), priority=r["priority"], queue=r["queue"],
@@ -233,15 +246,17 @@ class Store:
             started=r["started"], finished=r["finished"], error=r["error"],
             meta=json.loads(r["meta"] or "{}"),
             worker=r["worker"], heartbeat=r["heartbeat"] or 0.0,
+            origin_policy=pol,
         )
 
     def upsert_job(self, job: Job) -> None:
+        pol_json = json.dumps(job.origin_policy) if isinstance(job.origin_policy, dict) and job.origin_policy else None
         with self.lock:
             self.db.execute(
                 """INSERT INTO jobs (id,url,filename,dest,status,priority,queue,protocol,backend,
                      total,downloaded,speed,connections,speed_limit,retries,checksum_type,checksum,
-                     category,schedule_id,created,started,finished,error,meta,worker,heartbeat)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                     category,schedule_id,created,started,finished,error,meta,worker,heartbeat,origin_policy)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(id) DO UPDATE SET
                      url=excluded.url,filename=excluded.filename,dest=excluded.dest,
                      status=excluded.status,priority=excluded.priority,queue=excluded.queue,
@@ -251,12 +266,13 @@ class Store:
                      checksum_type=excluded.checksum_type,checksum=excluded.checksum,
                      category=excluded.category,schedule_id=excluded.schedule_id,
                      started=excluded.started,finished=excluded.finished,error=excluded.error,
-                     meta=excluded.meta,worker=excluded.worker,heartbeat=excluded.heartbeat""",
+                     meta=excluded.meta,worker=excluded.worker,heartbeat=excluded.heartbeat,
+                     origin_policy=COALESCE(jobs.origin_policy, excluded.origin_policy)""",
                 (job.id, job.url, job.filename, job.dest, job.status.value, job.priority, job.queue,
                  job.protocol, job.backend, job.total, job.downloaded, job.speed, job.connections,
                  job.speed_limit, job.retries, job.checksum_type, job.checksum, job.category,
                  job.schedule_id, job.created, job.started, job.finished, job.error,
-                 json.dumps(job.meta), job.worker, job.heartbeat),
+                 json.dumps(job.meta), job.worker, job.heartbeat, pol_json),
             )
             self.db.commit()
 
@@ -423,15 +439,17 @@ class Store:
 
     # ---------- schedules ----------
     def upsert_schedule(self, s: Schedule) -> None:
+        pol_json = json.dumps(s.origin_policy) if isinstance(s.origin_policy, dict) and s.origin_policy else None
         with self.lock:
             self.db.execute(
-                """INSERT INTO schedules (id,target,kind,at,interval_seconds,days,start,stop,tz,enabled,queue,url,last_fired)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                """INSERT INTO schedules (id,target,kind,at,interval_seconds,days,start,stop,tz,enabled,queue,url,last_fired,origin_policy)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                    target=excluded.target,kind=excluded.kind,at=excluded.at,interval_seconds=excluded.interval_seconds,
                    days=excluded.days,start=excluded.start,stop=excluded.stop,tz=excluded.tz,enabled=excluded.enabled,
-                   queue=excluded.queue,url=excluded.url,last_fired=excluded.last_fired""",
+                   queue=excluded.queue,url=excluded.url,last_fired=excluded.last_fired,
+                   origin_policy=COALESCE(schedules.origin_policy, excluded.origin_policy)""",
                 (s.id, s.target, s.kind, s.at, s.interval_seconds, json.dumps(s.days), s.start, s.stop,
-                 s.tz, 1 if s.enabled else 0, s.queue, s.url, s.last_fired))
+                 s.tz, 1 if s.enabled else 0, s.queue, s.url, s.last_fired, pol_json))
             self.db.commit()
 
     def list_schedules(self, enabled_only: bool = False) -> list:
@@ -440,10 +458,23 @@ class Store:
             q += " WHERE enabled=1"
         with self.lock:
             rows = self.db.execute(q).fetchall()
-        return [Schedule(r["id"], r["target"], r["kind"], r["at"], r["interval_seconds"],
-                         json.loads(r["days"] or "[]"), r["start"], r["stop"], r["tz"],
-                         bool(r["enabled"]), r["queue"], r["url"], r["last_fired"] or 0.0)
-                for r in rows]
+        out = []
+        for r in rows:
+            raw_pol = r["origin_policy"] if "origin_policy" in r.keys() else None
+            pol = None
+            if raw_pol:
+                try:
+                    parsed = json.loads(raw_pol)
+                    if isinstance(parsed, dict):
+                        pol = parsed
+                except Exception:
+                    pol = None
+            out.append(Schedule(
+                r["id"], r["target"], r["kind"], r["at"], r["interval_seconds"],
+                json.loads(r["days"] or "[]"), r["start"], r["stop"], r["tz"],
+                bool(r["enabled"]), r["queue"], r["url"], r["last_fired"] or 0.0, pol,
+            ))
+        return out
 
     def set_schedule_last_fired(self, sid: str, ts: float) -> None:
         with self.lock:

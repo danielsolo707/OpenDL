@@ -119,6 +119,7 @@ class Job:
     meta: dict = field(default_factory=dict)
     worker: Optional[str] = None
     heartbeat: float = 0.0
+    origin_policy: Optional[dict] = None
 
     @property
     def progress(self) -> float:
@@ -202,6 +203,7 @@ class Schedule:
     queue: str = "default"
     url: Optional[str] = None  # if scheduling a fresh download
     last_fired: float = 0.0  # persisted across restarts
+    origin_policy: Optional[dict] = None
 
     def to_dict(self) -> dict:
         return asdict(self)

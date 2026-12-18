@@ -39,8 +39,9 @@ _BLOCKED_IPS = [
 
 
 def ip_is_blocked(ip_str: str) -> bool:
+    clean = (ip_str or "").split("%", 1)[0]
     try:
-        ip = ipaddress.ip_address(ip_str)
+        ip = ipaddress.ip_address(clean)
     except ValueError:
         return False  # not an IP literal -> not a blocked IP
     # normalize IPv4-mapped IPv6
@@ -91,7 +92,12 @@ def validate_url(
 ) -> str:
     if not url or not isinstance(url, str):
         raise UnsafeUrl("empty url")
-    p = urlparse(url.strip())
+    raw = url.strip()
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise UnsafeUrl("control characters in url not allowed")
+    p = urlparse(raw)
+    if "\\" in (p.netloc or ""):
+        raise UnsafeUrl("backslash in url authority not allowed")
     scheme = p.scheme.lower()
     if scheme not in allowed_schemes and not (allow_torrent and scheme == "magnet"):
         raise UnsafeUrl(f"scheme not allowed: {scheme!r}")

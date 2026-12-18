@@ -129,12 +129,16 @@ class TestMCP(unittest.TestCase):
                 return r.data
         res = asyncio.run(run())
         self.assertTrue(res["ok"], res)
-        self.assertTrue(os.path.exists(res["dest"]))
+        self.assertNotIn("dest", res)
+        self.assertEqual(res["filename"], "x.bin")
+        self.assertEqual(res["rel_path"], "x.bin")
+        actual_path = os.path.join(self.dl, res["rel_path"])
+        self.assertTrue(os.path.exists(actual_path))
         self.assertEqual(res["size"], 100000)
         self.assertEqual(res["sha256"], sha)
         self.assertTrue(res["checksum_verified"])
-        # dest confined to allowed root
-        self.assertTrue(os.path.abspath(res["dest"]).startswith(self.dl + os.sep))
+        # confined to allowed root
+        self.assertTrue(os.path.abspath(actual_path).startswith(self.dl + os.sep))
         # no secrets in output
         self.assertNotIn("token", {k.lower() for k in res.keys()})
 

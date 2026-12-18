@@ -29,6 +29,15 @@ from .fsutil import quarantine_file, secure_dir_permissions
 from .hooks import run_hook
 from .model import Event, Job, PRIORITY_HIGH, Queue, Schedule, Status, parse_priority
 from .net import redact_url, url_has_credentials
+from .policy import (
+    check_policy_disk_budget,
+    effective_origin_policy,
+    policy_redirect_guard,
+    validate_policy_backend,
+    validate_policy_caps,
+    validate_policy_path,
+    validate_policy_url,
+)
 from .probe import detect_protocol, probe, sanitize_filename
 from .ratelimit import RateLimiter
 from .scheduler import Scheduler
@@ -406,9 +415,24 @@ class DownloadManager:
         self.store.remove_schedule(sid)
 
     def _on_schedule(self, sched: Schedule):
+        policy = effective_origin_policy(sched)
         if sched.url:
             try:
-                self.add(sched.url, queue=sched.queue)
+                if policy is not None:
+                    roots = policy.get("allowed_roots") or []
+                    dest_dir = roots[0] if roots else None
+                    allowed_b = policy.get("allowed_backends") or ["http"]
+                    backend = allowed_b[0] if len(allowed_b) == 1 else "auto"
+                    self.add(
+                        sched.url,
+                        dest_dir=dest_dir,
+                        queue=sched.queue,
+                        backend=backend,
+                        meta={"origin": policy.get("origin", "mcp"), "actor": "schedule"},
+                        origin_policy=policy,
+                    )
+                else:
+                    self.add(sched.url, queue=sched.queue)
             except Exception as e:
                 self._emit("schedule.error", queue=sched.queue, data={"id": sched.id, "error": str(e)})
                 return
@@ -416,8 +440,17 @@ class DownloadManager:
             target = sched.target
             for job in self.store.list_jobs(status=Status.PAUSED.value):
                 if target in (job.id, job.queue):
+                    if policy is not None:
+                        jpol = effective_origin_policy(job)
+                        if jpol is None or jpol.get("origin") != policy.get("origin"):
+                            continue
+                        if job.dest:
+                            try:
+                                validate_policy_path(policy, job.dest)
+                            except DownloadError:
+                                continue
                     self.resume(job.id)
-        self._emit("schedule.fired", queue=sched.queue, data=sched.to_dict())
+        self._emit("schedule.fired", queue=sched.queue, data={"id": sched.id, "queue": sched.queue, "target": sched.target})
 
     # ---------------- add ----------------
     def _pick_duplicate_match(self, url: str, dest_dir: Optional[str]) -> Optional[Job]:
@@ -458,16 +491,52 @@ class DownloadManager:
         backend: Optional[str] = None,
         checksum: Optional[str] = None,
         checksum_type: str = "sha256",
-        retries: int = 3,
+        retries: Optional[int] = None,
         category: Optional[str] = None,
         schedule_id: Optional[str] = None,
         meta: Optional[dict] = None,
         mirrors: Optional[list] = None,
         on_duplicate: Optional[str] = None,
+        origin_policy: Optional[dict] = None,
     ) -> Job:
+        policy_obj = dict(origin_policy) if isinstance(origin_policy, dict) and origin_policy else None
         protocol = detect_protocol(url)
         if checksum:
             validate_checksum_type(checksum_type)
+        if policy_obj is not None:
+            url = validate_policy_url(policy_obj, url)
+            protocol = detect_protocol(url)
+            eff_conns = max(1, int(connections)) if connections is not None else min(
+                self.default_connections, int(policy_obj.get("max_connections") or self.default_connections)
+            )
+            eff_retries = max(0, int(retries)) if retries is not None else min(
+                3, int(policy_obj.get("max_retries") if policy_obj.get("max_retries") is not None else 3)
+            )
+            validate_policy_caps(policy_obj, connections=eff_conns, retries=eff_retries)
+            connections = eff_conns
+            retries = eff_retries
+            backend = validate_policy_backend(policy_obj, backend or self.backend)
+            if dest_dir:
+                dest_dir = validate_policy_path(policy_obj, dest_dir)
+            else:
+                roots = policy_obj.get("allowed_roots") or []
+                if not roots:
+                    raise DownloadError("origin policy has no allowed_roots configured")
+                dest_dir = os.path.abspath(roots[0])
+            if mirrors:
+                for murl in mirrors:
+                    validate_policy_url(policy_obj, murl)
+            if isinstance(meta, dict):
+                clean_meta = dict(meta)
+                if not policy_obj.get("allow_post_process"):
+                    clean_meta.pop("post_process", None)
+                if not policy_obj.get("allow_hooks"):
+                    clean_meta.pop("webhook", None)
+                if not policy_obj.get("allow_aria2_args"):
+                    clean_meta.pop("aria2_args", None)
+                meta = clean_meta
+        else:
+            retries = 3 if retries is None else max(0, int(retries))
         if self.redirect_guard is not None and protocol in CORE_PROTOCOLS:
             try:
                 if not self.redirect_guard(url):
@@ -477,6 +546,8 @@ class DownloadManager:
             except Exception as exc:
                 raise DownloadError(f"blocked url: {url}") from exc
         if protocol == "file":
+            if policy_obj is not None:
+                raise DownloadError("local file:// sources are blocked by origin policy")
             return self._add_local_file(
                 url, filename=filename, dest_dir=dest_dir, queue=queue,
                 priority=priority, category=category, checksum=checksum,
@@ -495,6 +566,16 @@ class DownloadManager:
         if policy != "rename":
             with self._lock:
                 existing = self._pick_duplicate_match(url, dest_dir)
+                if existing is not None and policy_obj is not None:
+                    # Never let a policy-confined caller adopt an unconfined/out-of-root job.
+                    ex_pol = effective_origin_policy(existing)
+                    try:
+                        if ex_pol is None or ex_pol.get("origin") != policy_obj.get("origin") or not existing.dest:
+                            existing = None
+                        else:
+                            validate_policy_path(policy_obj, existing.dest)
+                    except DownloadError:
+                        existing = None
                 if existing is not None:
                     if existing.status in (Status.ACTIVE, Status.QUEUED):
                         if policy == "error":
@@ -561,11 +642,15 @@ class DownloadManager:
 
         q = self._queue(queue or "default")
         cat = category or (categorize(info_filename) if self.auto_categorize else None)
-        base_dir = dest_dir or (q.default_dir if q and q.default_dir else None) or self.download_dir
-        if self.auto_categorize and cat and not dest_dir:
-            out_dir = category_dir(cat, base_dir)
-        else:
+        if policy_obj is not None:
+            base_dir = dest_dir
             out_dir = base_dir
+        else:
+            base_dir = dest_dir or (q.default_dir if q and q.default_dir else None) or self.download_dir
+            if self.auto_categorize and cat and not dest_dir:
+                out_dir = category_dir(cat, base_dir)
+            else:
+                out_dir = base_dir
         os.makedirs(out_dir, exist_ok=True)
         with self._lock:
             if policy == "overwrite":
@@ -598,6 +683,8 @@ class DownloadManager:
                 job_meta["explicit_dest_dir"] = True
             if category:
                 job_meta["explicit_category"] = True
+            if policy_obj is not None:
+                validate_policy_path(policy_obj, dest)
             job = Job(
                 url=url, filename=os.path.basename(dest), dest=dest, status=Status.QUEUED,
                 priority=priority, queue=queue or "default", protocol=protocol,
@@ -605,7 +692,7 @@ class DownloadManager:
                 connections=max(1, int(connections)) if connections else self.default_connections,
                 speed_limit=max(0, int(speed_limit)), retries=retries, checksum_type=checksum_type,
                 checksum=checksum, category=cat, schedule_id=schedule_id,
-                meta=job_meta,
+                meta=job_meta, origin_policy=policy_obj,
             )
             self.store.upsert_job(job)
             self._wake_event.set()
@@ -940,6 +1027,20 @@ class DownloadManager:
         params = inspect.signature(engine.download).parameters
         return "release_on_pause" in params
 
+    def _policy_origin_active_count(self, origin: str) -> int:
+        cnt = 0
+        for jid in self._active:
+            p = self._pause_flags.get(jid)
+            s = self._stop_flags.get(jid)
+            if (p is not None and p.is_set()) or (s is not None and s.is_set()):
+                continue
+            aj = self.store.get_job(jid)
+            if aj is not None:
+                apol = effective_origin_policy(aj)
+                if apol is not None and apol.get("origin") == origin:
+                    cnt += 1
+        return cnt
+
     def _dispatch(self) -> None:
         with self._lock:
             limit = self.max_concurrent
@@ -955,9 +1056,21 @@ class DownloadManager:
                     continue
                 if self._queue_active_count(job.queue) >= self._queue_concurrency(job.queue):
                     continue
+                jpol = effective_origin_policy(job)
+                if jpol is not None and jpol.get("max_concurrent"):
+                    if self._policy_origin_active_count(str(jpol.get("origin") or "mcp")) >= int(jpol["max_concurrent"]):
+                        continue
                 if not self.store.claim_job(job.id, self.worker_id):
                     continue
-                engine = self._pick_engine(job)
+                try:
+                    engine = self._pick_engine(job)
+                except DownloadError as exc:
+                    self.store.set_job_status(
+                        job.id, Status.FAILED, error=str(exc), finished=time.time(),
+                        speed=0.0, clear_worker=True,
+                    )
+                    self._emit("job.failed", job, data={"error": str(exc)})
+                    continue
                 mirrors = job.meta.get("mirrors", []) if isinstance(job.meta, dict) else []
                 if self._engine_releases_on_pause(engine, bool(mirrors)):
                     self._releases_on_pause.add(job.id)
@@ -976,14 +1089,19 @@ class DownloadManager:
         return self._pick_engine(job)
 
     def _pick_engine(self, job: Job):
+        pol = effective_origin_policy(job)
         backend = (job.backend or "auto").lower()
+        if pol is not None:
+            backend = validate_policy_backend(pol, backend)
         if backend == "auto":
             if job.protocol in CORE_PROTOCOLS:
                 backend = "http"
-            elif aria2c_available():
+            elif aria2c_available() and (pol is None or "aria2" in (pol.get("allowed_backends") or [])):
                 backend = "aria2"
             else:
                 backend = "http"
+        if pol is not None:
+            backend = validate_policy_backend(pol, backend)
         if backend in ("http", "native"):
             from ..engine.http import HttpEngine
             return HttpEngine()
@@ -1000,22 +1118,21 @@ class DownloadManager:
         return HttpEngine()
 
     def _effective_redirect_guard(self, job: Job):
+        guards = []
         if self.redirect_guard is not None:
-            return self.redirect_guard
-        if isinstance(job.meta, dict) and job.meta.get("origin") == "mcp" and not job.meta.get("mcp_allow_private"):
-            allow_tor = bool(job.meta.get("mcp_allow_torrent"))
-            schemes = ("http", "https", "magnet") if allow_tor else ("http", "https")
+            guards.append(self.redirect_guard)
+        pol = effective_origin_policy(job)
+        if pol is not None:
+            guards.append(policy_redirect_guard(pol))
+        if not guards:
+            return None
+        if len(guards) == 1:
+            return guards[0]
 
-            def _mcp_guard(u: str) -> bool:
-                try:
-                    from ..mcp.safety import validate_url
-                    validate_url(u, allowed_schemes=schemes, allow_private=False, allow_torrent=allow_tor)
-                    return True
-                except Exception:
-                    return False
+        def _combined_guard(u: str) -> bool:
+            return all(g(u) for g in guards)
 
-            return _mcp_guard
-        return None
+        return _combined_guard
 
     def _call_engine_download(self, engine, url: str, dest: str, kw: dict, extra_kw: dict) -> str:
         """Pass optional extra kwargs only when supported by the engine's `download` signature."""
@@ -1085,14 +1202,27 @@ class DownloadManager:
             def on_retry_cb(_attempt, _err):
                 session_retries[0] += 1
 
+            job_policy = effective_origin_policy(job)
+            if job_policy is not None:
+                validate_policy_url(job_policy, job.url)
+                validate_policy_caps(job_policy, connections=job.connections, retries=job.retries)
+                if not job.dest:
+                    raise DownloadError("job missing destination under origin policy")
+                validate_policy_path(job_policy, job.dest)
+                check_policy_disk_budget(job_policy, job.dest, projected_bytes=job.total, exclude_path=job.dest)
+
             engine = self._pick_engine(job)
             mirrors = job.meta.get("mirrors", []) if isinstance(job.meta, dict) else []
+            if job_policy is not None and mirrors:
+                for murl in mirrors:
+                    validate_policy_url(job_policy, murl)
             with self._lock:
                 if self._engine_releases_on_pause(engine, bool(mirrors)):
                     self._releases_on_pause.add(job_id)
                 else:
                     self._releases_on_pause.discard(job_id)
             eff_guard = self._effective_redirect_guard(job)
+            eff_auth = self.auth if (job_policy is None or job_policy.get("allow_stored_auth")) else None
             base_headers = {"User-Agent": self.user_agent} if self.user_agent else None
             probe_info = None
 
@@ -1109,7 +1239,7 @@ class DownloadManager:
                 try:
                     pinfo = probe(
                         job.url, headers=base_headers, timeout=15,
-                        redirect_guard=eff_guard, auth=self.auth,
+                        redirect_guard=eff_guard, auth=eff_auth,
                         proxy_mode=self.proxy_mode, proxy_url=self.proxy_url,
                         retries=min(1, max(0, int(job.retries))),
                     )
@@ -1124,11 +1254,13 @@ class DownloadManager:
                     if pinfo.size > 0 and pinfo.size != job.total:
                         job.total = pinfo.size
                         changed = True
+                    if job_policy is not None and pinfo.size > 0:
+                        check_policy_disk_budget(job_policy, job.dest, projected_bytes=pinfo.size, exclude_path=job.dest)
                     if pinfo.filename:
                         new_fn = sanitize_filename(pinfo.filename)
                         if new_fn and new_fn != job.filename:
                             q = self._queue(job.queue)
-                            explicit_dir = job.meta.get("explicit_dest_dir")
+                            explicit_dir = job.meta.get("explicit_dest_dir") or (job_policy is not None)
                             explicit_cat = job.meta.get("explicit_category")
                             new_cat = job.category if explicit_cat else (categorize(new_fn) if self.auto_categorize else job.category)
                             if explicit_dir:
@@ -1139,6 +1271,8 @@ class DownloadManager:
                             os.makedirs(new_out_dir, exist_ok=True)
                             with self._lock:
                                 new_dest = self._unique_dest(new_out_dir, new_fn)
+                            if job_policy is not None:
+                                validate_policy_path(job_policy, new_dest)
                             job.dest = new_dest
                             job.filename = os.path.basename(new_dest)
                             job.category = new_cat
@@ -1214,6 +1348,22 @@ class DownloadManager:
                         pass
 
             mirrors = job.meta.get("mirrors", []) if isinstance(job.meta, dict) else []
+            budget_lock = threading.Lock()
+            budget_accum = [0]
+
+            def _policy_budget_check(cur_total_done: int, delta: int) -> None:
+                if job_policy is None:
+                    return
+                with budget_lock:
+                    budget_accum[0] += max(0, int(delta))
+                    should_check = (delta == 0) or (budget_accum[0] >= 262144)
+                    if should_check:
+                        budget_accum[0] = 0
+                if should_check:
+                    check_policy_disk_budget(
+                        job_policy, job.dest, projected_bytes=cur_total_done, exclude_path=job.dest
+                    )
+
             kw = dict(
                 connections=job.connections,
                 speed_limit=limiter.rate,
@@ -1226,7 +1376,7 @@ class DownloadManager:
                 redirect_guard=eff_guard,
                 limiter=limiter,
                 domain_limiter=self.domain_limiter,
-                auth=self.auth,
+                auth=eff_auth,
             )
             extra_kw = {
                 "proxy_mode": self.proxy_mode,
@@ -1237,7 +1387,15 @@ class DownloadManager:
                 "on_probe": on_probe_cb,
                 "on_retry": on_retry_cb,
             }
-            if engine.name == "aria2" and isinstance(job.meta, dict) and job.meta.get("aria2_args"):
+            if job_policy is not None:
+                extra_kw["max_bytes"] = job_policy.get("max_bytes_per_job")
+                extra_kw["byte_budget_check"] = _policy_budget_check
+            if (
+                engine.name == "aria2"
+                and (job_policy is None or job_policy.get("allow_aria2_args"))
+                and isinstance(job.meta, dict)
+                and job.meta.get("aria2_args")
+            ):
                 extra_kw["aria2_args"] = job.meta["aria2_args"]
             if mirrors and engine.name == "http":
                 from ..extras import download_with_mirrors
@@ -1280,7 +1438,11 @@ class DownloadManager:
             if not job.total:
                 job.total = job.downloaded
 
-            pp = job.meta.get("post_process") if isinstance(job.meta, dict) else None
+            pp = (
+                job.meta.get("post_process")
+                if isinstance(job.meta, dict) and (job_policy is None or job_policy.get("allow_post_process"))
+                else None
+            )
             if pp:
                 try:
                     from ..extras import post_process
@@ -1295,6 +1457,9 @@ class DownloadManager:
                 except Exception as e:
                     # Keep the downloaded file on disk, but accurately report failure.
                     raise DownloadError(f"post-process failed: {e}") from e
+
+            if job_policy is not None:
+                validate_policy_path(job_policy, actual)
 
             with self._lock:
                 if job_id in self._removed:
@@ -1311,8 +1476,13 @@ class DownloadManager:
                 job.heartbeat = 0.0
                 self.store.upsert_job(job)
             self._emit("job.completed", job)
-            self._run_queue_events(job.queue, "on_success", job)
-            webhook = job.meta.get("webhook") if isinstance(job.meta, dict) else None
+            if job_policy is None or job_policy.get("allow_hooks"):
+                self._run_queue_events(job.queue, "on_success", job)
+            webhook = (
+                job.meta.get("webhook")
+                if isinstance(job.meta, dict) and (job_policy is None or job_policy.get("allow_hooks"))
+                else None
+            )
             if webhook:
                 try:
                     from ..extras import notify
@@ -1475,6 +1645,9 @@ class DownloadManager:
             self._maybe_queue_empty(job_id)
 
     def _run_queue_events(self, queue_name: str, kind: str, job: Job):
+        pol = effective_origin_policy(job)
+        if pol is not None and not pol.get("allow_hooks"):
+            return
         q = self.store.get_queue(queue_name)
         if q:
             cmd = q.on_success if kind == "on_success" else q.on_stop
@@ -1642,6 +1815,12 @@ class DownloadManager:
             if not job:
                 return False
             if new_url:
+                pol = effective_origin_policy(job)
+                if pol is not None:
+                    new_url = validate_policy_url(pol, new_url)
+                elif self.redirect_guard is not None and detect_protocol(new_url) in CORE_PROTOCOLS:
+                    if not self.redirect_guard(new_url):
+                        raise DownloadError(f"blocked url: {new_url}")
                 self.store.update_job_fields(job_id, url=new_url)
                 job.url = new_url
             if job.status in (Status.FAILED, Status.PAUSED, Status.CANCELED):
@@ -1859,9 +2038,12 @@ class DownloadManager:
         job = self.store.get_job(job_id)
         if not job:
             return False
+        pol = effective_origin_policy(job)
         fields: dict = {}
         if url is not None and url.strip() and url.strip() != job.url:
             clean_u = url.strip()
+            if pol is not None:
+                clean_u = validate_policy_url(pol, clean_u)
             if self.redirect_guard is not None and detect_protocol(clean_u) in CORE_PROTOCOLS:
                 if not self.redirect_guard(clean_u):
                     raise DownloadError(f"blocked url: {clean_u}")
@@ -1871,14 +2053,20 @@ class DownloadManager:
         if queue is not None and queue.strip():
             fields["queue"] = queue.strip()
         if connections is not None:
-            fields["connections"] = max(1, int(connections))
+            c_val = max(1, int(connections))
+            if pol is not None:
+                validate_policy_caps(pol, connections=c_val)
+            fields["connections"] = c_val
         if speed_limit is not None:
             fields["speed_limit"] = max(0, int(speed_limit))
             lim = self._limiters.get(job_id)
             if lim is not None:
                 lim.set_rate(fields["speed_limit"])
         if backend is not None and backend.strip():
-            fields["backend"] = backend.strip()
+            b_val = backend.strip()
+            if pol is not None:
+                b_val = validate_policy_backend(pol, b_val)
+            fields["backend"] = b_val
         if category is not None:
             fields["category"] = category.strip() or None
         if fields:
