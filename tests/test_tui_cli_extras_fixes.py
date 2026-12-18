@@ -1,6 +1,7 @@
 """Regression tests for CLI, TUI, and Extras bug fixes."""
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import os
@@ -18,6 +19,8 @@ from opendl.core.model import Job, Queue, Status
 from opendl.extras import extract_archive, notify_webhook
 from opendl.extras.integrations import DomainAuth, ssh_tunnel_command
 from opendl.tui.app import _DUP_POLICIES, _TuiState, _handle_mouse_click, build_rich_renderable, handle_key
+
+_HAS_RICH = importlib.util.find_spec("rich") is not None
 
 
 class TestCliTuiExtrasBugFixes(unittest.TestCase):
@@ -94,6 +97,11 @@ class TestCliTuiExtrasBugFixes(unittest.TestCase):
         _handle_mouse_click(mgr, state, 2, 10, 5)
         self.assertIsNone(state.modal)
 
+    @unittest.skipUnless(_HAS_RICH, "rich not installed")
+    def test_tui_rich_markup_escape_in_toast_and_queue_name(self):
+        mgr = DownloadManager(download_dir=self.tmp, db_path=self.db)
+        self.addCleanup(mgr.store.close)
+        state = _TuiState()
         # Rich rendering with unescaped brackets in toast / queue name must NOT raise MarkupError!
         mgr.add_queue(Queue(name="q[/bold]name", concurrency=2))
         state.notify("error: [/cyan] unexpected [tag]")

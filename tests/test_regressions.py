@@ -5,6 +5,7 @@ import contextlib
 import datetime
 import hashlib
 import inspect
+import importlib.util
 import io
 import json
 import os
@@ -552,6 +553,7 @@ class TestTuiRegressions(unittest.TestCase):
         self.assertNotIn("\\n", out)
         self.assertIn("completed", out)
 
+    @unittest.skipUnless(importlib.util.find_spec("rich") is not None, "rich not installed")
     def test_rich_80_col_keeps_filename_visible(self):
         from rich.console import Console
         from opendl.tui import build_rich_renderable, handle_key, _TuiState

@@ -560,6 +560,8 @@ def render_modal_rich(
     width: int = 80,
     max_height: Optional[int] = None,
 ):
+    if not _HAS_RICH:
+        raise ImportError("rich is required for Rich TUI modal rendering; install opendl[tui]")
     if modal.kind == "menu_overlay":
         return _render_unified_menu(modal, theme=theme, accent2=accent2, width=width, max_height=max_height)
 

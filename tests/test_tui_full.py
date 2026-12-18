@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -28,6 +29,8 @@ from opendl.tui import (
 )
 from opendl.tui.modals import FormField, ModalState, handle_modal_key, render_modal_rich
 from tests.rangeserver import start_server
+
+_HAS_RICH = importlib.util.find_spec("rich") is not None
 
 
 def _type_str(mgr, state, text: str) -> None:
@@ -404,6 +407,7 @@ class TestTuiControlCenter(_TempMixin, unittest.TestCase):
         self.assertIsNone(mgr.get(j2.id))
         self.assertFalse(os.path.exists(fpath2))
 
+    @unittest.skipUnless(_HAS_RICH, "rich not installed")
     def test_multiselect_sort_filter_and_viewport_scroll(self):
         _, _, mgr = self._mk_mgr()
         for i in range(25):
@@ -544,6 +548,7 @@ class TestTuiControlCenter(_TempMixin, unittest.TestCase):
         handle_key(mgr, "\r", state)
         self.assertIsNone(state.web_server)
 
+    @unittest.skipUnless(_HAS_RICH, "rich not installed")
     def test_mouse_sgr_parsing_and_layout_widths(self):
         self.assertEqual(_parse_ansi_csi("<0;16;3M"), ("MOUSE", 0, 16, 3))
         self.assertEqual(_parse_ansi_csi("<65;10;10M"), ("MOUSE", 65, 10, 10))
@@ -589,6 +594,7 @@ class TestTuiControlCenter(_TempMixin, unittest.TestCase):
         handle_modal_key(m, "RIGHT")
         self.assertIsNotNone(render_modal_rich(m, width=80))
 
+    @unittest.skipUnless(_HAS_RICH, "rich not installed")
     def test_clickable_buttons_tabs_modals_and_settings(self):
         _, dl, mgr = self._mk_mgr()
         fpath = os.path.join(dl, "click_target.bin")
@@ -781,6 +787,7 @@ class TestTuiControlCenter(_TempMixin, unittest.TestCase):
         self.assertEqual(ev2, ("MOUSE", 64, 6, 7))
         self.assertEqual(ev3, "UP")
 
+    @unittest.skipUnless(_HAS_RICH, "rich not installed")
     def test_full_viewport_layout_and_inspector_click(self):
         _, dl, mgr = self._mk_mgr()
         fpath = os.path.join(dl, "big_release.iso")
@@ -871,6 +878,7 @@ class TestTuiControlCenter(_TempMixin, unittest.TestCase):
             else:
                 os.environ["OPENDL_HOME"] = old_env
 
+    @unittest.skipUnless(_HAS_RICH, "rich not installed")
     def test_tui_folder_picker_presets_browse_and_save(self):
         td, dl, mgr = self._mk_mgr()
         sub = os.path.join(dl, "sub_games")
@@ -944,6 +952,7 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         self.addCleanup(_close_mgr, mgr)
         return td, dl, mgr
 
+    @unittest.skipUnless(_HAS_RICH, "rich not installed")
     def test_command_palette_open_filter_and_run(self):
         from opendl.tui.modals import menu_matches
         _, _, mgr = self._mk_mgr()
@@ -971,6 +980,7 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         handle_key(mgr, "\x1b", state)  # closes overlay
         self.assertIsNone(state.modal)
 
+    @unittest.skipUnless(_HAS_RICH, "rich not installed")
     def test_inspector_tabs_and_segments(self):
         _, dl, mgr = self._mk_mgr()
         j = mgr.add("https://example.com/seg.bin")
@@ -1001,6 +1011,7 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         self.assertIsNone(state.visual_anchor)
         self.assertEqual(len(state.marked), 3)  # selection is kept after leaving visual mode
 
+    @unittest.skipUnless(_HAS_RICH, "rich not installed")
     def test_footer_overflow_and_mode_line(self):
         _, _, mgr = self._mk_mgr()
         state = _TuiState()
@@ -1017,6 +1028,7 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         txt2 = _render_text(build_rich_renderable(mgr, state, term_width=80, term_height=24), width=80, height=24)
         self.assertIn("VISUAL", txt2)
 
+    @unittest.skipUnless(_HAS_RICH, "rich not installed")
     def test_right_click_row_opens_job_menu(self):
         _, _, mgr = self._mk_mgr()
         mgr.add("https://example.com/ctx_a.bin")
@@ -1047,6 +1059,7 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         self.assertIsNone(state.modal)
         self.assertEqual(len(mgr.list()), 1)
 
+    @unittest.skipUnless(_HAS_RICH, "rich not installed")
     def test_speed_sparkline_samples(self):
         from opendl.tui.app import _sparkline
         self.assertEqual(_sparkline([]), "")
@@ -1059,6 +1072,7 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         build_rich_renderable(mgr, state, term_width=120, term_height=30)
         self.assertEqual(len(state.speed_samples), 1)  # throttled to >= 0.4s apart
 
+    @unittest.skipUnless(_HAS_RICH, "rich not installed")
     def test_inspector_panel_collapses_and_click_reopens(self):
         _, _, mgr = self._mk_mgr()
         mgr.add("https://example.com/toggle_a.bin")
@@ -1088,6 +1102,7 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         self.assertTrue(state.inspector_open)
         self.assertEqual(state.focus, "list")
 
+    @unittest.skipUnless(_HAS_RICH, "rich not installed")
     def test_single_line_header_and_inspector_focus(self):
         _, _, mgr = self._mk_mgr()
         mgr.add("https://example.com/focus.bin")
@@ -1139,6 +1154,7 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         self.assertTrue(s2.filters_collapsed)
         self.assertTrue(s2.inspector_open)
 
+    @unittest.skipUnless(_HAS_RICH, "rich not installed")
     def test_downloads_filter_bar_collapses(self):
         _, _, mgr = self._mk_mgr()
         state = _TuiState()
@@ -1154,6 +1170,7 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         handle_key(mgr, ("MOUSE", 0, (hit[1] + hit[2]) // 2, hit[0]), state)
         self.assertFalse(state.filters_collapsed)
 
+    @unittest.skipUnless(_HAS_RICH, "rich not installed")
     def test_sparkline_hidden_when_idle(self):
         from opendl.tui.app import _sparkline
         self.assertEqual(_sparkline([0, 0, 0]), "▁▁▁")
@@ -1165,6 +1182,7 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         txt = _render_text(build_rich_renderable(mgr, state, term_width=120, term_height=30), width=120, height=30)
         self.assertNotIn("▁▁▁", txt)  # no flat cyan line when nothing is downloading
 
+    @unittest.skipUnless(_HAS_RICH, "rich not installed")
     def test_table_options_menu_toggles_columns(self):
         _, _, mgr = self._mk_mgr()
         state = _TuiState()
@@ -1185,6 +1203,7 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
             out = _render_text(build_rich_renderable(mgr, state, term_width=w, term_height=h), width=w, height=h)
             self.assertIn("Downloads", out)
 
+    @unittest.skipUnless(_HAS_RICH, "rich not installed")
     def test_missing_file_detection_redownload_and_status_aware_inspector(self):
         td, dl, mgr = self._mk_mgr()
         srv_root = os.path.join(td, "srv")
@@ -1230,6 +1249,7 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         self.assertFalse(restored.file_missing)
         self.assertTrue(os.path.exists(restored.dest))
 
+    @unittest.skipUnless(_HAS_RICH, "rich not installed")
     def test_responsive_columns_filename_extension_and_search_by_id(self):
         _, _, mgr = self._mk_mgr()
         j = mgr.add("https://cdn.example.com/courses/part_41_using_the_push_pull_tool_long_name.mp4")
@@ -1247,6 +1267,7 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         from opendl.tui.app import _filtered_jobs
         self.assertEqual(len(_filtered_jobs(mgr, state)), 1)
 
+    @unittest.skipUnless(_HAS_RICH, "rich not installed")
     def test_status_aware_inspector_hides_meaningless_rows(self):
         _, dl, mgr = self._mk_mgr()
         fpath = os.path.join(dl, "done.zip")
@@ -1348,6 +1369,7 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         self.assertTrue(mgr.wait([j1.id], timeout=15))
         self.assertEqual(mgr.get(j1.id).status, Status.COMPLETED)
 
+    @unittest.skipUnless(_HAS_RICH, "rich not installed")
     def test_tui_priority_shortcuts_and_badges(self):
         _, _, mgr = self._mk_mgr()
         j = mgr.add("https://example.com/prio_file.zip")
