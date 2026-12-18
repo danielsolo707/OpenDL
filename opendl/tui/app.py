@@ -16,6 +16,7 @@ import time
 from typing import Optional
 
 from ..core import default_state_dir
+from ..core.errors import DownloadError
 from ..core.model import (
     PRIORITY_HIGH,
     PRIORITY_LOW,
@@ -78,7 +79,7 @@ except Exception:  # noqa
 
 _BACKENDS = ["auto", "http", "aria2", "ytdlp", "qbittorrent"]
 _PROXY_MODES = ["system", "direct", "custom"]
-_DUP_POLICIES = ["smart", "resume", "skip", "rename", "overwrite"]
+_DUP_POLICIES = ["smart", "resume", "skip", "rename", "overwrite", "error"]
 _CSUM_TYPES = ["sha256", "sha1", "md5", "sha512"]
 _SORTS = ("created_desc", "created_asc", "priority", "progress", "speed", "size", "status", "name")
 
@@ -183,7 +184,7 @@ def _save_tui_prefs(state: _TuiState, path: Optional[str] = None) -> None:
     data = {k: getattr(state, k) for k in _TUI_PREF_FIELDS}
     data["columns"] = sorted(state.columns)
     p = path or _tui_prefs_path()
-    tmp = p + ".tmp"
+    tmp = f"{p}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
         with open(tmp, "w", encoding="utf-8") as f:
@@ -211,7 +212,7 @@ def _sorted_jobs(jobs: list, sort_by: str) -> list:
         return sorted(jobs, key=lambda j: j.status.value)
     if sort_by == "name":
         return sorted(jobs, key=lambda j: (j.filename or j.url or "").lower())
-    return sorted(jobs, key=lambda j: -(getattr(j, "created", 0) or 0))
+    return [j for _, j in sorted(enumerate(jobs), key=lambda p: (-(getattr(p[1], "created", 0) or 0), -p[0]))]
 
 
 def _filtered_jobs(mgr, state: Optional[_TuiState] = None) -> list:
@@ -755,7 +756,7 @@ def _start_stop_local_web(mgr, state: _TuiState) -> None:
             write_daemon_info(mgr, "127.0.0.1", port, "http")
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         state.web_server = httpd
-        state.web_url = f"http://127.0.0.1:{port}/?token={tok}"
+        state.web_url = f"http://127.0.0.1:{port}/"
         state.notify(f"Web Dashboard running: http://127.0.0.1:{port}/ (token in opendl.token)", ttl=8.0)
     except Exception as e:
         state.notify(f"Could not start Web Dashboard: {e}")
@@ -1233,13 +1234,14 @@ def _handle_mouse_click(mgr, state: Optional[_TuiState], btn: int, col: int, row
         if state.modal is not None and state.modal.kind == "menu_overlay":
             return handle_key(mgr, "UP" if btn == 64 else "DOWN", state)
         return handle_key(mgr, "UP" if btn == 64 else "DOWN", state)
-    if btn == 2:  # right click -> row context menu
-        hit_rc = _find_hitbox(state, col, row)
-        if hit_rc is not None and hit_rc[0] == "row":
-            state.selected_idx = hit_rc[1]
-            jobs = _filtered_jobs(mgr, state)
-            if 0 <= hit_rc[1] < len(jobs):
-                state.modal = _open_job_menu(jobs[hit_rc[1]])
+    if btn == 2:  # right click -> row context menu (Downloads view only)
+        if state.view == "downloads":
+            hit_rc = _find_hitbox(state, col, row)
+            if hit_rc is not None and hit_rc[0] == "row":
+                state.selected_idx = hit_rc[1]
+                jobs = _filtered_jobs(mgr, state)
+                if 0 <= hit_rc[1] < len(jobs):
+                    state.modal = _open_job_menu(jobs[hit_rc[1]])
         return True
     if btn != 0:
         return True
@@ -1261,7 +1263,7 @@ def _handle_mouse_click(mgr, state: Optional[_TuiState], btn: int, col: int, row
             state.modal = None
             try:
                 _execute_command(mgr, state, cmd, data)
-            except (ValueError, OSError) as e:
+            except (ValueError, OSError, RuntimeError, DownloadError) as e:
                 state.notify(f"error: {e}")
         elif kind == "modal_menu":
             idx = hit[1]
@@ -1557,12 +1559,16 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
             state.view = _VIEWS[(idx + 1) % len(_VIEWS)]
             state.selected_idx = 0
             state.scroll_offset = 0
+            state.focus = "list"
+            state.visual_anchor = None
             return True
         if key in ("BACKTAB", "["):
             idx = _VIEWS.index(state.view)
             state.view = _VIEWS[(idx - 1) % len(_VIEWS)]
             state.selected_idx = 0
             state.scroll_offset = 0
+            state.focus = "list"
+            state.visual_anchor = None
             return True
         if k == "s":
             if state.view == "queues":
@@ -1577,6 +1583,8 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
                         priority=int(qd.get("priority", 0)),
                         speed_limit=int(qd.get("speed_limit", 0)),
                         default_dir=qd.get("default_dir"),
+                        on_success=qd.get("on_success"),
+                        on_stop=qd.get("on_stop"),
                     ))
                     state.notify(f"queue '{qd['name']}' concurrency = {nxt_c}")
                 return True
@@ -1735,9 +1743,12 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
                 return True
             if key == "V":
                 if state.visual_anchor is None:
-                    state.visual_anchor = state.selected_idx
                     if jobs:
+                        state.selected_idx = max(0, min(state.selected_idx, len(jobs) - 1))
+                        state.visual_anchor = state.selected_idx
                         state.marked.add(jobs[state.selected_idx].id)
+                    else:
+                        state.visual_anchor = 0
                     state.notify("VISUAL: ↑/↓ extends selection · Esc ends")
                 else:
                     state.visual_anchor = None
@@ -1967,15 +1978,19 @@ def _win_read_event():
             row = max(1, int(me.dwMousePosition.Y) - off_y + 1)
             flags = int(me.dwEventFlags)
             btns = int(me.dwButtonState)
-            if flags == 0x0004:  # MOUSE_WHEELED
+            if flags & 0x0004:  # MOUSE_WHEELED
                 delta = ctypes.c_short((btns >> 16) & 0xFFFF).value
                 return ("MOUSE", 64 if delta > 0 else 65, col, row)
             if flags in (0, 2):  # click / double-click / release
                 pressed_left = bool(btns & 0x0001)
+                pressed_right = bool(btns & 0x0002)
                 was_left = bool(_WIN_MOUSE_PREV_BTN & 0x0001)
+                was_right = bool(_WIN_MOUSE_PREV_BTN & 0x0002)
                 _WIN_MOUSE_PREV_BTN = btns
                 if pressed_left and (flags == 2 or not was_left):
                     return ("MOUSE", 0, col, row)
+                if pressed_right and not was_right:
+                    return ("MOUSE", 2, col, row)
             continue
         if etype == 0x0004:  # WINDOW_BUFFER_SIZE_EVENT
             return "RESIZE"

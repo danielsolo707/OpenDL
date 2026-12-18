@@ -692,5 +692,6 @@ def render_modal_rich(
         parts.append(pill("  Esc Close  ", ("modal_cancel", True), style=f"bold #0d1117 on {accent2}"))
         body.append(Text.assemble(*parts))
 
+    from rich.markup import escape as _esc_markup
     pad = (1, 2) if (max_height is None or max_height >= 22) else (0, 1)
-    return Panel(Group(*body), title=f"[bold {theme}] {modal.title} [/]", border_style=accent2, box=box.ROUNDED, padding=pad)
+    return Panel(Group(*body), title=f"[bold {theme}] {_esc_markup(str(modal.title))} [/]", border_style=accent2, box=box.ROUNDED, padding=pad)

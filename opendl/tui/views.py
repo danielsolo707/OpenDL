@@ -616,7 +616,8 @@ def _build_inspector_panel(mgr, state, theme: str, accent2: str, width: int, fil
             _ui_btn("Pause/Res [Space]", ("key", " "), variant="link", accent=accent2), (" · ", "grey35"),
             _ui_btn("Delete [d]", ("key", "d"), variant="danger", accent=accent2),
         )
-        return Panel(Group(kv, Text(""), acts), title=f"[{t_style}]Queue · {qn}[/]", border_style=b_style, box=box.ROUNDED, padding=(1, 1))
+        from rich.markup import escape as _esc_markup
+        return Panel(Group(kv, Text(""), acts), title=f"[{t_style}]Queue · {_esc_markup(str(qn))}[/]", border_style=b_style, box=box.ROUNDED, padding=(1, 1))
 
     if state.view == "schedules":
         ss = mgr.list_schedules() if hasattr(mgr, "list_schedules") else []
@@ -909,7 +910,7 @@ def build_rich_renderable(
         stbl.add_column("Setting", width=26, style="bold")
         stbl.add_column("Value", ratio=1)
         stbl.add_column("Controls", width=15, justify="right", no_wrap=True)
-        for idx, r in enumerate(srows):
+        for idx, r in enumerate(srows[state.scroll_offset:state.scroll_offset + visible_rows], start=state.scroll_offset):
             sel = idx == state.selected_idx
             hit_r = ("row", idx)
             if r["kind"] in ("num", "cycle"):
@@ -1115,7 +1116,8 @@ def build_rich_renderable(
         sections.append(Layout(middle_renderable, name="workspace", ratio=1))
 
     if not hide_deck:
-        deck_title = f"[bold {accent2}]▸ {state.toast}[/]" if (state.toast and time.time() < state.toast_until) else None
+        from rich.markup import escape as _esc_markup
+        deck_title = f"[bold {accent2}]▸ {_esc_markup(str(state.toast))}[/]" if (state.toast and time.time() < state.toast_until) else None
         deck_panel = Panel(footer_bar, title=deck_title, border_style="grey35", box=box.ROUNDED, padding=(0, 1))
         sections.append(Layout(deck_panel, name="footer", size=deck_size))
 

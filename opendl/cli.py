@@ -14,7 +14,7 @@ from . import __version__
 from .core import DownloadManager, aria2c_available, default_db_path, default_state_dir, ytdlp_available
 from .core.model import Queue, Schedule, Status
 from .core.metrics import render_job_metrics
-from .core.net import format_bytes, format_eta, parse_bytes
+from .core.net import format_bytes, format_eta, parse_bytes, redact_url
 
 OUTPUT_SCHEMA_VERSION = 1
 BACKENDS = ["auto", "http", "native", "aria2", "ytdlp", "yt-dlp", "qbittorrent", "qb"]
@@ -107,7 +107,7 @@ def _download_opts(args):
 
 def _read_batch(path: str) -> list:
     urls = []
-    with open(path, encoding="utf-8") as f:
+    with open(path, encoding="utf-8-sig") as f:
         for line in f:
             line = line.strip()
             if line and not line.startswith("#"):
@@ -165,6 +165,12 @@ def _print_ls(jobs: list) -> None:
 
 def _tty_progress(stop_ev: threading.Event, mgr: DownloadManager, url_label: str):
     """Lightweight single-line progress indicator for `opendl fetch` in interactive TTYs."""
+    enc = getattr(sys.stderr, "encoding", None) or "utf-8"
+    try:
+        "↓".encode(enc)
+        arrow = "↓"
+    except Exception:
+        arrow = "v"
     while not stop_ev.is_set():
         try:
             active = [j for j in mgr.list() if j.status == Status.ACTIVE]
@@ -173,7 +179,7 @@ def _tty_progress(stop_ev: threading.Event, mgr: DownloadManager, url_label: str
                 pct = f"{j.progress:5.1f}%" if j.total else "..."
                 spd = f"{format_bytes(j.speed)}/s" if j.speed else "-"
                 eta = format_eta((j.total - j.downloaded) / j.speed) if (j.total and j.speed > 0) else "-"
-                line = f"\r  ↓ {j.filename or url_label}  {pct}  {format_bytes(j.downloaded)}/{format_bytes(j.total) if j.total else '?'}  {spd}  ETA {eta}   "
+                line = f"\r  {arrow} {j.filename or url_label}  {pct}  {format_bytes(j.downloaded)}/{format_bytes(j.total) if j.total else '?'}  {spd}  ETA {eta}   "
                 sys.stderr.write(line[:110])
                 sys.stderr.flush()
         except Exception:
@@ -325,11 +331,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     q = sub.add_parser("queue")
     add_mgr_overrides(q)
+    common(q)
     qsub = q.add_subparsers(dest="qaction")
     qa = qsub.add_parser("add")
     qa.add_argument("name")
     qa.add_argument("--concurrency", type=int, default=4)
-    qa.add_argument("--speed-limit", type=int, default=0)
+    qa.add_argument("--speed-limit", default="0", help="bytes/sec or human value like 500K, 2M, 0")
     add_mgr_overrides(qa)
     common(qa)
     qls = qsub.add_parser("ls")
@@ -446,7 +453,11 @@ def main(argv: Optional[list] = None) -> int:
         if live:
             run_tui(RemoteMgr(live["url"], token=live.get("token")))
             return 0
-        mgr = _mgr(args)
+        try:
+            mgr = _mgr(args)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
         mgr.start(allow_passive=True)
         try:
             run_tui(mgr)
@@ -458,7 +469,13 @@ def main(argv: Optional[list] = None) -> int:
     cmd = args.command
     if cmd == "mcp":
         from .mcp.server import main as mcp_main
-        return mcp_main(args.rest)
+        forwarded = list(args.rest)
+        if getattr(args, "db", None) and "--db" not in forwarded:
+            forwarded = ["--db", args.db] + forwarded
+        explicit_dir = _explicit_dir(args)
+        if explicit_dir and "--root" not in forwarded:
+            forwarded = ["--root", explicit_dir] + forwarded
+        return mcp_main(forwarded)
 
     # Utility commands that do NOT need to touch/create opendl.db.
     if cmd == "token":
@@ -522,7 +539,7 @@ def main(argv: Optional[list] = None) -> int:
             if os.path.exists(tok_path):
                 with open(tok_path, encoding="utf-8") as f:
                     tok = f.read().strip() or None
-        if args.port is None and live and live.get("url"):
+        if live and live.get("url") and (args.port is None or live.get("port") == args.port):
             target_url = live["url"]
         else:
             scheme = "https" if args.cert else "http"
@@ -536,7 +553,11 @@ def main(argv: Optional[list] = None) -> int:
             print(f"could not stop daemon: {e}", file=sys.stderr)
             return 1
 
-    mgr = _mgr(args)
+    try:
+        mgr = _mgr(args)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     try:
         if cmd in ("add", "get"):
             batch_urls = []
@@ -572,12 +593,15 @@ def main(argv: Optional[list] = None) -> int:
             checksum, checksum_type, retries = _download_opts(args)
             if getattr(args, "sequential", False):
                 mgr.set_max_concurrent(1)
+            raw_lim = getattr(args, "max_download_limit", None)
+            explicit_job_limit = parse_bytes(raw_lim) if raw_lim is not None else 0
+            explicit_dest_dir = _explicit_dir(args)
             for i, u in enumerate(ordered, 1):
                 job = mgr.add(
                     u, queue=args.queue, priority=args.priority, checksum=checksum,
                     checksum_type=checksum_type, retries=retries, category=args.category,
-                    dest_dir=getattr(args, "output", None), connections=mgr.default_connections,
-                    speed_limit=mgr.speed_limit, backend=mgr.backend,
+                    dest_dir=explicit_dest_dir, connections=mgr.default_connections,
+                    speed_limit=explicit_job_limit, backend=mgr.backend,
                     meta=meta or None,
                     on_duplicate=getattr(args, "on_duplicate", None) or "policy",
                 )
@@ -599,8 +623,10 @@ def main(argv: Optional[list] = None) -> int:
                     ok_wait = RemoteMgr(live["url"], token=live.get("token")).wait(added_ids)
                 else:
                     mgr.start(allow_passive=True)
-                    ok_wait = mgr.wait(added_ids)
-                    mgr.stop()
+                    try:
+                        ok_wait = mgr.wait(added_ids)
+                    finally:
+                        mgr.stop()
             if args.json or args.output_version == 1:
                 _json(items, version1=args.output_version == 1)
             return 0 if ok_wait else 1
@@ -637,8 +663,10 @@ def main(argv: Optional[list] = None) -> int:
                 ok = RemoteMgr(live["url"], token=live.get("token")).wait(args.ids or None)
             else:
                 mgr.start(allow_passive=True)
-                ok = mgr.wait(args.ids or None)
-                mgr.stop()
+                try:
+                    ok = mgr.wait(args.ids or None)
+                finally:
+                    mgr.stop()
             if args.json or args.output_version == 1:
                 _json({"ok": ok}, version1=args.output_version == 1)
             return 0 if ok else 1
@@ -653,13 +681,28 @@ def main(argv: Optional[list] = None) -> int:
             return 0
 
         if cmd == "limit":
-            ok = mgr.set_limit(args.id, parse_bytes(args.bytes_per_sec))
-            print("ok" if ok else "not found")
+            try:
+                bps = parse_bytes(args.bytes_per_sec)
+            except ValueError as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 2
+            ok = mgr.set_limit(args.id, bps)
+            if args.json or args.output_version == 1:
+                _json({"ok": ok, "id": args.id, "speed_limit": bps}, version1=args.output_version == 1)
+            else:
+                print("ok" if ok else "not found")
             return 0 if ok else 1
 
         if cmd == "refresh":
-            ok = mgr.refresh(args.id, args.url)
-            print("ok" if ok else "not found")
+            try:
+                ok = mgr.refresh(args.id, args.url)
+            except ValueError as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 2
+            if args.json or args.output_version == 1:
+                _json({"ok": ok, "id": args.id}, version1=args.output_version == 1)
+            else:
+                print("ok" if ok else "not found")
             return 0 if ok else 1
 
         if cmd == "fetch":
@@ -683,6 +726,9 @@ def main(argv: Optional[list] = None) -> int:
             checksum, checksum_type, retries = _download_opts(args)
             meta = _collect_meta(args)
             show_prog = sys.stderr.isatty() and not (args.json or args.output_version == 1)
+            raw_lim = getattr(args, "max_download_limit", None)
+            explicit_job_limit = parse_bytes(raw_lim) if raw_lim is not None else 0
+            explicit_dest_dir = _explicit_dir(args)
             for u in ordered:
                 stop_ev = threading.Event()
                 prog_t = None
@@ -692,12 +738,12 @@ def main(argv: Optional[list] = None) -> int:
                 try:
                     dest = mgr.fetch(
                         u,
-                        dest_dir=getattr(args, "output", None),
+                        dest_dir=explicit_dest_dir,
                         checksum=checksum,
                         checksum_type=checksum_type,
                         retries=retries,
                         connections=mgr.default_connections,
-                        speed_limit=mgr.speed_limit,
+                        speed_limit=explicit_job_limit,
                         backend=mgr.backend,
                         category=args.category,
                         meta=meta or None,
@@ -793,7 +839,12 @@ def main(argv: Optional[list] = None) -> int:
 
         if cmd == "queue":
             if args.qaction == "add":
-                q = mgr.add_queue(Queue(name=args.name, concurrency=args.concurrency, speed_limit=args.speed_limit))
+                try:
+                    q_limit = parse_bytes(args.speed_limit)
+                except ValueError as e:
+                    print(f"error: {e}", file=sys.stderr)
+                    return 2
+                q = mgr.add_queue(Queue(name=args.name, concurrency=args.concurrency, speed_limit=q_limit))
                 if args.json or args.output_version == 1:
                     _json({"ok": True, "queue": q.__dict__}, version1=args.output_version == 1)
                 else:
@@ -869,7 +920,7 @@ def main(argv: Optional[list] = None) -> int:
                 "download_dir": mgr.download_dir, "db": mgr.db_path, "max_concurrent": mgr.max_concurrent,
                 "default_connections": mgr.default_connections, "backend": mgr.backend, "speed_limit": mgr.speed_limit,
                 "auto_categorize": mgr.auto_categorize, "proxy_mode": getattr(mgr, "proxy_mode", "system"),
-                "proxy_url": getattr(mgr, "proxy_url", ""),
+                "proxy_url": redact_url(getattr(mgr, "proxy_url", "") or ""),
                 "duplicate_policy": getattr(mgr, "duplicate_policy", "smart"),
                 "aria2c_available": aria2c_available(),
                 "ytdlp_available": ytdlp_available(), "version": __version__, "output_schema": OUTPUT_SCHEMA_VERSION,

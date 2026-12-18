@@ -150,20 +150,26 @@ def find_companion_manifests(file_path: str) -> list:
 # ---------------- archive extraction / post-processing ----------------
 
 def extract_archive(archive: str, dest: Optional[str] = None) -> str:
-    """Safely extract zip/tar.* (no path traversal). Returns dest dir."""
-    dest = os.path.abspath(dest or os.path.dirname(os.path.abspath(archive)) or ".")
+    """Safely extract zip/tar.* (no path traversal or symlink escape). Returns dest dir."""
+    import stat as _stat
+    dest = os.path.realpath(os.path.abspath(dest or os.path.dirname(os.path.abspath(archive)) or "."))
     os.makedirs(dest, exist_ok=True)
+    dest_cmp = os.path.normcase(dest)
     low = archive.lower()
 
     def _safe(member_name: str) -> bool:
-        target = os.path.abspath(os.path.join(dest, member_name))
-        return target == dest or target.startswith(dest + os.sep)
+        target = os.path.realpath(os.path.abspath(os.path.join(dest, member_name)))
+        t_cmp = os.path.normcase(target)
+        return t_cmp == dest_cmp or t_cmp.startswith(dest_cmp + os.sep)
 
     if low.endswith(".zip"):
         with zipfile.ZipFile(archive) as z:
-            for n in z.namelist():
-                if not _safe(n):
-                    raise ValueError(f"unsafe member in archive: {n}")
+            for info in z.infolist():
+                if not _safe(info.filename):
+                    raise ValueError(f"unsafe member in archive: {info.filename}")
+                mode = (info.external_attr >> 16) & 0o170000
+                if mode == _stat.S_IFLNK:
+                    raise ValueError(f"symlinks are not allowed in archives: {info.filename}")
             z.extractall(dest)
     elif low.endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")):
         with tarfile.open(archive) as t:
@@ -217,6 +223,9 @@ def post_process(path: str, *, extract: bool = False, move_to: Optional[str] = N
 
 def notify_webhook(url: str, payload: dict, timeout: int = 10) -> bool:
     try:
+        from urllib.parse import urlparse as _urlparse
+        if _urlparse(str(url or "").strip()).scheme.lower() not in ("http", "https"):
+            return False
         data = json.dumps(payload).encode()
         req = Request(url, data=data, headers={"Content-Type": "application/json"})
         with urlopen_safe(req, timeout=timeout) as r:
@@ -465,23 +474,31 @@ class DomainRateLimiter:
     """Per-domain + global token-bucket rate limiting."""
 
     def __init__(self, default: int = 0, per_domain: Optional[dict] = None):
+        import threading
         from ..core.ratelimit import RateLimiter
         self.default = max(0, int(default))
         self.rates: dict = {k.lower(): max(0, int(v)) for k, v in (per_domain or {}).items()}
         self.limiters: dict = {}
+        self._lock = threading.Lock()
         self._RateLimiter = RateLimiter
 
     def set(self, domain: str, rate: int):
         d = domain.lower()
-        self.rates[d] = max(0, int(rate))
-        if d in self.limiters:
-            self.limiters[d].set_rate(rate)
+        r = max(0, int(rate))
+        with self._lock:
+            self.rates[d] = r
+            lim = self.limiters.get(d)
+        if lim is not None:
+            lim.set_rate(r)
 
     def _limiter_for(self, host: str):
         host = host.lower()
-        if host not in self.limiters:
-            self.limiters[host] = self._RateLimiter(self.rates.get(host, self.default))
-        return self.limiters[host]
+        with self._lock:
+            lim = self.limiters.get(host)
+            if lim is None:
+                lim = self._RateLimiter(self.rates.get(host, self.default))
+                self.limiters[host] = lim
+            return lim
 
     def acquire(self, url: str, n: int, *, stop_event=None, pause_event=None) -> bool:
         host = urlparse(url).hostname or ""

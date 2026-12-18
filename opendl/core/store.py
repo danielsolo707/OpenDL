@@ -287,7 +287,7 @@ class Store:
         if not key:
             return []
         with self.lock:
-            rows = self.db.execute("SELECT * FROM jobs ORDER BY created DESC").fetchall()
+            rows = self.db.execute("SELECT * FROM jobs ORDER BY created DESC, rowid DESC").fetchall()
         out = []
         for r in rows:
             if r["url"] == url or normalize_url_key(r["url"]) == key:
@@ -305,7 +305,7 @@ class Store:
             args.append(queue)
         if conds:
             q += " WHERE " + " AND ".join(conds)
-        q += " ORDER BY priority DESC, created ASC"
+        q += " ORDER BY priority DESC, created ASC, rowid ASC"
         with self.lock:
             rows = self.db.execute(q, args).fetchall()
         return [self._job_from_row(r) for r in rows]

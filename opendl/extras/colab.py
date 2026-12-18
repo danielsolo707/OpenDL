@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 
 from ..core import DownloadManager
 
@@ -16,7 +17,7 @@ def in_colab() -> bool:
 
 
 def ensure_package(package_dir: str = ".") -> None:
-    subprocess.run(["pip", "install", "-q", "-e", package_dir], check=False)
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-e", package_dir], check=False)
 
 
 def make_manager(download_dir: str = "/content/opendl-downloads", **kw) -> DownloadManager:

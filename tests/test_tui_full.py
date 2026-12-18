@@ -527,9 +527,17 @@ class TestTuiControlCenter(_TempMixin, unittest.TestCase):
         handle_key(mgr, "\r", state)
         self.assertIsNotNone(state.web_server)
         self.addCleanup(lambda: state.web_server and (state.web_server.shutdown(), state.web_server.server_close()))
-        tok = state.web_url.split("token=")[-1]
+        self.assertNotIn("token=", state.web_url)
+        from opendl.web.daemon import read_token
+        import urllib.request
+        tok = read_token(mgr)
+        self.assertTrue(tok)
         base_port = state.web_server.server_address[1]
-        with urlopen_safe(f"http://127.0.0.1:{base_port}/api/status?token={tok}", timeout=3) as resp:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{base_port}/api/status",
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        with urlopen_safe(req, timeout=3) as resp:
             stats = json.loads(resp.read().decode("utf-8"))
         self.assertTrue(stats.get("ok"))
         self.assertIn("total", stats.get("data", {}))

@@ -64,7 +64,7 @@ class DomainAuth:
             u, p = self.basic[d]
             h["Authorization"] = "Basic " + base64.b64encode(f"{u}:{p}".encode()).decode()
         # Only use ~/.netrc credentials over HTTPS to prevent cleartext credential leaks.
-        if self.netrc and scheme == "https" and "Authorization" not in h:
+        if self.netrc and scheme == "https" and not any(k.lower() == "authorization" for k in h):
             try:
                 import netrc
                 auth = netrc.netrc().authenticators(d)
@@ -85,8 +85,11 @@ class DomainAuth:
     def proxy_env(self) -> dict:
         env = {}
         for scheme, proxy in self.proxy.items():
-            env[f"{scheme.upper()}_PROXY"] = proxy
-            env[f"{scheme}_proxy"] = proxy
+            s = (scheme or "").strip().lower()
+            if s not in ("http", "https", "all"):
+                continue
+            env[f"{s.upper()}_PROXY"] = proxy
+            env[f"{s}_proxy"] = proxy
         if self.no_proxy:
             env["NO_PROXY"] = ",".join(self.no_proxy)
             env["no_proxy"] = ",".join(self.no_proxy)
@@ -114,10 +117,12 @@ class Quota:
     """Total byte quota. `allow(n)` -> bool; `add(n)` records."""
 
     def __init__(self, total_bytes: int = 0, period_seconds: int = 0):
+        import threading
         self.total = max(0, int(total_bytes))
         self.period = max(0, int(period_seconds))
         self.used = 0
         self.window_start = time.time()
+        self._lock = threading.Lock()
 
     def _maybe_reset(self):
         if self.period and time.time() - self.window_start >= self.period:
@@ -125,16 +130,19 @@ class Quota:
             self.window_start = time.time()
 
     def remaining(self) -> int:
-        self._maybe_reset()
-        return self.total - self.used if self.total else 1 << 62
+        with self._lock:
+            self._maybe_reset()
+            return self.total - self.used if self.total else 1 << 62
 
     def allow(self, n: int) -> bool:
-        self._maybe_reset()
-        return self.total == 0 or self.used + n <= self.total
+        with self._lock:
+            self._maybe_reset()
+            return self.total == 0 or self.used + n <= self.total
 
     def add(self, n: int):
-        self._maybe_reset()
-        self.used += max(0, int(n))
+        with self._lock:
+            self._maybe_reset()
+            self.used += max(0, int(n))
 
 
 def aria2_torrent_args(*, seed_time: Optional[int] = None, seed_ratio: Optional[float] = None,
@@ -276,6 +284,13 @@ def write_service(name: str = "opendl", root: str = "Downloads", port: int = 800
 def ssh_tunnel_command(local_port: int, remote_host: str, remote_port: int = 8000, ssh_user: Optional[str] = None,
                        ssh_port: int = 22, key: Optional[str] = None) -> str:
     """Build an SSH tunnel command (`ssh -L`). Not executed."""
+    for lbl, val in (("remote_host", remote_host), ("ssh_user", ssh_user), ("key", key)):
+        if val is not None and any(ch in str(val) for ch in ("\r", "\n", "\x00")):
+            raise ValueError(f"invalid control character in {lbl}")
+    if not remote_host or remote_host.strip().startswith("-"):
+        raise ValueError(f"invalid ssh remote_host: {remote_host!r}")
+    if ssh_user and ssh_user.strip().startswith("-"):
+        raise ValueError(f"invalid ssh_user: {ssh_user!r}")
     user_at = f"{ssh_user}@" if ssh_user else ""
     if ":" in remote_host and not remote_host.startswith("["):
         remote_host = f"[{remote_host}]"
