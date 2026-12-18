@@ -287,3 +287,56 @@ def detect_protocol(url: str) -> str:
     if len(scheme) == 1 and len(url) >= 2 and url[1] == ":":  # Windows drive letter
         return "file"
     return scheme or "http"
+
+
+def _registrable_site(host: str) -> str:
+    h = (host or "").strip().lower().rstrip(".")
+    if not h or h == "localhost":
+        return h
+    # IP literals compare by exact host
+    if all(c.isdigit() or c == "." for c in h) or ":" in h:
+        return h
+    parts = [p for p in h.split(".") if p]
+    if len(parts) <= 2:
+        return h
+    # Handle common two-level public suffixes cleanly (co.uk, com.au, org.uk, etc.)
+    if len(parts[-1]) == 2 and parts[-2] in ("co", "com", "org", "net", "gov", "edu", "ac") and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+def build_browser_headers(
+    url: str,
+    *,
+    referer: Optional[str] = None,
+    existing: Optional[dict] = None,
+) -> dict:
+    """Derive browser-fidelity Sec-Fetch-* headers without overwriting caller headers."""
+    out = dict(existing or {})
+    low = {k.lower(): k for k in out}
+    eff_ref = referer or (out.get(low["referer"]) if "referer" in low else None)
+    if eff_ref and "referer" not in low:
+        out["Referer"] = str(eff_ref)
+        low["referer"] = "Referer"
+
+    if "sec-fetch-site" not in low:
+        if not eff_ref:
+            site = "none"
+        else:
+            u_orig = _origin_of(url)
+            r_orig = _origin_of(str(eff_ref))
+            if u_orig == r_orig:
+                site = "same-origin"
+            elif u_orig[0] == r_orig[0] and _registrable_site(u_orig[1]) == _registrable_site(r_orig[1]):
+                site = "same-site"
+            else:
+                site = "cross-site"
+        out["Sec-Fetch-Site"] = site
+    if "sec-fetch-mode" not in low:
+        out["Sec-Fetch-Mode"] = "navigate"
+    if "sec-fetch-dest" not in low:
+        out["Sec-Fetch-Dest"] = "document"
+    if "sec-fetch-user" not in low:
+        out["Sec-Fetch-User"] = "?1"
+    return out
+

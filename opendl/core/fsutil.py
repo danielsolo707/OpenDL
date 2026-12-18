@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -427,4 +428,41 @@ class AsyncFileWriter:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close(raise_on_error=(exc_type is None))
+
+
+def check_disk_space_and_writable(
+    dest_dir: str,
+    *,
+    required_bytes: int = 0,
+) -> tuple[bool, Optional[str]]:
+    """Verify destination directory is writable and has at least `required_bytes` free.
+
+    Returns `(True, None)` on success or `(False, reason)` on failure.
+    """
+    target = os.path.abspath(os.path.expanduser(dest_dir or "."))
+    check_path = target
+    while check_path and not os.path.exists(check_path):
+        parent = os.path.dirname(check_path)
+        if parent == check_path:
+            break
+        check_path = parent
+    if not check_path or not os.path.exists(check_path):
+        return False, f"destination path does not exist and cannot be created: {target}"
+    if os.path.exists(target) and not os.path.isdir(target):
+        return False, f"destination is not a directory: {target}"
+    if not os.access(check_path, os.W_OK):
+        return False, f"destination directory is not writable: {check_path}"
+    need = max(0, int(required_bytes or 0))
+    if need > 0:
+        try:
+            usage = shutil.disk_usage(check_path)
+            if usage.free < need:
+                return (
+                    False,
+                    f"insufficient disk space in {check_path}: need {need} bytes, only {usage.free} bytes free",
+                )
+        except OSError:
+            pass
+    return True, None
+
 

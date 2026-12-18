@@ -16,7 +16,7 @@ from typing import Optional
 from urllib.parse import urljoin
 
 from ..core.errors import ChecksumMismatchError, DownloadError, DownloadPaused, file_checksum, validate_checksum_type
-from ..core.fsutil import AsyncFileWriter, quarantine_file, replace_with_retry
+from ..core.fsutil import AsyncFileWriter, check_disk_space_and_writable, quarantine_file, replace_with_retry
 from ..core.net import (
     DEFAULT_USER_AGENT,
     ProxiedHTTPConnection,
@@ -25,7 +25,14 @@ from ..core.net import (
     resolve_proxy_for,
     ssl_context_for,
 )
-from ..core.probe import ProbeInfo, _filename_from_headers, _origin_of, _strip_sensitive_headers, probe
+from ..core.probe import (
+    ProbeInfo,
+    _filename_from_headers,
+    _origin_of,
+    _strip_sensitive_headers,
+    build_browser_headers,
+    probe,
+)
 from ..core.ratelimit import RateLimiter
 
 CHUNK = 65536
@@ -260,6 +267,8 @@ def _request_with_redirects(
     req_headers_fn,
     timeout: int,
     *,
+    method: str = "GET",
+    body: Optional[bytes] = None,
     redirect_guard=None,
     auth=None,
     proxy_mode: str = "system",
@@ -271,9 +280,11 @@ def _request_with_redirects(
     active_conns=None,
     conn_lock=None,
 ):
-    """Open an HTTP(S) GET response, following safe redirects."""
+    """Open an HTTP(S) GET/POST response, following safe redirects."""
     initial_url = url
     cur_url = url
+    cur_method = (method or "GET").strip().upper()
+    cur_body = body
     for _ in range(max_hops + 1):
         _abort_if_needed(stop_event, pause_event, release_on_pause)
         scheme, host, port, path = _split_host(cur_url)
@@ -281,6 +292,15 @@ def _request_with_redirects(
             hdrs = req_headers_fn(cur_url, initial_url=initial_url)
         except TypeError:
             hdrs = req_headers_fn(cur_url)
+        if cur_method == "POST" and cur_body is not None:
+            low_k = {k.lower() for k in hdrs}
+            if "content-type" not in low_k:
+                hdrs["Content-Type"] = "application/x-www-form-urlencoded"
+            hdrs["Content-Length"] = str(len(cur_body))
+        elif cur_method == "GET":
+            for k in list(hdrs.keys()):
+                if k.lower() in ("content-type", "content-length"):
+                    hdrs.pop(k, None)
         conn = _open_conn(
             scheme, host, port, timeout, auth=auth, url=cur_url,
             proxy_mode=proxy_mode, proxy_url=proxy_url,
@@ -289,7 +309,7 @@ def _request_with_redirects(
             with conn_lock:
                 active_conns.add(conn)
         try:
-            conn.request("GET", path, headers=hdrs)
+            conn.request(cur_method, path, body=cur_body if cur_method != "GET" else None, headers=hdrs)
             resp = conn.getresponse()
             if resp.status in _REDIRECT_CODES:
                 loc = resp.getheader("Location")
@@ -302,6 +322,10 @@ def _request_with_redirects(
                     raise DownloadError(f"blocked redirect scheme: {nxt}")
                 if redirect_guard is not None and not redirect_guard(nxt):
                     raise DownloadError(f"blocked redirect: {nxt}")
+                # RFC 9110: 301/302/303 downgrade POST -> GET and drop body; 307/308 preserve method & body.
+                if resp.status in (301, 302, 303) and cur_method == "POST":
+                    cur_method = "GET"
+                    cur_body = None
                 cur_url = nxt
                 continue
             return conn, resp, cur_url
@@ -524,18 +548,34 @@ class HttpEngine:
         byte_budget_check=None,
         connection_governor=None,
         job_id: Optional[str] = None,
+        method: str = "GET",
+        post_data: Optional[bytes | str] = None,
+        browser_headers: bool = False,
     ) -> str:
         dest = os.path.abspath(dest)
         os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
-        base_headers = dict(headers or {})
         source_url = url
+        base_headers = dict(headers or {})
+        if browser_headers:
+            base_headers = build_browser_headers(source_url, existing=base_headers)
+        req_method = (method or "GET").strip().upper()
+        req_body: Optional[bytes] = None
+        if post_data is not None:
+            req_body = post_data.encode("utf-8") if isinstance(post_data, str) else bytes(post_data)
+            if req_method == "GET":
+                req_method = "POST"
+        if req_method not in ("GET", "POST"):
+            raise DownloadError(f"unsupported HTTP method: {req_method}")
 
         parts_dir = dest + ".opendl-parts"
         meta_path = dest + ".opendl"
         part_path = dest + ".part"
 
         warm_stream = None
-        if probe_info is not None:
+        if req_method == "POST":
+            # POST endpoints return dynamic streams and must not be HEAD-probed or replayed across segments.
+            info = ProbeInfo(url=source_url, final_url=source_url, size=-1, supports_ranges=False)
+        elif probe_info is not None:
             info = probe_info
         elif not os.path.exists(part_path):
             # Warm probe-to-download handoff: open a single live GET (Range: bytes=0-) so
@@ -666,6 +706,14 @@ class HttpEngine:
                 raise DownloadError(f"download size {known_total} exceeds policy limit {max_bytes} bytes")
             if byte_budget_check is not None:
                 byte_budget_check(known_total or 0, 0)
+            existing_part = os.path.getsize(part_path) if os.path.exists(part_path) else 0
+            need_space = max(0, (known_total or 0) - existing_part)
+            ok_space, space_err = check_disk_space_and_writable(
+                os.path.dirname(dest) or ".",
+                required_bytes=need_space,
+            )
+            if not ok_space:
+                raise _PermanentHttpError(space_err or "destination directory unavailable")
             connections = max(1, int(connections))
             limiter = limiter or RateLimiter(speed_limit)
             max_attempts = 1 + max(0, int(retries))
@@ -680,7 +728,12 @@ class HttpEngine:
             return release_on_pause and pause_event is not None and pause_event.is_set()
 
         # ---------- multi-segment FDM-style pre-allocated .part + lazy speculative ramp-up ----------
-        use_multi = total >= max(CHUNK * 2, 1024) and info.supports_ranges and connections > 1
+        use_multi = (
+            req_method == "GET"
+            and total >= max(CHUNK * 2, 1024)
+            and info.supports_ranges
+            and connections > 1
+        )
         if use_multi:
             old = None
             try:
@@ -1351,7 +1404,7 @@ class HttpEngine:
 
                             def _make_hdrs(u: str, *, initial_url: Optional[str] = None, _st: int = start, _et: Optional[str] = cur_etag) -> dict:
                                 h = _headers_for_url(u, base_headers, auth=auth, initial_url=initial_url or source_url)
-                                if _st > 0:
+                                if req_method == "GET" and _st > 0:
                                     h["Range"] = f"bytes={_st}-"
                                     if _is_strong_etag(_et):
                                         h["If-Range"] = _et
@@ -1359,6 +1412,7 @@ class HttpEngine:
 
                             conn, resp, active_url = _request_with_redirects(
                                 transfer_url, _make_hdrs, timeout,
+                                method=req_method, body=req_body,
                                 redirect_guard=redirect_guard, auth=auth,
                                 proxy_mode=proxy_mode, proxy_url=proxy_url,
                                 stop_event=stop_event, pause_event=pause_event,

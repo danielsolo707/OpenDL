@@ -566,6 +566,11 @@ def _make_handler(
                                 "default_connections": mgr.default_connections,
                                 "proxy_mode": getattr(mgr, "proxy_mode", "system"),
                                 "duplicate_policy": getattr(mgr, "duplicate_policy", "smart"),
+                                "traffic_mode": getattr(mgr, "traffic_mode", "high"),
+                                "snail_mode": getattr(mgr, "traffic_mode", "high") == "snail",
+                                "prevent_sleep": getattr(mgr, "prevent_sleep", "off"),
+                                "max_connections_per_host": getattr(mgr, "max_connections_per_host", 8),
+                                "max_total_connections": getattr(mgr, "max_total_connections", 32),
                                 "allow_exec_hooks": bool(allow_exec_hooks),
                             },
                         },
@@ -812,7 +817,15 @@ def _make_handler(
                         user_agent=body.get("user_agent"),
                         max_connections_per_host=body.get("max_connections_per_host"),
                         max_total_connections=body.get("max_total_connections"),
+                        traffic_mode=body.get("traffic_mode"),
+                        snail_speed_limit=body.get("snail_speed_limit"),
+                        prevent_sleep=body.get("prevent_sleep"),
                     )
+                    self._send({"ok": True, "data": cfg})
+                elif path == "/api/snail":
+                    raw_en = body.get("enabled")
+                    enabled = None if raw_en is None else bool(raw_en)
+                    cfg = mgr.toggle_snail_mode(enabled)
                     self._send({"ok": True, "data": cfg})
                 elif path == "/api/job_edit":
                     jid = body.get("id")

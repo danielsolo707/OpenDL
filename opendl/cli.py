@@ -240,6 +240,8 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--rename-to", default=None, help="rename the finished file (filename only)")
         sp.add_argument("--post-hook", default=None, help="shell command to run after download (OPENDL_FILE is set)")
         sp.add_argument("--webhook", default=None, help="POST a JSON completion notification to this URL")
+        sp.add_argument("--data", default=None, help="send an HTTP POST request with this body payload")
+        sp.add_argument("--browser-headers", action="store_true", help="include browser-fidelity Sec-Fetch-* headers")
 
     a = sub.add_parser("add", aliases=["get"], help="add URL(s) to the queue")
     a.add_argument("urls", nargs="*")
@@ -391,6 +393,13 @@ def build_parser() -> argparse.ArgumentParser:
     add_mgr_overrides(logp)
     cfgp = sub.add_parser("config")
     add_mgr_overrides(cfgp)
+    snailp = sub.add_parser("snail", help="toggle or set 1-click Snail Mode background throttle")
+    snailp.add_argument("state", nargs="?", default="toggle", choices=["on", "off", "toggle"])
+    snailp.add_argument("--speed", default=None, help="override Snail Mode speed limit (e.g. 50K, 128K)")
+    add_mgr_overrides(snailp)
+    modep = sub.add_parser("mode", help="set traffic usage profile (high, medium, low, snail)")
+    modep.add_argument("profile", choices=["high", "medium", "low", "snail"])
+    add_mgr_overrides(modep)
     tokp = sub.add_parser("token", help="show active daemon token file or generate a new token")
     tokp.add_argument("--new", action="store_true", help="always print a newly generated token")
     add_mgr_overrides(tokp)
@@ -422,6 +431,11 @@ def _collect_meta(args) -> dict:
         meta["webhook"] = args.webhook
     if getattr(args, "aria2_arg", None):
         meta["aria2_args"] = list(args.aria2_arg)
+    if getattr(args, "data", None) is not None:
+        meta["method"] = "POST"
+        meta["post_data"] = args.data
+    if getattr(args, "browser_headers", False):
+        meta["browser_headers"] = True
     return meta
 
 
@@ -915,6 +929,18 @@ def main(argv: Optional[list] = None) -> int:
             print(render_job_metrics(mgr.stats()), end="")
             return 0
 
+        if cmd == "snail":
+            if getattr(args, "speed", None) is not None:
+                mgr.update_config(snail_speed_limit=parse_bytes(args.speed))
+            st = args.state
+            enabled = None if st == "toggle" else (st == "on")
+            _json(mgr.toggle_snail_mode(enabled))
+            return 0
+
+        if cmd == "mode":
+            _json(mgr.set_traffic_mode(args.profile))
+            return 0
+
         if cmd == "config":
             _json({
                 "download_dir": mgr.download_dir, "db": mgr.db_path, "max_concurrent": mgr.max_concurrent,
@@ -922,6 +948,11 @@ def main(argv: Optional[list] = None) -> int:
                 "auto_categorize": mgr.auto_categorize, "proxy_mode": getattr(mgr, "proxy_mode", "system"),
                 "proxy_url": redact_url(getattr(mgr, "proxy_url", "") or ""),
                 "duplicate_policy": getattr(mgr, "duplicate_policy", "smart"),
+                "max_connections_per_host": getattr(mgr, "max_connections_per_host", 8),
+                "max_total_connections": getattr(mgr, "max_total_connections", 32),
+                "traffic_mode": getattr(mgr, "traffic_mode", "high"),
+                "snail_mode": getattr(mgr, "traffic_mode", "high") == "snail",
+                "prevent_sleep": getattr(mgr, "prevent_sleep", "off"),
                 "aria2c_available": aria2c_available(),
                 "ytdlp_available": ytdlp_available(), "version": __version__, "output_schema": OUTPUT_SCHEMA_VERSION,
             })

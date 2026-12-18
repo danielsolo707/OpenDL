@@ -25,7 +25,7 @@ from urllib.request import url2pathname
 
 from .categorize import categorize, category_dir
 from .errors import ChecksumMismatchError, DownloadError, DownloadPaused, file_checksum, validate_checksum_type
-from .fsutil import quarantine_file, secure_dir_permissions
+from .fsutil import check_disk_space_and_writable, quarantine_file, secure_dir_permissions
 from .hooks import run_hook
 from .model import Event, Job, PRIORITY_HIGH, Queue, Schedule, Status, parse_priority
 from .net import redact_url, url_has_credentials
@@ -38,6 +38,7 @@ from .policy import (
     validate_policy_path,
     validate_policy_url,
 )
+from .power import SleepInhibitor, VALID_PREVENT_SLEEP_MODES
 from .probe import detect_protocol, probe, sanitize_filename
 from .ratelimit import ConnectionGovernor, RateLimiter
 from .scheduler import Scheduler
@@ -46,6 +47,10 @@ from .store import Store
 CORE_PROTOCOLS = {"http", "https", "file"}
 VALID_PROXY_MODES = {"system", "direct", "custom"}
 VALID_DUPLICATE_POLICIES = {"smart", "resume", "skip", "rename", "overwrite", "error"}
+VALID_TRAFFIC_MODES = ("high", "medium", "low", "snail")
+DEFAULT_SNAIL_SPEED_LIMIT = 51200       # 50 KiB/s
+DEFAULT_LOW_SPEED_LIMIT = 262144        # 256 KiB/s
+DEFAULT_MEDIUM_SPEED_LIMIT = 2097152    # 2 MiB/s
 
 _log = logging.getLogger("opendl.manager")
 
@@ -268,10 +273,18 @@ class DownloadManager:
         saved_ua = self.store.get_setting("user_agent", "")
         saved_max_host = self.store.get_setting("max_connections_per_host", 8)
         saved_max_total = self.store.get_setting("max_total_connections", 32)
+        saved_tmode = str(self.store.get_setting("traffic_mode", "high") or "high").strip().lower()
+        saved_prev_tmode = str(self.store.get_setting("prev_traffic_mode", "high") or "high").strip().lower()
+        saved_snail_lim = self.store.get_setting("snail_speed_limit", DEFAULT_SNAIL_SPEED_LIMIT)
+        saved_psleep = str(self.store.get_setting("prevent_sleep", "off") or "off").strip().lower()
 
         self.default_connections = max(1, int(default_connections if default_connections is not None else saved_conn))
         self.max_connections_per_host = max(0, int(saved_max_host if saved_max_host is not None else 8))
         self.max_total_connections = max(0, int(saved_max_total if saved_max_total is not None else 32))
+        self.traffic_mode = saved_tmode if saved_tmode in VALID_TRAFFIC_MODES else "high"
+        self._prev_traffic_mode = saved_prev_tmode if saved_prev_tmode in VALID_TRAFFIC_MODES and saved_prev_tmode != "snail" else "high"
+        self.snail_speed_limit = max(1024, int(saved_snail_lim if saved_snail_lim is not None else DEFAULT_SNAIL_SPEED_LIMIT))
+        self.prevent_sleep = saved_psleep if saved_psleep in VALID_PREVENT_SLEEP_MODES else "off"
         self.backend = str(backend if backend is not None else saved_backend)
         self.speed_limit = max(0, int(speed_limit if speed_limit is not None else saved_limit))
         self.auto_categorize = bool(auto_categorize if auto_categorize is not None else saved_cat)
@@ -298,6 +311,8 @@ class DownloadManager:
             max_per_host=self.max_connections_per_host,
             max_total=self.max_total_connections,
         )
+        self._sleep_inhibitor = SleepInhibitor()
+        self._non_resumable_jobs: set[str] = set()
         self._removed: set = set()
         self._global_stop = threading.Event()
         self._wake_event = threading.Event()
@@ -874,7 +889,15 @@ class DownloadManager:
                 if not self._active:
                     break
             time.sleep(0.05)
+        self._sleep_inhibitor.release()
         self._worker_lock.release()
+
+    def _update_sleep_inhibitor(self) -> None:
+        with self._lock:
+            active_n = len(self._active)
+            non_res_n = len(self._non_resumable_jobs & self._active)
+            mode = self.prevent_sleep
+        self._sleep_inhibitor.update(mode=mode, active_count=active_n, non_resumable_count=non_res_n)
 
     def _sync_config_from_store(self) -> None:
         """Reload settings if another process (e.g. `opendl web` + `opendl-mcp`) updated them."""
@@ -917,6 +940,16 @@ class DownloadManager:
                 self.max_connections_per_host = max(0, int(s["max_connections_per_host"] or 0))
             if "max_total_connections" in s:
                 self.max_total_connections = max(0, int(s["max_total_connections"] or 0))
+            if "traffic_mode" in s and str(s["traffic_mode"]).lower() in VALID_TRAFFIC_MODES:
+                self.traffic_mode = str(s["traffic_mode"]).lower()
+            if "prev_traffic_mode" in s and str(s["prev_traffic_mode"]).lower() in VALID_TRAFFIC_MODES:
+                pv = str(s["prev_traffic_mode"]).lower()
+                if pv != "snail":
+                    self._prev_traffic_mode = pv
+            if "snail_speed_limit" in s:
+                self.snail_speed_limit = max(1024, int(s["snail_speed_limit"] or DEFAULT_SNAIL_SPEED_LIMIT))
+            if "prevent_sleep" in s and str(s["prevent_sleep"]).lower() in VALID_PREVENT_SLEEP_MODES:
+                self.prevent_sleep = str(s["prevent_sleep"]).lower()
             self.connection_governor.update_limits(
                 max_per_host=self.max_connections_per_host,
                 max_total=self.max_total_connections,
@@ -1201,6 +1234,7 @@ class DownloadManager:
                     self.store.update_job_fields(job_id, started=job.started, downloaded=0, error=None)
                 else:
                     self.store.update_job_fields(job_id, started=job.started, error=None)
+            self._update_sleep_inhibitor()
             self._emit("job.started", job)
 
             session_retries = [0]
@@ -1242,9 +1276,25 @@ class DownloadManager:
             base_headers = {"User-Agent": self.user_agent} if self.user_agent else None
             probe_info = None
 
-            # Lazy probe inside worker (only for real HttpEngine when filename wasn't explicitly set and no partial exists).
+            req_method = "GET"
+            req_post_data = None
+            req_browser_headers = False
+            if isinstance(job.meta, dict):
+                if job.meta.get("method"):
+                    req_method = str(job.meta.get("method")).strip().upper()
+                if job.meta.get("post_data") is not None:
+                    req_post_data = job.meta.get("post_data")
+                    if req_method == "GET":
+                        req_method = "POST"
+                req_browser_headers = bool(job.meta.get("browser_headers"))
+            if req_method == "POST" and job_policy is not None and not job_policy.get("allow_post"):
+                raise DownloadError("POST downloads are disabled under this origin policy")
+
+            # Lazy probe inside worker (only for real HttpEngine GET when filename wasn't explicitly set and no partial exists).
+            late_skipped_path: Optional[str] = None
             if (
                 type(engine).__name__ == "HttpEngine"
+                and req_method == "GET"
                 and job.protocol in CORE_PROTOCOLS
                 and isinstance(job.meta, dict)
                 and not job.meta.get("explicit_filename")
@@ -1266,6 +1316,12 @@ class DownloadManager:
                     if pause.is_set():
                         raise DownloadPaused("paused")
                     probe_info = pinfo
+                    with self._lock:
+                        if not pinfo.supports_ranges:
+                            self._non_resumable_jobs.add(job_id)
+                        else:
+                            self._non_resumable_jobs.discard(job_id)
+                    self._update_sleep_inhibitor()
                     changed = False
                     if pinfo.size > 0 and pinfo.size != job.total:
                         job.total = pinfo.size
@@ -1285,14 +1341,37 @@ class DownloadManager:
                                 base_dir = (q.default_dir if q and q.default_dir else None) or self.download_dir
                                 new_out_dir = category_dir(new_cat, base_dir) if (self.auto_categorize and new_cat) else base_dir
                             os.makedirs(new_out_dir, exist_ok=True)
-                            with self._lock:
-                                new_dest = self._unique_dest(new_out_dir, new_fn)
-                            if job_policy is not None:
-                                validate_policy_path(job_policy, new_dest)
-                            job.dest = new_dest
-                            job.filename = os.path.basename(new_dest)
-                            job.category = new_cat
-                            changed = True
+                            candidate_path = os.path.join(new_out_dir, new_fn)
+                            eff_dp = (
+                                str(job.meta.get("duplicate_policy") or "").strip().lower()
+                                if isinstance(job.meta, dict) else ""
+                            ) or self.duplicate_policy
+                            if os.path.exists(candidate_path) and eff_dp == "skip" and os.path.isfile(candidate_path):
+                                if job_policy is not None:
+                                    validate_policy_path(job_policy, candidate_path)
+                                job.dest = candidate_path
+                                job.filename = new_fn
+                                job.category = new_cat
+                                late_skipped_path = candidate_path
+                                changed = True
+                            elif os.path.exists(candidate_path) and eff_dp == "error":
+                                raise DownloadError(f"duplicate destination file already exists: {candidate_path}")
+                            elif eff_dp == "overwrite":
+                                if job_policy is not None:
+                                    validate_policy_path(job_policy, candidate_path)
+                                job.dest = candidate_path
+                                job.filename = new_fn
+                                job.category = new_cat
+                                changed = True
+                            else:
+                                with self._lock:
+                                    new_dest = self._unique_dest(new_out_dir, new_fn)
+                                if job_policy is not None:
+                                    validate_policy_path(job_policy, new_dest)
+                                job.dest = new_dest
+                                job.filename = os.path.basename(new_dest)
+                                job.category = new_cat
+                                changed = True
                     if changed:
                         with self._lock:
                             cur_chk = self.store.get_job(job_id)
@@ -1314,6 +1393,16 @@ class DownloadManager:
                 except Exception:
                     probe_info = None
 
+            if late_skipped_path is None and job.dest:
+                part_have = os.path.getsize(job.dest + ".part") if os.path.exists(job.dest + ".part") else 0
+                need_bytes = max(0, int(job.total or 0) - part_have)
+                ok_sp, sp_err = check_disk_space_and_writable(
+                    os.path.dirname(job.dest) or self.download_dir,
+                    required_bytes=need_bytes,
+                )
+                if not ok_sp:
+                    raise DownloadError(sp_err or "destination directory unavailable")
+
             if stop.is_set():
                 raise DownloadError("canceled")
             if pause.is_set():
@@ -1329,6 +1418,13 @@ class DownloadManager:
             last = {"t": t0, "n": job.downloaded}
 
             def on_probe_cb(info):
+                if info is not None:
+                    with self._lock:
+                        if not getattr(info, "supports_ranges", True):
+                            self._non_resumable_jobs.add(job_id)
+                        else:
+                            self._non_resumable_jobs.discard(job_id)
+                    self._update_sleep_inhibitor()
                 if info and info.size > 0 and info.size != job.total:
                     job.total = info.size
                     try:
@@ -1404,6 +1500,9 @@ class DownloadManager:
                 "on_retry": on_retry_cb,
                 "connection_governor": self.connection_governor,
                 "job_id": job.id,
+                "method": req_method if req_method != "GET" else None,
+                "post_data": req_post_data,
+                "browser_headers": True if req_browser_headers else None,
             }
             if job_policy is not None:
                 extra_kw["max_bytes"] = job_policy.get("max_bytes_per_job")
@@ -1415,7 +1514,9 @@ class DownloadManager:
                 and job.meta.get("aria2_args")
             ):
                 extra_kw["aria2_args"] = job.meta["aria2_args"]
-            if mirrors and engine.name == "http":
+            if late_skipped_path is not None:
+                out_path = late_skipped_path
+            elif mirrors and engine.name == "http":
                 from ..extras import download_with_mirrors
                 out_path = download_with_mirrors(engine, [job.url, *mirrors], job.dest, **{**kw, **{k: v for k, v in extra_kw.items() if v is not None}})
             else:
@@ -1635,6 +1736,7 @@ class DownloadManager:
             with self._lock:
                 was_removed = job_id in self._removed
                 self._active.discard(job_id)
+                self._non_resumable_jobs.discard(job_id)
                 self._releases_on_pause.discard(job_id)
                 self._pause_flags.pop(job_id, None)
                 self._stop_flags.pop(job_id, None)
@@ -1659,6 +1761,7 @@ class DownloadManager:
                                 os.remove(p)
                             except OSError:
                                 pass
+            self._update_sleep_inhibitor()
             self._wake_event.set()
             self._maybe_queue_empty(job_id)
 
@@ -1976,6 +2079,11 @@ class DownloadManager:
             "max_connections_per_host": getattr(self, "max_connections_per_host", 8),
             "max_total_connections": getattr(self, "max_total_connections", 32),
             "connection_stats": self.connection_governor.stats(),
+            "traffic_mode": getattr(self, "traffic_mode", "high"),
+            "snail_mode": getattr(self, "traffic_mode", "high") == "snail",
+            "snail_speed_limit": getattr(self, "snail_speed_limit", DEFAULT_SNAIL_SPEED_LIMIT),
+            "prevent_sleep": getattr(self, "prevent_sleep", "off"),
+            "sleep_inhibited": self._sleep_inhibitor.active,
             "domain_limits": dom_limits,
             "domain_auth": safe_auth,
             "aria2c_available": aria2c_available(),
@@ -1998,6 +2106,9 @@ class DownloadManager:
         user_agent: Optional[str] = None,
         max_connections_per_host: Optional[int] = None,
         max_total_connections: Optional[int] = None,
+        traffic_mode: Optional[str] = None,
+        snail_speed_limit: Optional[int] = None,
+        prevent_sleep: Optional[str] = None,
     ) -> dict:
         if max_concurrent is not None:
             self.set_max_concurrent(int(max_concurrent))
@@ -2051,7 +2162,107 @@ class DownloadManager:
             self.max_total_connections = max(0, int(max_total_connections))
             self.store.set_setting("max_total_connections", self.max_total_connections)
             self.connection_governor.update_limits(max_total=self.max_total_connections)
+        if snail_speed_limit is not None:
+            self.snail_speed_limit = max(1024, int(snail_speed_limit))
+            self.store.set_setting("snail_speed_limit", self.snail_speed_limit)
+            if self.traffic_mode == "snail":
+                self.set_global_speed_limit(self.snail_speed_limit, persist=True)
+        if prevent_sleep is not None and str(prevent_sleep).strip():
+            ps = str(prevent_sleep).strip().lower()
+            if ps not in VALID_PREVENT_SLEEP_MODES:
+                raise ValueError(f"invalid prevent_sleep: {prevent_sleep!r}")
+            self.prevent_sleep = ps
+            self.store.set_setting("prevent_sleep", self.prevent_sleep)
+            self._update_sleep_inhibitor()
+        if traffic_mode is not None and str(traffic_mode).strip():
+            return self.set_traffic_mode(str(traffic_mode))
         self._seen_settings_rev = self.store.bump_settings_rev()
+        return self.get_config()
+
+    def set_traffic_mode(self, mode: str) -> dict:
+        """Switch traffic profile (`high`, `medium`, `low`, `snail`), remembering pre-snail settings."""
+        m = (mode or "").strip().lower()
+        if m not in VALID_TRAFFIC_MODES:
+            raise ValueError(f"invalid traffic_mode: {mode!r} (expected one of {', '.join(VALID_TRAFFIC_MODES)})")
+        if m == "snail":
+            if self.traffic_mode != "snail":
+                self._prev_traffic_mode = self.traffic_mode
+                self.store.set_setting("prev_traffic_mode", self._prev_traffic_mode)
+                self.store.set_setting("_pre_snail_speed_limit", int(self.speed_limit))
+                self.store.set_setting("_pre_snail_max_per_host", int(self.max_connections_per_host))
+                self.store.set_setting("_pre_snail_max_total", int(self.max_total_connections))
+            self.traffic_mode = "snail"
+            self.store.set_setting("traffic_mode", "snail")
+            self.set_global_speed_limit(self.snail_speed_limit, persist=True)
+            self.max_connections_per_host = 1
+            self.max_total_connections = 2
+            self.store.set_setting("max_connections_per_host", self.max_connections_per_host)
+            self.store.set_setting("max_total_connections", self.max_total_connections)
+            self.connection_governor.update_limits(
+                max_per_host=self.max_connections_per_host,
+                max_total=self.max_total_connections,
+            )
+        else:
+            if m == "high":
+                new_lim = 0
+                new_host = 8
+                new_tot = 32
+            elif m == "medium":
+                new_lim = DEFAULT_MEDIUM_SPEED_LIMIT
+                new_host = 4
+                new_tot = 16
+            else:  # low
+                new_lim = DEFAULT_LOW_SPEED_LIMIT
+                new_host = 2
+                new_tot = 8
+            self.traffic_mode = m
+            self._prev_traffic_mode = m
+            self.store.set_setting("traffic_mode", m)
+            self.store.set_setting("prev_traffic_mode", m)
+            self.set_global_speed_limit(new_lim, persist=True)
+            self.max_connections_per_host = new_host
+            self.max_total_connections = new_tot
+            self.store.set_setting("max_connections_per_host", self.max_connections_per_host)
+            self.store.set_setting("max_total_connections", self.max_total_connections)
+            self.connection_governor.update_limits(
+                max_per_host=self.max_connections_per_host,
+                max_total=self.max_total_connections,
+            )
+        self._seen_settings_rev = self.store.bump_settings_rev()
+        self._emit("config.traffic_mode", data={"traffic_mode": self.traffic_mode, "speed_limit": self.speed_limit})
+        return self.get_config()
+
+    def toggle_snail_mode(self, enabled: Optional[bool] = None) -> dict:
+        """1-click Snail Mode toggle: entering saves prior state; exiting restores exact prior mode & caps."""
+        currently_snail = (self.traffic_mode == "snail")
+        want_snail = (not currently_snail) if enabled is None else bool(enabled)
+        if want_snail:
+            return self.set_traffic_mode("snail")
+        if not currently_snail:
+            return self.get_config()
+        prev_mode = str(self.store.get_setting("prev_traffic_mode", self._prev_traffic_mode) or "high").strip().lower()
+        if prev_mode not in VALID_TRAFFIC_MODES or prev_mode == "snail":
+            prev_mode = "high"
+        saved_lim = self.store.get_setting("_pre_snail_speed_limit", None)
+        saved_host = self.store.get_setting("_pre_snail_max_per_host", None)
+        saved_tot = self.store.get_setting("_pre_snail_max_total", None)
+        self.traffic_mode = prev_mode
+        self._prev_traffic_mode = prev_mode
+        self.store.set_setting("traffic_mode", prev_mode)
+        if saved_lim is not None:
+            self.set_global_speed_limit(max(0, int(saved_lim)), persist=True)
+        if saved_host is not None:
+            self.max_connections_per_host = max(0, int(saved_host))
+            self.store.set_setting("max_connections_per_host", self.max_connections_per_host)
+        if saved_tot is not None:
+            self.max_total_connections = max(0, int(saved_tot))
+            self.store.set_setting("max_total_connections", self.max_total_connections)
+        self.connection_governor.update_limits(
+            max_per_host=self.max_connections_per_host,
+            max_total=self.max_total_connections,
+        )
+        self._seen_settings_rev = self.store.bump_settings_rev()
+        self._emit("config.traffic_mode", data={"traffic_mode": self.traffic_mode, "speed_limit": self.speed_limit})
         return self.get_config()
 
     def update_job(

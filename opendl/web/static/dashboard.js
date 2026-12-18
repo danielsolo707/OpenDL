@@ -2220,6 +2220,7 @@ async function pollNow(){
     state.stats = data.stats || state.stats;
     state.jobs = (data.jobs || []).slice();
     if(data.config) Object.assign(state.config, data.config);
+    renderSnailBtn();
 
     const nowPerf = performance.now();
     const dtSec = Math.min(5, Math.max(0.05, (nowPerf - state.lastPollAt) / 1000));
@@ -2313,9 +2314,37 @@ function animWave(){
   waveRafId = requestAnimationFrame(animWave);
 }
 
+function renderSnailBtn(){
+  const btn = $('#snailModeBtn');
+  if(!btn) return;
+  const on = Boolean(state.config && state.config.snail_mode);
+  btn.classList.toggle('c-amber', on);
+  btn.classList.toggle('c-surface', !on);
+  btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  const lbl = $('#snailModeLbl');
+  if(lbl) lbl.textContent = on ? 'Snail ON' : 'Snail';
+}
+const _snailBtn = $('#snailModeBtn');
+if(_snailBtn){
+  _snailBtn.addEventListener('click', async () => {
+    try{
+      const r = await api('/api/snail', {});
+      if(r && r.ok && r.data){
+        Object.assign(state.config, r.data);
+        renderSnailBtn();
+        toast(r.data.snail_mode ? 'Snail Mode enabled' : `Restored traffic mode: ${r.data.traffic_mode || 'high'}`, 'info');
+        pollNow();
+      }
+    }catch(e){
+      toast(e.message || 'Failed to toggle Snail Mode', 'err');
+    }
+  });
+}
+
 /* Boot */
 applyTheme(state.themeIdx);
 applySpotlight(state.spotlight);
 $('#swAudio').classList.toggle('on', SFX.isEnabled());
+renderSnailBtn();
 renderSpark();
 pollAll().finally(schedulePoll);
