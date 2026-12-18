@@ -13,7 +13,8 @@ import time
 from typing import Optional
 from urllib.parse import urljoin
 
-from ..core.errors import DownloadError, DownloadPaused, file_checksum, validate_checksum_type
+from ..core.errors import ChecksumMismatchError, DownloadError, DownloadPaused, file_checksum, validate_checksum_type
+from ..core.fsutil import quarantine_file, replace_with_retry
 from ..core.net import (
     DEFAULT_USER_AGENT,
     ProxiedHTTPConnection,
@@ -92,7 +93,7 @@ def _atomic_write_json(path: str, data: dict) -> None:
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f)
-        os.replace(tmp, path)
+        replace_with_retry(tmp, path)
     except OSError:
         try:
             if os.path.exists(tmp):
@@ -244,6 +245,9 @@ def _request_with_redirects(
                 if not loc:
                     raise DownloadError(f"HTTP {resp.status} redirect without Location")
                 nxt = urljoin(cur_url, loc)
+                nxt_scheme = _split_host(nxt)[0].lower()
+                if nxt_scheme not in ("http", "https"):
+                    raise DownloadError(f"blocked redirect scheme: {nxt}")
                 if redirect_guard is not None and not redirect_guard(nxt):
                     raise DownloadError(f"blocked redirect: {nxt}")
                 cur_url = nxt
@@ -380,6 +384,8 @@ class HttpEngine:
         release_on_pause: bool = False,
         on_probe=None,
         on_retry=None,
+        max_bytes: Optional[int] = None,
+        byte_budget_check=None,
     ) -> str:
         dest = os.path.abspath(dest)
         os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
@@ -407,7 +413,12 @@ class HttpEngine:
             except Exception:
                 pass
         transfer_url = info.final_url or source_url
-        total = info.size if info.size >= 0 else 0
+        known_total = info.size if info.size >= 0 else None
+        total = known_total or 0
+        if max_bytes is not None and max_bytes > 0 and known_total is not None and known_total > max_bytes:
+            raise DownloadError(f"download size {known_total} exceeds policy limit {max_bytes} bytes")
+        if byte_budget_check is not None:
+            byte_budget_check(known_total or 0, 0)
         connections = max(1, int(connections))
         limiter = limiter or RateLimiter(speed_limit)
         max_attempts = 1 + max(0, int(retries))
@@ -505,8 +516,17 @@ class HttpEngine:
             if progress:
                 progress(counter[0], total)
 
-            part_mode = "r+b" if os.path.exists(part_path) else "w+b"
+            existed = os.path.exists(part_path)
+            part_mode = "r+b" if existed else "w+b"
             part_fp = open(part_path, part_mode, buffering=0)
+            if not existed and total > 0:
+                try:
+                    if hasattr(os, "posix_fallocate"):
+                        os.posix_fallocate(part_fp.fileno(), 0, total)
+                    else:
+                        part_fp.truncate(total)
+                except OSError:
+                    part_fp.truncate(total)
             _snapshot_meta(part_fp, force=True)
 
             done_ev = threading.Event()
@@ -520,7 +540,6 @@ class HttpEngine:
                             conns_snap = list(active_conns)
                         for c in conns_snap:
                             _close_conn_now(c, active_conns, conn_lock)
-                        break
 
             watcher = threading.Thread(target=_abort_watcher, daemon=True)
             watcher.start()
@@ -642,6 +661,12 @@ class HttpEngine:
                                 spans[idx][1] += len(take)
                                 counter[0] += len(take)
                                 cur_total_done = counter[0]
+                            if max_bytes is not None and max_bytes > 0 and cur_total_done > max_bytes:
+                                raise _PermanentHttpError(
+                                    f"download exceeded policy limit of {max_bytes} bytes"
+                                )
+                            if byte_budget_check is not None:
+                                byte_budget_check(cur_total_done, len(take))
                             resp_read += len(take)
                             _snapshot_meta(part_fp, force=False)
                             if limiter.acquire(len(take), stop_event=eff_stop, pause_event=None if release_on_pause else pause_event) is False:
@@ -742,18 +767,21 @@ class HttpEngine:
             if checksum:
                 actual_sum = file_checksum(part_path, checksum_type)
                 if actual_sum.lower() != checksum.lower():
+                    qpath = quarantine_file(part_path, dest, actual_hash=actual_sum)
                     try:
-                        os.remove(part_path)
+                        if os.path.exists(meta_path):
+                            os.remove(meta_path)
                     except OSError:
                         pass
-                    try:
-                        os.remove(meta_path)
-                    except OSError:
-                        pass
-                    raise DownloadError(
-                        f"checksum mismatch ({checksum_type}): got {actual_sum}, expected {checksum}"
+                    shutil.rmtree(parts_dir, ignore_errors=True)
+                    raise ChecksumMismatchError(
+                        f"checksum mismatch ({checksum_type}): got {actual_sum}, expected {checksum}; quarantined at {qpath}",
+                        quarantine_path=qpath,
+                        checksum_type=checksum_type,
+                        actual=actual_sum,
+                        expected=checksum,
                     )
-            os.replace(part_path, dest)
+            replace_with_retry(part_path, dest)
             if os.path.exists(meta_path):
                 try:
                     os.remove(meta_path)
@@ -821,7 +849,6 @@ class HttpEngine:
                             conns_snap = list(active_conns)
                         for c in conns_snap:
                             _close_conn_now(c, active_conns, conn_lock)
-                        break
 
             watcher = threading.Thread(target=_single_watcher, daemon=True)
             watcher.start()
@@ -917,12 +944,15 @@ class HttpEngine:
                             if not total and expected_resp_len is not None:
                                 total = expected_resp_len
 
-                        if total or resp_etag != cur_etag:
-                            cur_etag = resp_etag
-                            _atomic_write_json(meta_path, {
-                                "version": 2, "url": source_url, "final_url": active_url,
-                                "total": total, "etag": cur_etag,
-                            })
+                        if max_bytes is not None and max_bytes > 0 and total and total > max_bytes:
+                            raise _PermanentHttpError(
+                                f"download size {total} exceeds policy limit {max_bytes} bytes"
+                            )
+                        cur_etag = resp_etag
+                        _atomic_write_json(meta_path, {
+                            "version": 2, "url": source_url, "final_url": active_url,
+                            "total": total, "etag": cur_etag,
+                        })
 
                         remaining = (total - start) if total else None
                         resp_read = 0
@@ -934,6 +964,13 @@ class HttpEngine:
                                 block = resp.read(n)
                                 if not block:
                                     break
+                                next_total = counter[0] + len(block)
+                                if max_bytes is not None and max_bytes > 0 and next_total > max_bytes:
+                                    raise _PermanentHttpError(
+                                        f"download exceeded policy limit of {max_bytes} bytes"
+                                    )
+                                if byte_budget_check is not None:
+                                    byte_budget_check(next_total, len(block))
                                 sink.write(block)
                                 sink.flush()
                                 resp_read += len(block)
@@ -1001,13 +1038,20 @@ class HttpEngine:
             if checksum:
                 got = file_checksum(part_path, checksum_type)
                 if got.lower() != checksum.lower():
+                    qpath = quarantine_file(part_path, dest, actual_hash=got)
                     try:
-                        os.remove(part_path)
-                        os.remove(meta_path)
+                        if os.path.exists(meta_path):
+                            os.remove(meta_path)
                     except OSError:
                         pass
-                    raise DownloadError(f"checksum mismatch ({checksum_type}): got {got}, expected {checksum}")
-            os.replace(part_path, dest)
+                    raise ChecksumMismatchError(
+                        f"checksum mismatch ({checksum_type}): got {got}, expected {checksum}; quarantined at {qpath}",
+                        quarantine_path=qpath,
+                        checksum_type=checksum_type,
+                        actual=got,
+                        expected=checksum,
+                    )
+            replace_with_retry(part_path, dest)
             if os.path.exists(meta_path):
                 try:
                     os.remove(meta_path)
@@ -1015,20 +1059,12 @@ class HttpEngine:
                     pass
 
         # ---------- integrity ----------
-        if total:
+        if known_total is not None:
             actual = os.path.getsize(dest)
-            if actual != total:
+            if actual != known_total:
                 try:
                     os.remove(dest)
                 except OSError:
                     pass
-                raise DownloadError(f"final size mismatch: {actual} != {total}")
-        if checksum:
-            got = file_checksum(dest, checksum_type)
-            if got.lower() != checksum.lower():
-                try:
-                    os.remove(dest)
-                except OSError:
-                    pass
-                raise DownloadError(f"checksum mismatch ({checksum_type}): got {got}, expected {checksum}")
+                raise DownloadError(f"final size mismatch: {actual} != {known_total}")
         return dest

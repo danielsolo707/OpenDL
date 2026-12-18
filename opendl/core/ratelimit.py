@@ -28,34 +28,34 @@ class RateLimiter:
         while n > 0:
             if stop_event is not None and stop_event.is_set():
                 return False
-            with self.lock:
-                cap = int(self.capacity) or 1
-                rate = self.rate
-            if rate <= 0:
-                return True
-            take = min(n, cap)
-            if not self._acquire_once(take, stop_event=stop_event, pause_event=pause_event):
+            consumed = self._acquire_chunk(n, stop_event=stop_event, pause_event=pause_event)
+            if consumed is None:
                 return False
-            n -= take
+            if consumed <= 0:
+                return True
+            n -= consumed
         return True
 
-    def _acquire_once(self, n: int, *, stop_event=None, pause_event=None) -> bool:
+    def _acquire_chunk(self, remaining: int, *, stop_event=None, pause_event=None) -> int | None:
+        """Consume up to `min(remaining, capacity)` bytes, adapting safely if rate drops live."""
         while True:
             if stop_event is not None and stop_event.is_set():
-                return False
+                return None
             if pause_event is not None and pause_event.is_set():
                 time.sleep(0.05)
                 continue
             with self.lock:
                 if self.rate <= 0:
-                    return True
+                    return 0
                 now = time.monotonic()
                 elapsed = now - self.last
                 self.last = now
                 self.allowance = min(self.capacity, self.allowance + elapsed * self.rate)
-                if self.allowance >= n:
-                    self.allowance -= n
-                    return True
-                need = n - self.allowance
+                cap = max(1, int(self.capacity))
+                take = min(remaining, cap)
+                if self.allowance >= take:
+                    self.allowance -= take
+                    return take
+                need = take - self.allowance
                 wait = need / self.rate
             time.sleep(min(max(wait, 0.0), 0.1))

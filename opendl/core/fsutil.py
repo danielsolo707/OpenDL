@@ -141,3 +141,27 @@ def remove_file_quiet(path: Optional[str]) -> None:
             os.remove(path)
     except OSError:
         pass
+
+
+def quarantine_file(src_path: str, dest_path: str, *, actual_hash: str = "") -> str:
+    """Move a checksum-mismatched download to a sibling quarantine path instead of deleting it.
+
+    Keeps the file in the same directory as `dest_path` so the rename stays atomic on
+    the same volume and remains inside any configured allowed roots (e.g. MCP sandbox).
+    """
+    src_abs = os.path.abspath(src_path)
+    dest_abs = os.path.abspath(dest_path)
+    parent = os.path.dirname(dest_abs) or "."
+    os.makedirs(parent, exist_ok=True)
+    base = os.path.basename(dest_abs) or "download"
+    tag = (actual_hash or "mismatch")[:12]
+    suffix = f".quarantine.{tag}"
+    max_base = max(1, 240 - len(suffix) - 8)
+    safe_base = base[:max_base].rstrip(" .") or "download"
+    candidate = os.path.join(parent, f"{safe_base}{suffix}")
+    counter = 1
+    while os.path.exists(candidate):
+        candidate = os.path.join(parent, f"{safe_base}{suffix}-{counter}")
+        counter += 1
+    replace_with_retry(src_abs, candidate)
+    return candidate

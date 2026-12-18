@@ -144,9 +144,9 @@ class Job:
 
     @property
     def avg_speed(self) -> Optional[float]:
-        """Average transfer speed in bytes/sec for completed transfers."""
+        """Average transfer speed in bytes/sec for completed or active transfers."""
         dur = self.duration
-        size = self.downloaded or self.total
+        size = self.downloaded if (self.downloaded > 0 or self.status != Status.COMPLETED) else self.total
         if dur is None or dur <= 0 or size <= 0:
             return None
         return float(size) / dur

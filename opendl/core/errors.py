@@ -12,6 +12,25 @@ class DownloadPaused(Exception):
     """Raised internally when a download cleanly yields on pause."""
 
 
+class ChecksumMismatchError(DownloadError):
+    """Raised when a downloaded file fails checksum verification and has been quarantined."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        quarantine_path: str,
+        checksum_type: str,
+        actual: str,
+        expected: str,
+    ):
+        super().__init__(message)
+        self.quarantine_path = quarantine_path
+        self.checksum_type = checksum_type
+        self.actual = actual
+        self.expected = expected
+
+
 def _hasher(kind: str):
     kind = (kind or "sha256").lower().replace("-", "").replace("_", "")
     if kind in ("md5",):

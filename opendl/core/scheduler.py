@@ -25,10 +25,7 @@ def _now(tzname: str = "UTC") -> datetime.datetime:
         # schedule would silently run in UTC. Warn once instead of hiding it.
         if tzname not in _TZ_WARNED:
             _TZ_WARNED.add(tzname)
-            print(
-                f"OpenDL: timezone {tzname!r} unavailable (install 'tzdata' on Windows); using UTC",
-                file=sys.stderr,
-            )
+            _log.warning("timezone %r unavailable (install 'tzdata' on Windows); using UTC", tzname)
         tz = datetime.timezone.utc
     return datetime.datetime.now(tz)
 
@@ -98,9 +95,14 @@ def next_fire(sched: Schedule, now: datetime.datetime) -> Optional[datetime.date
     if sched.kind == "interval":
         if sched.interval_seconds <= 0:
             return None
-        ts = (sched.last_fired or now.timestamp()) + sched.interval_seconds
-        while ts <= now.timestamp():
-            ts += sched.interval_seconds
+        iv = float(sched.interval_seconds)
+        now_ts = now.timestamp()
+        base = float(sched.last_fired) if sched.last_fired else now_ts
+        if base > now_ts:
+            ts = base + iv
+        else:
+            steps = int((now_ts - base) // iv) + 1
+            ts = base + steps * iv
         return datetime.datetime.fromtimestamp(ts, now.tzinfo)
     if sched.kind == "at":
         if not sched.at:
@@ -109,9 +111,13 @@ def next_fire(sched: Schedule, now: datetime.datetime) -> Optional[datetime.date
             target = datetime.datetime.fromisoformat(sched.at)
             if target.tzinfo is None:
                 target = target.replace(tzinfo=now.tzinfo)
+            if sched.last_fired and sched.last_fired >= target.timestamp():
+                return None
             return target if target > now else None
         except ValueError:
             pass
+        if sched.last_fired and sched.last_fired > 0:
+            return None
         try:
             h, m = parse_hm(sched.at)
         except Exception:
@@ -162,13 +168,11 @@ class Scheduler(threading.Thread):
             try:
                 for sched in self.get_schedules():
                     now = _now(sched.tz or "UTC")
-                    if sched.id in self.last_fired:
-                        last = self.last_fired[sched.id]
-                    elif self.get_last_fired is not None:
+                    if self.get_last_fired is not None:
                         last = self.get_last_fired(sched.id)
                         self.last_fired[sched.id] = last
                     else:
-                        last = 0.0
+                        last = self.last_fired.get(sched.id, sched.last_fired or 0.0)
                     if should_fire(sched, now, last):
                         self.last_fired[sched.id] = now.timestamp()
                         if self.set_last_fired is not None:

@@ -69,6 +69,9 @@ def download_with_mirrors(engine, urls, dest, **kw) -> str:
                     os.remove(dest)
                 except OSError:
                     pass
+    from ..core.errors import ChecksumMismatchError
+    if isinstance(last, ChecksumMismatchError):
+        raise last
     raise RuntimeError(f"all mirrors failed; last error: {last}")
 
 

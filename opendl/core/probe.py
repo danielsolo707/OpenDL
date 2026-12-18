@@ -29,8 +29,11 @@ def sanitize_filename(name: str) -> str:
     name = unquote(name).strip().replace("\\", "/").split("/")[-1]
     name = name.replace("\x00", "")
     # block traversal / reserved
-    name = name.replace("..", ".").strip(" .")
+    while ".." in name:
+        name = name.replace("..", ".")
+    name = name.strip(" .")
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)
+    name = name[:255].strip(" .")
     if not name:
         name = "download"
     # Windows reserved names
@@ -38,13 +41,13 @@ def sanitize_filename(name: str) -> str:
     if stem in {"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
                 "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"}:
         name = "_" + name
-    return name[:255]
+    return name[:255].rstrip(" .") or "download"
 
 
 def _filename_from_headers(headers, url: str) -> Optional[str]:
     cd = headers.get("Content-Disposition") or headers.get("content-disposition")
     if cd:
-        m = re.search(r"filename\*=(?:UTF-8|utf-8|iso-8859-1)''([^;\"]+)", cd, re.I)
+        m = re.search(r"filename\*=(?:UTF-8|utf-8|iso-8859-1)'[^']*'([^;\"]+)", cd, re.I)
         if m:
             return sanitize_filename(m.group(1).strip().strip('"'))
         m = re.search(r'filename="?([^";]+)"?', cd, re.I)
@@ -100,6 +103,10 @@ class _SafeRedirectHandler(HTTPRedirectHandler):
         self.blocked_target: Optional[str] = None
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        scheme = urlparse(newurl).scheme.lower()
+        if scheme not in ("http", "https"):
+            self.blocked_target = newurl
+            raise HTTPError(newurl, code, "blocked redirect scheme", headers, fp)
         if self.guard is not None and not self.guard(newurl):
             self.blocked_target = newurl
             raise HTTPError(newurl, code, "blocked redirect", headers, fp)

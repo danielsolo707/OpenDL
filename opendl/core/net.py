@@ -333,12 +333,16 @@ def open_socks4a_socket(
     try:
         sock.settimeout(timeout)
         clean_host = host.strip("[]")
+        ip_obj = None
         try:
-            ip = ipaddress.ip_address(clean_host)
-            if ip.version != 4:
-                raise ValueError("IPv6 unsupported in SOCKS4a")
-            sock.sendall(b"\x04\x01" + struct.pack("!H", int(port)) + ip.packed + b"\x00")
+            ip_obj = ipaddress.ip_address(clean_host)
         except ValueError:
+            ip_obj = None
+        if ip_obj is not None:
+            if ip_obj.version != 4:
+                raise OSError("IPv6 unsupported in SOCKS4a")
+            sock.sendall(b"\x04\x01" + struct.pack("!H", int(port)) + ip_obj.packed + b"\x00")
+        else:
             hb = clean_host.encode("idna")
             sock.sendall(b"\x04\x01" + struct.pack("!H", int(port)) + b"\x00\x00\x00\x01\x00" + hb + b"\x00")
         resp = _recv_exact(sock, 8)
@@ -373,6 +377,8 @@ def open_http_connect_socket(
 
     try:
         sock.settimeout(timeout)
+        if "\r" in host or "\n" in host:
+            raise OSError("invalid proxy CONNECT host containing newline")
         target = f"[{host}]:{port}" if ":" in host and not host.startswith("[") else f"{host}:{port}"
         lines = [f"CONNECT {target} HTTP/1.1", f"Host: {target}"]
         if username is not None:
@@ -383,12 +389,15 @@ def open_http_connect_socket(
         lines.append("")
         sock.sendall("\r\n".join(lines).encode("latin-1"))
 
+        # Read 1 byte at a time until header terminator so tunneled payload bytes after \r\n\r\n are never lost.
         buf = bytearray()
-        while b"\r\n\r\n" not in buf and len(buf) < 65536:
-            chunk = sock.recv(4096)
-            if not chunk:
+        while len(buf) < 65536:
+            ch = sock.recv(1)
+            if not ch:
                 break
-            buf.extend(chunk)
+            buf.extend(ch)
+            if buf.endswith(b"\r\n\r\n"):
+                break
         head = bytes(buf).split(b"\r\n\r\n", 1)[0].decode("latin-1", errors="replace")
         status_line = head.splitlines()[0] if head else ""
         parts = status_line.split(None, 2)

@@ -24,8 +24,8 @@ from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
 
 from .categorize import categorize, category_dir
-from .errors import DownloadError, DownloadPaused, file_checksum, validate_checksum_type
-from .fsutil import secure_dir_permissions
+from .errors import ChecksumMismatchError, DownloadError, DownloadPaused, file_checksum, validate_checksum_type
+from .fsutil import quarantine_file, secure_dir_permissions
 from .hooks import run_hook
 from .model import Event, Job, PRIORITY_HIGH, Queue, Schedule, Status, parse_priority
 from .net import redact_url, url_has_credentials
@@ -174,15 +174,19 @@ def _path_size(path: str) -> int:
 
 
 class _JobLimiter:
-    """Apply both a per-job rate limit and the shared global rate limit."""
+    """Apply per-job, shared per-queue, and shared global rate limits together."""
 
-    def __init__(self, job_limiter: RateLimiter, global_limiter: RateLimiter):
+    def __init__(self, job_limiter: RateLimiter, global_limiter: RateLimiter, queue_limiter: Optional[RateLimiter] = None):
         self._job = job_limiter
+        self._queue = queue_limiter
         self._global = global_limiter
 
     @property
     def rate(self) -> int:
-        rates = [r for r in (self._job.rate, self._global.rate) if r > 0]
+        cands = [self._job.rate, self._global.rate]
+        if self._queue is not None:
+            cands.append(self._queue.rate)
+        rates = [r for r in cands if r > 0]
         return min(rates) if rates else 0
 
     def set_rate(self, rate: int) -> None:
@@ -190,6 +194,8 @@ class _JobLimiter:
 
     def acquire(self, n: int, *, stop_event=None, pause_event=None) -> bool:
         if not self._job.acquire(n, stop_event=stop_event, pause_event=pause_event):
+            return False
+        if self._queue is not None and not self._queue.acquire(n, stop_event=stop_event, pause_event=pause_event):
             return False
         if not self._global.acquire(n, stop_event=stop_event, pause_event=pause_event):
             return False
@@ -273,6 +279,7 @@ class DownloadManager:
         self._stop_flags: dict = {}
         self._explicit_cancels: set = set()
         self._limiters: dict = {}
+        self._queue_limiters: dict[str, RateLimiter] = {}
         self._global_limiter = RateLimiter(self.speed_limit)
         self._removed: set = set()
         self._global_stop = threading.Event()
@@ -291,14 +298,16 @@ class DownloadManager:
 
     def _load_domain_rules(self) -> None:
         dom_limits = self.store.get_setting("domain_limits", {})
+        new_lim = None
         if isinstance(dom_limits, dict) and dom_limits:
             from ..extras import DomainRateLimiter
             lim = DomainRateLimiter()
             for dom, rate in dom_limits.items():
                 if dom:
                     lim.set(str(dom), max(0, int(rate)))
-            self.domain_limiter = lim
+            new_lim = lim
         dom_auth = self.store.get_setting("domain_auth", {})
+        new_auth = None
         if isinstance(dom_auth, dict) and dom_auth:
             from ..extras.integrations import DomainAuth
             auth = DomainAuth()
@@ -311,7 +320,9 @@ class DownloadManager:
                     auth.add_cookie(dom, str(cfg["cookie"]))
                 if cfg.get("insecure_tls"):
                     auth.insecure_tls_domains.add(dom.lower())
-            self.auth = auth
+            new_auth = auth
+        self.domain_limiter = new_lim
+        self.auth = new_auth
 
     # ---------------- events ----------------
     def _emit(self, type_: str, job: Optional[Job] = None, queue: Optional[str] = None, data: Optional[dict] = None):
@@ -328,10 +339,27 @@ class DownloadManager:
                 _log.debug("on_event callback failed for %s", type_, exc_info=True)
 
     # ---------------- queues ----------------
+    def _queue_limiter(self, name: str) -> RateLimiter:
+        qname = name or "default"
+        q = self._queue(qname)
+        qrate = max(0, int(q.speed_limit)) if q else 0
+        with self._lock:
+            lim = self._queue_limiters.get(qname)
+            if lim is None:
+                lim = RateLimiter(qrate)
+                self._queue_limiters[qname] = lim
+            elif lim.rate != qrate:
+                lim.set_rate(qrate)
+            return lim
+
     def add_queue(self, q: Queue) -> Queue:
         self.store.upsert_queue(q)
         if q.name == "default":
             self.max_concurrent = max(1, q.concurrency)
+        with self._lock:
+            qlim = self._queue_limiters.get(q.name)
+            if qlim is not None:
+                qlim.set_rate(max(0, int(q.speed_limit)))
         self._seen_settings_rev = self.store.bump_settings_rev()
         return q
 
@@ -398,12 +426,12 @@ class DownloadManager:
             return None
         if dest_dir:
             norm_dir = os.path.normcase(os.path.abspath(os.path.expanduser(dest_dir)))
-            same_dir = [
+            matches = [
                 j for j in matches
                 if j.dest and os.path.normcase(os.path.dirname(os.path.abspath(j.dest))) == norm_dir
             ]
-            if same_dir:
-                matches = same_dir
+            if not matches:
+                return None
 
         def _score(j: Job):
             if j.status in (Status.ACTIVE, Status.QUEUED):
@@ -440,13 +468,6 @@ class DownloadManager:
         protocol = detect_protocol(url)
         if checksum:
             validate_checksum_type(checksum_type)
-        if protocol == "file" or os.path.exists(url):
-            return self._add_local_file(
-                url, filename=filename, dest_dir=dest_dir, queue=queue,
-                priority=priority, category=category, checksum=checksum,
-                checksum_type=checksum_type, meta=meta,
-            )
-
         if self.redirect_guard is not None and protocol in CORE_PROTOCOLS:
             try:
                 if not self.redirect_guard(url):
@@ -455,6 +476,12 @@ class DownloadManager:
                 raise
             except Exception as exc:
                 raise DownloadError(f"blocked url: {url}") from exc
+        if protocol == "file":
+            return self._add_local_file(
+                url, filename=filename, dest_dir=dest_dir, queue=queue,
+                priority=priority, category=category, checksum=checksum,
+                checksum_type=checksum_type, meta=meta,
+            )
 
         if on_duplicate is None:
             policy = "rename"
@@ -786,13 +813,15 @@ class DownloadManager:
             if "proxy_mode" in s and str(s["proxy_mode"]).lower() in VALID_PROXY_MODES:
                 self.proxy_mode = str(s["proxy_mode"]).lower()
             if "proxy_url" in s:
-                self.proxy_url = str(s["proxy_url"] or "").strip()
+                self.proxy_url = str(self.store.get_setting("proxy_url", "") or "").strip()
             if "duplicate_policy" in s and str(s["duplicate_policy"]).lower() in VALID_DUPLICATE_POLICIES:
                 self.duplicate_policy = str(s["duplicate_policy"]).lower()
             if "user_agent" in s:
                 self.user_agent = str(s["user_agent"] or "").strip()
-            self.domain_limiter = None
-            self.auth = None
+            for qobj in self.store.list_queues():
+                qlim = self._queue_limiters.get(qobj.name)
+                if qlim is not None:
+                    qlim.set_rate(max(0, int(qobj.speed_limit)))
             self._load_domain_rules()
 
     def _sync_active_jobs(self, touch_hb: bool = True) -> None:
@@ -832,10 +861,14 @@ class DownloadManager:
                         p.clear()
                     lim = self._limiters.get(jid)
                     if lim is not None:
+                        want_job_rate = max(0, int(cur.speed_limit or 0))
+                        if lim._job.rate != want_job_rate:
+                            lim.set_rate(want_job_rate)
                         q = self._queue(cur.queue)
-                        want_rate = cur.speed_limit or (q.speed_limit if q else 0)
-                        if lim._job.rate != want_rate:
-                            lim.set_rate(want_rate)
+                        if q is not None and lim._queue is not None:
+                            qrate = max(0, int(q.speed_limit or 0))
+                            if lim._queue.rate != qrate:
+                                lim._queue.set_rate(qrate)
                 elif cur.status == Status.QUEUED:
                     with self._lock:
                         if jid not in self._releases_on_pause:
@@ -1136,10 +1169,9 @@ class DownloadManager:
             if pause.is_set():
                 raise DownloadPaused("paused")
 
-            queue = self._queue(job.queue)
-            job_rate = job.speed_limit or (queue.speed_limit if queue else 0)
-            job_limiter = RateLimiter(job_rate)
-            limiter = _JobLimiter(job_limiter, self._global_limiter)
+            job_limiter = RateLimiter(max(0, int(job.speed_limit or 0)))
+            queue_limiter = self._queue_limiter(job.queue)
+            limiter = _JobLimiter(job_limiter, self._global_limiter, queue_limiter)
             with self._lock:
                 self._limiters[job_id] = limiter
 
@@ -1232,14 +1264,17 @@ class DownloadManager:
                 raise DownloadError(f"engine reported success but output is missing: {actual}")
             job.dest = actual
             job.filename = os.path.basename(actual)
-            if job.checksum and os.path.isfile(actual):
+            if job.checksum and engine.name != "http" and os.path.isfile(actual):
                 got = file_checksum(actual, job.checksum_type)
                 if got.lower() != job.checksum.lower():
-                    try:
-                        os.remove(actual)
-                    except OSError:
-                        pass
-                    raise DownloadError(f"checksum mismatch ({job.checksum_type}): got {got}, expected {job.checksum}")
+                    qpath = quarantine_file(actual, actual, actual_hash=got)
+                    raise ChecksumMismatchError(
+                        f"checksum mismatch ({job.checksum_type}): got {got}, expected {job.checksum}; quarantined at {qpath}",
+                        quarantine_path=qpath,
+                        checksum_type=job.checksum_type,
+                        actual=got,
+                        expected=job.checksum,
+                    )
 
             job.downloaded = _path_size(actual)
             if not job.total:
@@ -1261,14 +1296,20 @@ class DownloadManager:
                     # Keep the downloaded file on disk, but accurately report failure.
                     raise DownloadError(f"post-process failed: {e}") from e
 
-            job.status = Status.COMPLETED
-            job.finished = time.time()
-            _merge_session_stats(job, job.finished)
-            job.speed = 0.0
-            job.error = None
-            job.worker = None
-            job.heartbeat = 0.0
-            self.store.upsert_job(job)
+            with self._lock:
+                if job_id in self._removed:
+                    return
+                cur_final = self.store.get_job(job_id)
+                if cur_final is None or cur_final.status == Status.CANCELED or stop.is_set():
+                    return
+                job.status = Status.COMPLETED
+                job.finished = time.time()
+                _merge_session_stats(job, job.finished)
+                job.speed = 0.0
+                job.error = None
+                job.worker = None
+                job.heartbeat = 0.0
+                self.store.upsert_job(job)
             self._emit("job.completed", job)
             self._run_queue_events(job.queue, "on_success", job)
             webhook = job.meta.get("webhook") if isinstance(job.meta, dict) else None
@@ -1382,10 +1423,23 @@ class DownloadManager:
                         cur_err.error = str(e)
                         cur_err.finished = time.time()
                         _merge_session_stats(cur_err, cur_err.finished)
+                        if isinstance(e, ChecksumMismatchError):
+                            if not isinstance(cur_err.meta, dict):
+                                cur_err.meta = {}
+                            qmeta = {
+                                "path": e.quarantine_path,
+                                "checksum_type": e.checksum_type,
+                                "expected": e.expected,
+                                "actual": e.actual,
+                                "quarantined_at": cur_err.finished,
+                            }
+                            cur_err.meta["quarantine"] = qmeta
                         cur_err.speed = 0.0
                         cur_err.worker = None
                         cur_err.heartbeat = 0.0
                         self.store.upsert_job(cur_err)
+                        if isinstance(e, ChecksumMismatchError):
+                            self._emit("job.quarantined", cur_err, data=cur_err.meta["quarantine"])
                         self._emit("job.failed", cur_err, data={"error": str(e)})
                         self._run_queue_events(cur_err.queue, "on_stop", cur_err)
         finally:
@@ -1550,15 +1604,24 @@ class DownloadManager:
                     os.remove(job.dest)
             except OSError:
                 pass
-        for suffix in (".part", ".opendl", ".opendl-parts"):
-            p = (job.dest or "") + suffix
-            if os.path.isdir(p):
-                shutil.rmtree(p, ignore_errors=True)
-            elif os.path.exists(p):
+        if purge and isinstance(job.meta, dict):
+            qinfo = job.meta.get("quarantine")
+            qpath = qinfo.get("path") if isinstance(qinfo, dict) else None
+            if qpath and os.path.isfile(qpath):
                 try:
-                    os.remove(p)
+                    os.remove(qpath)
                 except OSError:
                     pass
+        if job.dest:
+            for suffix in (".part", ".opendl", ".opendl-parts"):
+                p = job.dest + suffix
+                if os.path.isdir(p):
+                    shutil.rmtree(p, ignore_errors=True)
+                elif os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
         self.store.remove_job(job_id)
         return True
 
@@ -1834,6 +1897,8 @@ class DownloadManager:
         candidates: list[Job] = []
         for jid in self._active:
             if jid == target.id:
+                continue
+            if jid not in self._releases_on_pause:
                 continue
             p = self._pause_flags.get(jid)
             s = self._stop_flags.get(jid)
