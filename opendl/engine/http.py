@@ -1,6 +1,7 @@
 """Pure-Python multi-segment HTTP(S) downloader with FDM-style spans, resume, proxy, speed limit, retries, checksum."""
 from __future__ import annotations
 
+import errno
 import http.client
 import json
 import os
@@ -10,6 +11,7 @@ import shutil
 import socket
 import threading
 import time
+from email.utils import parsedate_to_datetime
 from typing import Optional
 from urllib.parse import urljoin
 
@@ -23,23 +25,55 @@ from ..core.net import (
     resolve_proxy_for,
     ssl_context_for,
 )
-from ..core.probe import ProbeInfo, _origin_of, _strip_sensitive_headers, probe
+from ..core.probe import ProbeInfo, _filename_from_headers, _origin_of, _strip_sensitive_headers, probe
 from ..core.ratelimit import RateLimiter
 
 CHUNK = 65536
+MIN_SPLIT_BYTES = 307200  # 300 KiB minimum remaining bytes for splitting large files
 _REDIRECT_CODES = (301, 302, 303, 307, 308)
-_PERMANENT_HTTP_ERRORS = {400, 404, 410, 451}
+_PERMANENT_HTTP_ERRORS = {400, 401, 403, 404, 405, 410, 451}
+_RAMP_HALT_HTTP_ERRORS = {429, 503}
+_TRANSIENT_HTTP_ERRORS = {408, 429, 500, 502, 503, 504}
+_PERMANENT_OS_ERRNOS = tuple(
+    e for e in (
+        getattr(errno, "ENOSPC", None),
+        getattr(errno, "EROFS", None),
+        getattr(errno, "EISDIR", None),
+        getattr(errno, "ENAMETOOLONG", None),
+    ) if e is not None
+)
 _TRANSIENT_NET_ERRORS = {
     "SSLEOFError", "SSLError", "ConnectionResetError", "ConnectionAbortedError",
     "TimeoutError", "RemoteDisconnected", "IncompleteRead", "ProtocolError",
 }
 
 
-def _retry_delay(attempt: int, err: Exception) -> float:
-    """Backoff with a longer pause for transient TLS/connection drops."""
-    if type(err).__name__ in _TRANSIENT_NET_ERRORS:
-        return min(2.0 * (2 ** attempt), 15.0) + random.random()
-    return min(0.5 * (attempt + 1), 3.0)
+def _parse_retry_after(value: Optional[str], *, max_seconds: float = 60.0) -> Optional[float]:
+    """Parse HTTP Retry-After header (seconds or HTTP-date); returns clamped seconds or None."""
+    if not value:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        secs = float(raw)
+        if secs != secs or secs in (float("inf"), float("-inf")):
+            return None
+        return max(0.0, min(max_seconds, secs))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt is None:
+            return None
+        delta = dt.timestamp() - time.time()
+        return max(0.0, min(max_seconds, delta))
+    except Exception:
+        return None
+
+
+def _is_permanent_os_error(exc: Exception) -> bool:
+    return isinstance(exc, OSError) and getattr(exc, "errno", None) in _PERMANENT_OS_ERRNOS
 
 
 class _Canceled(Exception):
@@ -48,6 +82,22 @@ class _Canceled(Exception):
 
 class _PermanentHttpError(DownloadError):
     pass
+
+
+class _RetryableHttpError(DownloadError):
+    def __init__(self, msg: str, *, status: int = 0, retry_after: Optional[float] = None):
+        super().__init__(msg)
+        self.status = status
+        self.retry_after = retry_after
+
+
+def _retry_delay(attempt: int, err: Exception) -> float:
+    """Jittered backoff honoring Retry-After and transient HTTP/TLS drops."""
+    if isinstance(err, _RetryableHttpError) and err.retry_after is not None:
+        return max(0.0, min(err.retry_after, 60.0))
+    if isinstance(err, _RetryableHttpError) or type(err).__name__ in _TRANSIENT_NET_ERRORS:
+        return min(2.0 * (2 ** attempt), 15.0) + random.uniform(0.0, 0.5)
+    return min(0.5 * (attempt + 1), 3.0)
 
 
 def _split_host(url: str):
@@ -276,6 +326,23 @@ def _split_interval(start: int, end: int, count: int) -> list[list[int]]:
     return out
 
 
+def _coalesce_finished_spans(spans: list[list[int]]) -> list[list[int]]:
+    """Merge contiguous completed spans [start, done, end] to keep metadata compact."""
+    out: list[list[int]] = []
+    for s, done, e in sorted(spans, key=lambda x: x[0]):
+        want = e - s + 1
+        d = max(0, min(int(done), want))
+        finished = (d == want and want > 0)
+        if finished and out:
+            ps, pd, pe = out[-1]
+            p_finished = (pd == (pe - ps + 1) and pe >= ps)
+            if p_finished and pe + 1 == s:
+                out[-1] = [ps, pd + d, e]
+                continue
+        out.append([int(s), d, int(e)])
+    return out
+
+
 def _compact_completed_and_rebalance(spans: list[list[int]], total: int, target_conns: int) -> list[list[int]]:
     """Preserve all completed byte ranges, and redistribute remaining gaps across `target_conns`."""
     completed: list[list[int]] = []
@@ -392,8 +459,95 @@ class HttpEngine:
         base_headers = dict(headers or {})
         source_url = url
 
+        parts_dir = dest + ".opendl-parts"
+        meta_path = dest + ".opendl"
+        part_path = dest + ".part"
+
+        warm_stream = None
         if probe_info is not None:
             info = probe_info
+        elif not os.path.exists(part_path):
+            # Warm probe-to-download handoff: open a single live GET (Range: bytes=0-) so
+            # single-use signed URLs succeed in 1 GET and Section 0 avoids a duplicate round-trip.
+            w_conn = None
+            try:
+                def _warm_hdrs(u: str, *, initial_url: Optional[str] = None) -> dict:
+                    h = _headers_for_url(u, base_headers, auth=auth, initial_url=initial_url or source_url)
+                    h["Range"] = "bytes=0-"
+                    return h
+
+                w_conn, w_resp, w_url = _request_with_redirects(
+                    source_url, _warm_hdrs, timeout,
+                    redirect_guard=redirect_guard, auth=auth,
+                    proxy_mode=proxy_mode, proxy_url=proxy_url,
+                    stop_event=stop_event, pause_event=pause_event,
+                    release_on_pause=release_on_pause,
+                )
+                if w_resp.status in _PERMANENT_HTTP_ERRORS:
+                    _close_conn_now(w_conn)
+                    raise _PermanentHttpError(f"HTTP {w_resp.status}")
+                if w_resp.status in (200, 206):
+                    h = w_resp.headers
+                    w_info = ProbeInfo(
+                        url=source_url,
+                        final_url=w_url,
+                        content_type=h.get("Content-Type"),
+                        etag=h.get("ETag"),
+                        last_modified=h.get("Last-Modified"),
+                        filename=_filename_from_headers(h, w_url),
+                    )
+                    if w_resp.status == 206:
+                        cr = _parse_content_range(h.get("Content-Range", ""))
+                        if cr and cr[0] == 0:
+                            if cr[2] is not None:
+                                w_info.size = cr[2]
+                            w_info.supports_ranges = True
+                            info = w_info
+                            warm_stream = (w_conn, w_resp, w_url)
+                        else:
+                            _close_conn_now(w_conn)
+                            info = probe(
+                                source_url, headers=base_headers, timeout=timeout,
+                                redirect_guard=redirect_guard, auth=auth,
+                                proxy_mode=proxy_mode, proxy_url=proxy_url,
+                                retries=min(2, max(0, int(retries))),
+                            )
+                    else:
+                        cl = h.get("Content-Length")
+                        if cl and cl.isdigit():
+                            w_info.size = int(cl)
+                        w_info.supports_ranges = (h.get("Accept-Ranges") or "").lower() == "bytes"
+                        info = w_info
+                        warm_stream = (w_conn, w_resp, w_url)
+                else:
+                    _close_conn_now(w_conn)
+                    info = probe(
+                        source_url, headers=base_headers, timeout=timeout,
+                        redirect_guard=redirect_guard, auth=auth,
+                        proxy_mode=proxy_mode, proxy_url=proxy_url,
+                        retries=min(2, max(0, int(retries))),
+                    )
+            except (_Canceled, DownloadPaused, _PermanentHttpError):
+                _close_conn_now(w_conn)
+                raise
+            except DownloadError as exc:
+                _close_conn_now(w_conn)
+                if "blocked redirect" in str(exc):
+                    raise
+                info = probe(
+                    source_url, headers=base_headers, timeout=timeout,
+                    redirect_guard=redirect_guard, auth=auth,
+                    proxy_mode=proxy_mode, proxy_url=proxy_url,
+                    retries=min(2, max(0, int(retries))),
+                )
+            except Exception:
+                _close_conn_now(w_conn)
+                info = probe(
+                    source_url, headers=base_headers, timeout=timeout,
+                    redirect_guard=redirect_guard, auth=auth,
+                    proxy_mode=proxy_mode, proxy_url=proxy_url,
+                    retries=min(2, max(0, int(retries))),
+                )
         else:
             info = probe(
                 source_url, headers=base_headers, timeout=timeout,
@@ -401,31 +555,38 @@ class HttpEngine:
                 proxy_mode=proxy_mode, proxy_url=proxy_url,
                 retries=min(2, max(0, int(retries))),
             )
-        if info.blocked_redirect:
-            raise DownloadError(f"blocked redirect: {info.blocked_redirect}")
-        if stop_event is not None and stop_event.is_set():
-            raise DownloadError("canceled")
-        if release_on_pause and pause_event is not None and pause_event.is_set():
-            raise DownloadPaused("paused")
-        if on_probe is not None:
-            try:
-                on_probe(info)
-            except Exception:
-                pass
-        transfer_url = info.final_url or source_url
-        known_total = info.size if info.size >= 0 else None
-        total = known_total or 0
-        if max_bytes is not None and max_bytes > 0 and known_total is not None and known_total > max_bytes:
-            raise DownloadError(f"download size {known_total} exceeds policy limit {max_bytes} bytes")
-        if byte_budget_check is not None:
-            byte_budget_check(known_total or 0, 0)
-        connections = max(1, int(connections))
-        limiter = limiter or RateLimiter(speed_limit)
-        max_attempts = 1 + max(0, int(retries))
 
-        parts_dir = dest + ".opendl-parts"
-        meta_path = dest + ".opendl"
-        part_path = dest + ".part"
+        def _drop_warm():
+            nonlocal warm_stream
+            if warm_stream is not None:
+                _close_conn_now(warm_stream[0])
+                warm_stream = None
+
+        try:
+            if info.blocked_redirect:
+                raise DownloadError(f"blocked redirect: {info.blocked_redirect}")
+            if stop_event is not None and stop_event.is_set():
+                raise DownloadError("canceled")
+            if release_on_pause and pause_event is not None and pause_event.is_set():
+                raise DownloadPaused("paused")
+            if on_probe is not None:
+                try:
+                    on_probe(info)
+                except Exception:
+                    pass
+            transfer_url = info.final_url or source_url
+            known_total = info.size if info.size >= 0 else None
+            total = known_total or 0
+            if max_bytes is not None and max_bytes > 0 and known_total is not None and known_total > max_bytes:
+                raise DownloadError(f"download size {known_total} exceeds policy limit {max_bytes} bytes")
+            if byte_budget_check is not None:
+                byte_budget_check(known_total or 0, 0)
+            connections = max(1, int(connections))
+            limiter = limiter or RateLimiter(speed_limit)
+            max_attempts = 1 + max(0, int(retries))
+        except Exception:
+            _drop_warm()
+            raise
 
         def canceled() -> bool:
             return stop_event is not None and stop_event.is_set()
@@ -433,7 +594,7 @@ class HttpEngine:
         def paused() -> bool:
             return release_on_pause and pause_event is not None and pause_event.is_set()
 
-        # ---------- multi-segment FDM-style pre-allocated .part + span metadata ----------
+        # ---------- multi-segment FDM-style pre-allocated .part + lazy speculative ramp-up ----------
         use_multi = total >= max(CHUNK * 2, 1024) and info.supports_ranges and connections > 1
         if use_multi:
             old = None
@@ -446,10 +607,12 @@ class HttpEngine:
             old_url = old.get("url") if isinstance(old, dict) else None
             old_total = int(old.get("total") or 0) if isinstance(old, dict) else 0
             old_etag = old.get("etag") if isinstance(old, dict) else None
+            old_lm = old.get("last_modified") if isinstance(old, dict) else None
             url_ok = old_url in (source_url, transfer_url)
             total_ok = (old_total == 0 or old_total == total)
             etag_ok = (not info.etag or not old_etag or old_etag == info.etag)
-            compatible = (old is not None and url_ok and total_ok and etag_ok)
+            lm_ok = (not info.last_modified or not old_lm or old_lm == info.last_modified)
+            compatible = (old is not None and url_ok and total_ok and etag_ok and lm_ok)
 
             spans: Optional[list[list[int]]] = None
             if compatible and os.path.isfile(part_path):
@@ -459,10 +622,9 @@ class HttpEngine:
                     if v2 is not None:
                         spans = _compact_completed_and_rebalance(v2, total, connections)
                 elif 0 < part_size <= total:
-                    # Upgrade compatible v1 single-stream .part (even when old_total was 0).
                     done_span = [[0, part_size, part_size - 1]]
                     if part_size < total:
-                        spans = done_span + _split_interval(part_size, total - 1, connections)
+                        spans = done_span + [[part_size, 0, total - 1]]
                     else:
                         spans = done_span
 
@@ -474,9 +636,15 @@ class HttpEngine:
                     except OSError:
                         pass
                 shutil.rmtree(parts_dir, ignore_errors=True)
-                spans = _split_interval(0, total - 1, connections)
+                # Fresh download starts with 1 span and ramps up speculatively 1 -> 2 -> ... -> N.
+                spans = [[0, 0, total - 1]]
             elif os.path.isdir(parts_dir):
                 shutil.rmtree(parts_dir, ignore_errors=True)
+
+            # Warm stream is only valid for a fresh span starting at offset 0 with HTTP 206.
+            if warm_stream is not None:
+                if not (len(spans) == 1 and spans[0][0] == 0 and spans[0][1] == 0 and warm_stream[1].status == 206):
+                    _drop_warm()
 
             span_lock = threading.Lock()
             io_lock = threading.Lock()
@@ -506,7 +674,8 @@ class HttpEngine:
                             "final_url": transfer_url,
                             "total": total,
                             "etag": info.etag,
-                            "spans": [list(sp) for sp in spans],
+                            "last_modified": info.last_modified,
+                            "spans": _coalesce_finished_spans([list(sp) for sp in spans]),
                         }
                     _atomic_write_json(meta_path, snap)
                     last_meta_flush[0] = time.monotonic()
@@ -518,20 +687,28 @@ class HttpEngine:
 
             existed = os.path.exists(part_path)
             part_mode = "r+b" if existed else "w+b"
-            part_fp = open(part_path, part_mode, buffering=0)
-            if not existed and total > 0:
-                try:
-                    if hasattr(os, "posix_fallocate"):
-                        os.posix_fallocate(part_fp.fileno(), 0, total)
-                    else:
+            try:
+                part_fp = open(part_path, part_mode, buffering=0)
+                if not existed and total > 0:
+                    try:
+                        if hasattr(os, "posix_fallocate"):
+                            os.posix_fallocate(part_fp.fileno(), 0, total)
+                        else:
+                            part_fp.truncate(total)
+                    except OSError:
                         part_fp.truncate(total)
-                except OSError:
-                    part_fp.truncate(total)
+            except Exception:
+                _drop_warm()
+                raise
             _snapshot_meta(part_fp, force=True)
 
             done_ev = threading.Event()
             fail_ev = threading.Event()
             errors: list[Exception] = []
+            min_split = MIN_SPLIT_BYTES if total >= 2 * 1024 * 1024 else max(CHUNK, min(MIN_SPLIT_BYTES, total // max(2, connections * 2)))
+            ramp_state = {"creating": False, "halted": False, "active_threads": 0}
+            threads: list[threading.Thread] = []
+            threads_lock = threading.Lock()
 
             def _abort_watcher():
                 while not done_ev.wait(0.06):
@@ -544,51 +721,102 @@ class HttpEngine:
             watcher = threading.Thread(target=_abort_watcher, daemon=True)
             watcher.start()
 
-            def _claim_next_span() -> Optional[int]:
-                if fail_ev.is_set():
-                    return None
-                with span_lock:
-                    for idx, (s, done, e) in enumerate(spans):
-                        if not span_active[idx] and done < (e - s + 1):
-                            span_active[idx] = True
-                            return idx
-                    # Dynamic work-stealing: split largest active span if enough remains.
-                    best_idx = -1
-                    best_rem = 0
-                    min_steal = max(CHUNK * 4, 262144)
-                    for idx, (s, done, e) in enumerate(spans):
-                        if not span_active[idx]:
-                            continue
-                        rem = (e - (s + done) + 1)
-                        if rem >= min_steal and rem > best_rem:
-                            best_rem = rem
-                            best_idx = idx
-                    if best_idx >= 0:
-                        s, done, e = spans[best_idx]
+            eff_stop = stop_event
+            if release_on_pause and pause_event is not None:
+                class _PauseOrStop:
+                    def is_set(self):
+                        return (stop_event is not None and stop_event.is_set()) or pause_event.is_set() or fail_ev.is_set()
+                    def wait(self, t=0):
+                        time.sleep(min(0.05, t))
+                eff_stop = _PauseOrStop()
+
+            def _stream_span_response(idx: int, resp, active_url: str, cur_start: int, re_end: int) -> int:
+                resp_read = 0
+                while True:
+                    _abort_if_needed(stop_event, pause_event, release_on_pause)
+                    if fail_ev.is_set():
+                        return resp_read
+                    with span_lock:
+                        s, done, e = spans[idx]
                         cur = s + done
-                        mid = max(cur + CHUNK * 2, cur + best_rem // 2)
-                        if mid <= e:
-                            spans[best_idx][2] = mid - 1
-                            new_idx = len(spans)
-                            spans.append([mid, 0, e])
-                            span_active.append(True)
-                            return new_idx
-                return None
+                        remaining = min(e, re_end) - cur + 1
+                    if remaining <= 0:
+                        break
+                    read_sz = min(_effective_chunk(limiter, CHUNK), remaining)
+                    block = resp.read(read_sz)
+                    if not block:
+                        break
+                    with span_lock:
+                        s, done, e = spans[idx]
+                        cur = s + done
+                        rem_now = max(0, min(e, re_end) - cur + 1)
+                        # Over-read trimming: if parent was compacted while read was in flight, trim excess cleanly.
+                        take = block[:rem_now] if len(block) > rem_now else block
+                    if not take:
+                        break
+                    with io_lock:
+                        _write_all_at(part_fp, cur, take)
+                    with span_lock:
+                        spans[idx][1] += len(take)
+                        counter[0] += len(take)
+                        cur_total_done = counter[0]
+                    if max_bytes is not None and max_bytes > 0 and cur_total_done > max_bytes:
+                        raise _PermanentHttpError(
+                            f"download exceeded policy limit of {max_bytes} bytes"
+                        )
+                    if byte_budget_check is not None:
+                        byte_budget_check(cur_total_done, len(take))
+                    resp_read += len(take)
+                    _snapshot_meta(part_fp, force=False)
+                    if limiter.acquire(len(take), stop_event=eff_stop, pause_event=None if release_on_pause else pause_event) is False:
+                        _abort_if_needed(stop_event, pause_event, release_on_pause)
+                        if fail_ev.is_set():
+                            return resp_read
+                        raise _Canceled()
+                    if domain_limiter is not None:
+                        if domain_limiter.acquire(active_url, len(take), stop_event=eff_stop, pause_event=None if release_on_pause else pause_event) is False:
+                            _abort_if_needed(stop_event, pause_event, release_on_pause)
+                            if fail_ev.is_set():
+                                return resp_read
+                            raise _Canceled()
+                    if progress:
+                        progress(cur_total_done, total)
+                return resp_read
 
-            def _download_span(idx: int) -> None:
+            def _validate_206_response(resp, expected_start: int):
+                if resp.status == 200:
+                    raise DownloadError("server ignored Range request (HTTP 200)")
+                if resp.status in _PERMANENT_HTTP_ERRORS:
+                    raise _PermanentHttpError(f"HTTP {resp.status} for range {expected_start}-")
+                if resp.status in _TRANSIENT_HTTP_ERRORS:
+                    ra = _parse_retry_after(resp.headers.get("Retry-After"))
+                    raise _RetryableHttpError(
+                        f"HTTP {resp.status} for range {expected_start}-",
+                        status=resp.status,
+                        retry_after=ra,
+                    )
+                if resp.status != 206:
+                    raise DownloadError(f"HTTP {resp.status} for range {expected_start}-")
+                cr = _parse_content_range(resp.headers.get("Content-Range", ""))
+                if not cr:
+                    raise DownloadError("206 response without a valid Content-Range")
+                rs, re_end, rtotal = cr
+                if rs != expected_start:
+                    raise DownloadError(f"Content-Range starts at {rs}, expected {expected_start}")
+                if re_end < expected_start:
+                    raise DownloadError(f"invalid Content-Range end {re_end} < start {expected_start}")
+                if total and rtotal is not None and rtotal != total:
+                    raise DownloadError(f"remote size changed: {rtotal} != {total}")
+                r_lm = resp.headers.get("Last-Modified")
+                if info.last_modified and r_lm and r_lm != info.last_modified:
+                    raise DownloadError(f"remote Last-Modified changed: {r_lm!r} != {info.last_modified!r}")
+                return rs, re_end, rtotal
+
+            def _download_span(idx: int, preopened=None) -> None:
                 strong_if_range = info.etag if _is_strong_etag(info.etag) else None
-                eff_stop = stop_event
-                if release_on_pause and pause_event is not None:
-                    # RateLimiter should break immediately on pause rather than sleeping forever.
-                    class _PauseOrStop:
-                        def is_set(self):
-                            return (stop_event is not None and stop_event.is_set()) or pause_event.is_set() or fail_ev.is_set()
-                        def wait(self, t=0):
-                            time.sleep(min(0.05, t))
-                    eff_stop = _PauseOrStop()
-
                 last_err = None
                 attempt = 0
+                triggered_ramp = False
                 while attempt < max_attempts:
                     _abort_if_needed(stop_event, pause_event, release_on_pause)
                     if fail_ev.is_set():
@@ -601,88 +829,33 @@ class HttpEngine:
                         return
                     conn = None
                     try:
-                        def _make_hdrs(u: str, *, initial_url: Optional[str] = None) -> dict:
-                            h = _headers_for_url(u, base_headers, auth=auth, initial_url=initial_url or source_url)
-                            h["Range"] = f"bytes={cur_start}-{cur_end}"
-                            if strong_if_range:
-                                h["If-Range"] = strong_if_range
-                            return h
+                        if preopened is not None:
+                            conn, resp, active_url = preopened
+                            preopened = None
+                            with conn_lock:
+                                active_conns.add(conn)
+                        else:
+                            def _make_hdrs(u: str, *, initial_url: Optional[str] = None, _start: int = cur_start) -> dict:
+                                h = _headers_for_url(u, base_headers, auth=auth, initial_url=initial_url or source_url)
+                                h["Range"] = f"bytes={_start}-"
+                                if strong_if_range:
+                                    h["If-Range"] = strong_if_range
+                                return h
 
-                        conn, resp, active_url = _request_with_redirects(
-                            transfer_url, _make_hdrs, timeout,
-                            redirect_guard=redirect_guard, auth=auth,
-                            proxy_mode=proxy_mode, proxy_url=proxy_url,
-                            stop_event=stop_event, pause_event=pause_event,
-                            release_on_pause=release_on_pause,
-                            active_conns=active_conns, conn_lock=conn_lock,
-                        )
-                        if resp.status == 200:
-                            raise DownloadError("server ignored Range request (HTTP 200)")
-                        if resp.status in _PERMANENT_HTTP_ERRORS:
-                            raise _PermanentHttpError(f"HTTP {resp.status} for range {cur_start}-{cur_end}")
-                        if resp.status != 206:
-                            raise DownloadError(f"HTTP {resp.status} for range {cur_start}-{cur_end}")
-                        cr = _parse_content_range(resp.headers.get("Content-Range", ""))
-                        if not cr:
-                            raise DownloadError("206 response without a valid Content-Range")
-                        rs, re_end, rtotal = cr
-                        if rs != cur_start:
-                            raise DownloadError(f"Content-Range starts at {rs}, expected {cur_start}")
-                        if re_end < cur_start:
-                            raise DownloadError(f"invalid Content-Range end {re_end} < start {cur_start}")
-                        if total and rtotal is not None and rtotal != total:
-                            raise DownloadError(f"remote size changed: {rtotal} != {total}")
+                            conn, resp, active_url = _request_with_redirects(
+                                transfer_url, _make_hdrs, timeout,
+                                redirect_guard=redirect_guard, auth=auth,
+                                proxy_mode=proxy_mode, proxy_url=proxy_url,
+                                stop_event=stop_event, pause_event=pause_event,
+                                release_on_pause=release_on_pause,
+                                active_conns=active_conns, conn_lock=conn_lock,
+                            )
+                        _rs, re_end, _rtotal = _validate_206_response(resp, cur_start)
+                        if not triggered_ramp:
+                            triggered_ramp = True
+                            _maybe_spawn_speculative()
 
-                        resp_read = 0
-                        while True:
-                            _abort_if_needed(stop_event, pause_event, release_on_pause)
-                            if fail_ev.is_set():
-                                return
-                            with span_lock:
-                                s, done, e = spans[idx]
-                                cur = s + done
-                                remaining = min(e, re_end) - cur + 1
-                            if remaining <= 0:
-                                break
-                            read_sz = min(_effective_chunk(limiter, CHUNK), remaining)
-                            block = resp.read(read_sz)
-                            if not block:
-                                break
-                            with span_lock:
-                                s, done, e = spans[idx]
-                                cur = s + done
-                                rem_now = max(0, min(e, re_end) - cur + 1)
-                                take = block[:rem_now] if len(block) > rem_now else block
-                            if not take:
-                                break
-                            with io_lock:
-                                _write_all_at(part_fp, cur, take)
-                            with span_lock:
-                                spans[idx][1] += len(take)
-                                counter[0] += len(take)
-                                cur_total_done = counter[0]
-                            if max_bytes is not None and max_bytes > 0 and cur_total_done > max_bytes:
-                                raise _PermanentHttpError(
-                                    f"download exceeded policy limit of {max_bytes} bytes"
-                                )
-                            if byte_budget_check is not None:
-                                byte_budget_check(cur_total_done, len(take))
-                            resp_read += len(take)
-                            _snapshot_meta(part_fp, force=False)
-                            if limiter.acquire(len(take), stop_event=eff_stop, pause_event=None if release_on_pause else pause_event) is False:
-                                _abort_if_needed(stop_event, pause_event, release_on_pause)
-                                if fail_ev.is_set():
-                                    return
-                                raise _Canceled()
-                            if domain_limiter is not None:
-                                if domain_limiter.acquire(active_url, len(take), stop_event=eff_stop, pause_event=None if release_on_pause else pause_event) is False:
-                                    _abort_if_needed(stop_event, pause_event, release_on_pause)
-                                    if fail_ev.is_set():
-                                        return
-                                    raise _Canceled()
-                            if progress:
-                                progress(cur_total_done, total)
-
+                        resp_read = _stream_span_response(idx, resp, active_url, cur_start, re_end)
                         with span_lock:
                             s, done, e = spans[idx]
                             cur_after = s + done
@@ -694,11 +867,11 @@ class HttpEngine:
                             # Server capped 206 response below span end `e`; request next slice cleanly.
                             continue
                         raise DownloadError(f"short range body: {left} bytes missing for {cur_start}-{e}")
-                    except (_Canceled, DownloadPaused):
-                        raise
-                    except _PermanentHttpError:
+                    except (_Canceled, DownloadPaused, _PermanentHttpError):
                         raise
                     except Exception as e:  # noqa
+                        if _is_permanent_os_error(e):
+                            raise _PermanentHttpError(str(e)) from e
                         _abort_if_needed(stop_event, pause_event, release_on_pause)
                         if fail_ev.is_set():
                             return
@@ -715,34 +888,203 @@ class HttpEngine:
                         _close_conn_now(conn, active_conns, conn_lock)
                 raise DownloadError(f"span {idx} failed after {retries} retries: {last_err}")
 
-            def worker():
-                while True:
-                    if canceled() or paused() or fail_ev.is_set():
+            def _run_speculative_child(parent_idx: int, cand_start: int) -> None:
+                strong_if_range = info.etag if _is_strong_etag(info.etag) else None
+                conn = None
+                committed_idx: Optional[int] = None
+                try:
+                    _abort_if_needed(stop_event, pause_event, release_on_pause)
+                    if fail_ev.is_set():
                         return
-                    idx = _claim_next_span()
-                    if idx is None:
-                        return
-                    try:
-                        _download_span(idx)
-                    except (_Canceled, DownloadPaused):
-                        return
-                    except Exception as exc:  # noqa
+
+                    def _make_hdrs(u: str, *, initial_url: Optional[str] = None, _start: int = cand_start) -> dict:
+                        h = _headers_for_url(u, base_headers, auth=auth, initial_url=initial_url or source_url)
+                        h["Range"] = f"bytes={_start}-"
+                        if strong_if_range:
+                            h["If-Range"] = strong_if_range
+                        return h
+
+                    conn, resp, active_url = _request_with_redirects(
+                        transfer_url, _make_hdrs, timeout,
+                        redirect_guard=redirect_guard, auth=auth,
+                        proxy_mode=proxy_mode, proxy_url=proxy_url,
+                        stop_event=stop_event, pause_event=pause_event,
+                        release_on_pause=release_on_pause,
+                        active_conns=active_conns, conn_lock=conn_lock,
+                    )
+                    if resp.status in _RAMP_HALT_HTTP_ERRORS or resp.status == 200:
+                        # Server throttled/refused extra concurrent connection: drop child silently, keep parent running!
                         with span_lock:
+                            ramp_state["halted"] = True
+                        return
+                    _rs, re_end, _rtotal = _validate_206_response(resp, cand_start)
+
+                    # Commit parent compaction ONLY now that child got HTTP 206 OK!
+                    with span_lock:
+                        ps, pdone, pe = spans[parent_idx]
+                        pcur = ps + pdone
+                        if cand_start <= pcur or cand_start > pe:
+                            # Parent already caught up to candidate split point: pointless child.
+                            ramp_state["halted"] = True
+                            return
+                        spans[parent_idx][2] = cand_start - 1
+                        committed_idx = len(spans)
+                        spans.append([cand_start, 0, pe])
+                        span_active.append(True)
+                        ramp_state["creating"] = False
+
+                    # Chain next speculative ramp-up now that this child succeeded!
+                    _maybe_spawn_speculative()
+
+                    resp_read = _stream_span_response(committed_idx, resp, active_url, cand_start, re_end)
+                    _close_conn_now(conn, active_conns, conn_lock)
+                    conn = None
+
+                    with span_lock:
+                        s, done, e = spans[committed_idx]
+                        left = (e - s + 1) - done
+                    if left > 0 and not fail_ev.is_set() and not canceled() and not paused():
+                        _download_span(committed_idx)
+                except (_Canceled, DownloadPaused):
+                    return
+                except _PermanentHttpError as exc:
+                    # 404/410/451/403 on resource means the remote resource is gone/forbidden: fail fast!
+                    with span_lock:
+                        errors.append(exc)
+                    fail_ev.set()
+                    return
+                except Exception as exc:  # noqa
+                    if committed_idx is None:
+                        # Speculative connection never committed: halt ramp-up if parent is alive; never break parent!
+                        with span_lock:
+                            any_alive = any(span_active)
+                            if any_alive:
+                                ramp_state["halted"] = True
+                                return
                             errors.append(exc)
                         fail_ev.set()
                         return
-                    finally:
+                    if _is_permanent_os_error(exc):
                         with span_lock:
-                            span_active[idx] = False
+                            errors.append(_PermanentHttpError(str(exc)))
+                        fail_ev.set()
+                        return
+                    if not fail_ev.is_set() and not canceled() and not paused():
+                        try:
+                            _download_span(committed_idx)
+                            return
+                        except (_Canceled, DownloadPaused):
+                            return
+                        except Exception as exc2:  # noqa
+                            with span_lock:
+                                errors.append(exc2)
+                            fail_ev.set()
+                finally:
+                    _close_conn_now(conn, active_conns, conn_lock)
+                    with span_lock:
+                        if committed_idx is None:
+                            ramp_state["creating"] = False
+                        else:
+                            span_active[committed_idx] = False
+                        ramp_state["active_threads"] -= 1
+                    if committed_idx is not None:
+                        _maybe_spawn_speculative()
 
-            n_workers = min(connections, len(spans))
-            threads = [threading.Thread(target=worker, daemon=True) for _ in range(n_workers)]
-            try:
-                for t in threads:
+            def _maybe_spawn_speculative() -> None:
+                if canceled() or paused() or fail_ev.is_set():
+                    return
+                spec_target = None
+                pending_idx = None
+                with span_lock:
+                    if ramp_state["active_threads"] >= connections:
+                        return
+                    # First resume any unclaimed incomplete span (e.g. from resumed v2 metadata).
+                    for idx, (s, done, e) in enumerate(spans):
+                        if not span_active[idx] and done < (e - s + 1):
+                            span_active[idx] = True
+                            ramp_state["active_threads"] += 1
+                            pending_idx = idx
+                            break
+                    if pending_idx is None and not ramp_state["creating"] and not ramp_state["halted"]:
+                        best_idx = -1
+                        best_rem = 0
+                        for idx, (s, done, e) in enumerate(spans):
+                            if not span_active[idx]:
+                                continue
+                            rem = (e - (s + done) + 1)
+                            if rem >= min_split and rem > best_rem:
+                                best_rem = rem
+                                best_idx = idx
+                        if best_idx >= 0:
+                            s, done, e = spans[best_idx]
+                            cur = s + done
+                            cand = cur + best_rem // 2
+                            if cur < cand <= e:
+                                ramp_state["creating"] = True
+                                ramp_state["active_threads"] += 1
+                                spec_target = (best_idx, cand)
+
+                if pending_idx is not None:
+                    t = threading.Thread(target=_run_existing_span, args=(pending_idx, None), daemon=True)
+                    with threads_lock:
+                        threads.append(t)
                     t.start()
-                for t in threads:
-                    t.join()
+                    _maybe_spawn_speculative()
+                elif spec_target is not None:
+                    p_idx, c_start = spec_target
+                    t = threading.Thread(target=_run_speculative_child, args=(p_idx, c_start), daemon=True)
+                    with threads_lock:
+                        threads.append(t)
+                    t.start()
+
+            def _run_existing_span(idx: int, preopened=None) -> None:
+                try:
+                    _download_span(idx, preopened=preopened)
+                except (_Canceled, DownloadPaused):
+                    return
+                except Exception as exc:  # noqa
+                    with span_lock:
+                        errors.append(exc)
+                    fail_ev.set()
+                    return
+                finally:
+                    with span_lock:
+                        span_active[idx] = False
+                        ramp_state["active_threads"] -= 1
+                    _maybe_spawn_speculative()
+
+            # Launch initial active span(s) (1 span on fresh download; up to `connections` on resumed multi-span).
+            initial_launches: list[tuple[int, object]] = []
+            with span_lock:
+                for idx, (s, done, e) in enumerate(spans):
+                    if ramp_state["active_threads"] >= connections:
+                        break
+                    if not span_active[idx] and done < (e - s + 1):
+                        span_active[idx] = True
+                        ramp_state["active_threads"] += 1
+                        w = warm_stream if (idx == 0 and warm_stream is not None) else None
+                        if w is not None:
+                            warm_stream = None
+                        initial_launches.append((idx, w))
+
+            try:
+                for idx, w in initial_launches:
+                    t = threading.Thread(target=_run_existing_span, args=(idx, w), daemon=True)
+                    with threads_lock:
+                        threads.append(t)
+                    t.start()
+                # Wait until every dynamically spawned thread finishes.
+                joined = 0
+                while True:
+                    with threads_lock:
+                        cur_threads = list(threads[joined:])
+                    if not cur_threads:
+                        break
+                    for t in cur_threads:
+                        t.join()
+                        joined += 1
             finally:
+                _drop_warm()
                 done_ev.set()
                 watcher.join(timeout=1)
                 _snapshot_meta(part_fp, force=True)
@@ -801,11 +1143,13 @@ class HttpEngine:
             old_url = old_meta.get("url") if isinstance(old_meta, dict) else None
             old_total = int(old_meta.get("total") or 0) if isinstance(old_meta, dict) else 0
             old_etag = old_meta.get("etag") if isinstance(old_meta, dict) else None
+            old_lm = old_meta.get("last_modified") if isinstance(old_meta, dict) else None
             url_ok = old_url in (source_url, transfer_url)
             total_ok = (old_total == 0 or total == 0 or old_total == total)
             etag_ok = (not info.etag or not old_etag or old_etag == info.etag)
+            lm_ok = (not info.last_modified or not old_lm or old_lm == info.last_modified)
 
-            if old_meta is not None and not (url_ok and total_ok and etag_ok):
+            if old_meta is not None and not (url_ok and total_ok and etag_ok and lm_ok):
                 for p in (part_path, meta_path):
                     try:
                         os.remove(p)
@@ -820,6 +1164,7 @@ class HttpEngine:
                 total = old_total
 
             cur_etag = info.etag or old_etag
+            cur_lm = info.last_modified or old_lm
             if os.path.exists(part_path):
                 _atomic_write_json(meta_path, {
                     "version": 2,
@@ -827,6 +1172,7 @@ class HttpEngine:
                     "final_url": transfer_url,
                     "total": total,
                     "etag": cur_etag,
+                    "last_modified": cur_lm,
                 })
 
             existing = os.path.getsize(part_path) if os.path.exists(part_path) else 0
@@ -873,22 +1219,28 @@ class HttpEngine:
                         counter = [start]
                         mode = "ab"
 
-                        def _make_hdrs(u: str, *, initial_url: Optional[str] = None) -> dict:
-                            h = _headers_for_url(u, base_headers, auth=auth, initial_url=initial_url or source_url)
-                            if start > 0:
-                                h["Range"] = f"bytes={start}-"
-                                if _is_strong_etag(cur_etag):
-                                    h["If-Range"] = cur_etag
-                            return h
+                        if attempt == 0 and start == 0 and warm_stream is not None:
+                            conn, resp, active_url = warm_stream
+                            warm_stream = None
+                            with conn_lock:
+                                active_conns.add(conn)
+                        else:
+                            def _make_hdrs(u: str, *, initial_url: Optional[str] = None, _st: int = start, _et: Optional[str] = cur_etag) -> dict:
+                                h = _headers_for_url(u, base_headers, auth=auth, initial_url=initial_url or source_url)
+                                if _st > 0:
+                                    h["Range"] = f"bytes={_st}-"
+                                    if _is_strong_etag(_et):
+                                        h["If-Range"] = _et
+                                return h
 
-                        conn, resp, active_url = _request_with_redirects(
-                            transfer_url, _make_hdrs, timeout,
-                            redirect_guard=redirect_guard, auth=auth,
-                            proxy_mode=proxy_mode, proxy_url=proxy_url,
-                            stop_event=stop_event, pause_event=pause_event,
-                            release_on_pause=release_on_pause,
-                            active_conns=active_conns, conn_lock=conn_lock,
-                        )
+                            conn, resp, active_url = _request_with_redirects(
+                                transfer_url, _make_hdrs, timeout,
+                                redirect_guard=redirect_guard, auth=auth,
+                                proxy_mode=proxy_mode, proxy_url=proxy_url,
+                                stop_event=stop_event, pause_event=pause_event,
+                                release_on_pause=release_on_pause,
+                                active_conns=active_conns, conn_lock=conn_lock,
+                            )
                         if resp.status == 416:
                             r416_total = _parse_416_total(resp.headers.get("Content-Range", ""))
                             resolved_total = r416_total if r416_total is not None else total
@@ -896,7 +1248,7 @@ class HttpEngine:
                                 total = resolved_total
                                 _atomic_write_json(meta_path, {
                                     "version": 2, "url": source_url, "final_url": active_url,
-                                    "total": total, "etag": cur_etag,
+                                    "total": total, "etag": cur_etag, "last_modified": cur_lm,
                                 })
                                 ok = True
                                 break
@@ -909,12 +1261,16 @@ class HttpEngine:
                             raise DownloadError("HTTP 416: invalid partial range")
                         if resp.status in _PERMANENT_HTTP_ERRORS:
                             raise _PermanentHttpError(f"HTTP {resp.status}")
+                        if resp.status in _TRANSIENT_HTTP_ERRORS:
+                            ra = _parse_retry_after(resp.headers.get("Retry-After"))
+                            raise _RetryableHttpError(f"HTTP {resp.status}", status=resp.status, retry_after=ra)
                         if resp.status not in (200, 206):
                             raise DownloadError(f"HTTP {resp.status}")
 
                         cl_hdr = resp.headers.get("Content-Length")
                         expected_resp_len = int(cl_hdr) if (cl_hdr and cl_hdr.isdigit()) else None
                         resp_etag = resp.headers.get("ETag") or cur_etag
+                        resp_lm = resp.headers.get("Last-Modified") or cur_lm
 
                         if resp.status == 206:
                             cr = _parse_content_range(resp.headers.get("Content-Range", ""))
@@ -949,9 +1305,10 @@ class HttpEngine:
                                 f"download size {total} exceeds policy limit {max_bytes} bytes"
                             )
                         cur_etag = resp_etag
+                        cur_lm = resp_lm
                         _atomic_write_json(meta_path, {
                             "version": 2, "url": source_url, "final_url": active_url,
-                            "total": total, "etag": cur_etag,
+                            "total": total, "etag": cur_etag, "last_modified": cur_lm,
                         })
 
                         remaining = (total - start) if total else None
@@ -1004,6 +1361,9 @@ class HttpEngine:
                         last_err = e
                         break
                     except Exception as e:  # noqa
+                        if _is_permanent_os_error(e):
+                            last_err = _PermanentHttpError(str(e))
+                            break
                         _abort_if_needed(stop_event, pause_event, release_on_pause)
                         last_err = e
                         if attempt + 1 < max_attempts:
@@ -1016,6 +1376,7 @@ class HttpEngine:
                     finally:
                         _close_conn_now(conn, active_conns, conn_lock)
             finally:
+                _drop_warm()
                 done_ev.set()
                 watcher.join(timeout=1)
                 if not ok and not os.path.exists(part_path) and os.path.exists(meta_path):

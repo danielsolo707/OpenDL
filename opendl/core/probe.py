@@ -22,6 +22,7 @@ class ProbeInfo:
     filename: Optional[str] = None
     content_type: Optional[str] = None
     etag: Optional[str] = None
+    last_modified: Optional[str] = None
     blocked_redirect: Optional[str] = None
 
 
@@ -187,6 +188,7 @@ def probe(
                 info.supports_ranges = ar == "bytes"
                 info.content_type = h.get("Content-Type")
                 info.etag = h.get("ETag")
+                info.last_modified = h.get("Last-Modified")
                 info.filename = _filename_from_headers(h, info.final_url)
         except HTTPError as exc:
             if redir_handler.blocked_target:
@@ -235,6 +237,8 @@ def probe(
                         info.content_type = h.get("Content-Type")
                     if not info.etag:
                         info.etag = h.get("ETag")
+                    if not info.last_modified:
+                        info.last_modified = h.get("Last-Modified")
                     if not info.filename:
                         info.filename = _filename_from_headers(h, info.final_url)
             except HTTPError as exc:
