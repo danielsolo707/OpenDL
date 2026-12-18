@@ -1,0 +1,10 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+body{font:14px system-ui,sans-serif;width:320px;margin:16px;color:#17202a}label{display:block;margin:10px 0 4px}input{width:100%;box-sizing:border-box;padding:8px}button{margin-top:12px;padding:9px 12px;cursor:pointer}#status{margin-top:12px;white-space:pre-wrap}.muted{color:#5f6b7a}
+</style></head><body>
+<h2>OpenDL</h2><div id="connection" class="muted">Checking daemon…</div>
+<label>URL<input id="url" type="url" placeholder="https://example.com/file.zip"></label>
+<label>Queue<input id="queue" value="default"></label>
+<label>Destination folder (optional)<input id="destDir" placeholder="Leave empty for OpenDL default"></label>
+<button id="send">Send to OpenDL</button> <button id="options">Options</button>
+<div id="status" role="status"></div>
+<script src="shared.js"></script><script src="popup.js"></script></body></html>

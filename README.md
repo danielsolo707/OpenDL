@@ -6,7 +6,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![MCP: 28 Tools](https://img.shields.io/badge/MCP-28%20Tools%20%C2%B7%208%20Resources-38e8df.svg)](#4-mcp-server-ai-agents)
-[![Tests: 256](https://img.shields.io/badge/tests-256%20unit%20%26%20regression-34d399.svg)](#testing)
+[![Tests: 265](https://img.shields.io/badge/tests-265%20unit%20%26%20regression-34d399.svg)](#testing)
 [![CI](https://github.com/danielsolo707/OpenDL/actions/workflows/ci.yml/badge.svg)](https://github.com/danielsolo707/OpenDL/actions/workflows/ci.yml)
 
 > **Alpha Notice (`v0.1.0`):** OpenDL is an early public alpha. Its zero-dependency core engine, SQLite persistence, CLI, Web Dashboard, TUI, and MCP server are tested locally against embedded servers, while optional external backends (`aria2c`, `yt-dlp`, `qBittorrent`) and live multi-environment edge cases are still being hardened. See [CHANGELOG.md](CHANGELOG.md) for current scope and known caveats.
@@ -14,6 +14,8 @@
 **OpenDL** unites a **mouse-enabled interactive TUI Control Center**, a scriptable **CLI**, a headless **HTTP JSON daemon with a Dark Sea Glass Web Dashboard**, a **browser extension Native Messaging host**, and a policy-scoped **Model Context Protocol (MCP) server** — all powered by a pure Python standard-library core with SQLite WAL persistence and optional `aria2c`, `yt-dlp`, and `qBittorrent` backends.
 
 ![OpenDL Architecture](docs/screenshots/architecture.svg)
+
+> **Alpha status:** OpenDL is pre-1.0 software. Start with `opendl doctor`, keep the daemon on loopback, and verify release checksums before upgrading. See [Quickstart](docs/QUICKSTART.md), [Privacy](PRIVACY.md), [Security](SECURITY.md), [MCP guide](docs/MCP.md), [FAQ](docs/FAQ.md), and the [browser extension](extension/README.md).
 
 ---
 
@@ -72,6 +74,7 @@ pip install -e .
 
 # Recommended full desktop setup (Rich interactive TUI + MCP server + yt-dlp)
 pip install -e ".[all]"
+opendl doctor
 ```
 
 | Extra | Purpose |
@@ -234,7 +237,7 @@ Tests run locally against embedded Range-capable HTTP servers and temporary SQLi
   python -m unittest discover -s tests -t .
   ```
 
-- **Full test suite & static checks (requires dev extras)**: Install `pip install -e ".[dev]"` to exercise all 256 tests (including Rich TUI, MCP, and `yt-dlp` unit suites; on Windows without symlink privilege, 1 symlink-escape test skips automatically) plus lint and typecheck gates:
+- **Full test suite & static checks (requires dev extras)**: Install `pip install -e ".[dev]"` to exercise all 265 tests (including Rich TUI, MCP, and `yt-dlp` unit suites; on Windows without symlink privilege, 1 symlink-escape test skips automatically) plus lint and typecheck gates:
 
   ```bash
   python -m unittest discover -s tests -t . -v

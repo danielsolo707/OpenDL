@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Added `opendl doctor` first-run diagnostics.
+- Added explicit `opendl update` release checking without silent self-update.
+- Added opt-in, local-only telemetry foundation (off by default, no upload).
+- Added a Manifest V3 browser extension for sending links to the local daemon.
+- Added privacy, security, quickstart, MCP, extension, FAQ, and support documentation.
+
 All notable changes to OpenDL are documented in this file.
 
 ## [0.1.0] - 2026-12-19 (Public Alpha)

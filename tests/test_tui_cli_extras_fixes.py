@@ -22,6 +22,14 @@ from opendl.tui.app import _DUP_POLICIES, _TuiState, _handle_mouse_click, build_
 _HAS_RICH = importlib.util.find_spec("rich") is not None
 
 
+try:
+    import rich  # noqa: F401
+
+    _HAS_RICH = True
+except ImportError:
+    _HAS_RICH = False
+
+
 class TestCliTuiExtrasBugFixes(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="opendl-step6-")
@@ -67,6 +75,7 @@ class TestCliTuiExtrasBugFixes(unittest.TestCase):
         self.assertEqual(rc_cfg, 0)
         self.assertNotIn("CliSecret99", buf_cfg.getvalue())
 
+    @unittest.skipUnless(_HAS_RICH, "requires the optional 'tui' extra (rich)")
     def test_tui_queue_toggle_preserves_hooks_and_visual_mode_bounds_and_rich_markup_escape(self):
         self.assertIn("error", _DUP_POLICIES)
         mgr = DownloadManager(download_dir=self.tmp, db_path=self.db)

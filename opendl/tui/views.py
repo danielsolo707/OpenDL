@@ -729,7 +729,9 @@ def build_rich_renderable(
     term_height: Optional[int] = None,
 ):
     if not _HAS_RICH:
-        raise ImportError("rich is required for Rich TUI rendering; install opendl[tui]")
+        raise ImportError(
+            "The Rich TUI requires the optional 'tui' extra: pip install 'opendl[tui]'"
+        )
     sz = shutil.get_terminal_size((110, 30))
     width = term_width or sz.columns
     height = term_height or sz.lines
