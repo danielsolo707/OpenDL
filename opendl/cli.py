@@ -313,6 +313,11 @@ def build_parser() -> argparse.ArgumentParser:
         _p.add_argument("--token", default=None)
         _p.add_argument("--cert", default=None, help="TLS certificate file (enables HTTPS)")
         _p.add_argument("--key", default=None, help="TLS private key file")
+        _p.add_argument("--allow-remote", action="store_true", default=False,
+                        help="allow non-loopback bind (requires --cert TLS)")
+        _p.add_argument("--allow-exec-hooks", action="store_true",
+                        default=os.environ.get("OPENDL_ALLOW_EXEC_HOOKS", "").strip().lower() in ("1", "true", "yes", "on"),
+                        help="allow setting queue shell hooks and raw aria2_args via daemon API (off by default)")
         add_mgr_overrides(_p)
     srv.add_argument("action", nargs="?", default="start", choices=["start", "status", "stop"])
     srv.add_argument("urls", nargs="*")
@@ -720,19 +725,41 @@ def main(argv: Optional[list] = None) -> int:
 
         if cmd == "web":
             from .web import daemon
+            try:
+                daemon.validate_bind_policy(
+                    args.host, certfile=args.cert, keyfile=args.key, allow_remote=bool(args.allow_remote)
+                )
+            except ValueError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
             active = mgr.start(allow_passive=True)
             if not active:
                 print(
                     f"Note: another dispatcher holds {mgr.db_path}; web UI running in passive standby mode.",
                     file=sys.stderr,
                 )
-            daemon.serve(mgr, host=args.host, port=1700 if args.port is None else args.port, token=args.token,
-                         certfile=args.cert, keyfile=args.key)
+            daemon.serve(
+                mgr,
+                host=args.host,
+                port=1700 if args.port is None else args.port,
+                token=args.token,
+                certfile=args.cert,
+                keyfile=args.key,
+                allow_remote=bool(args.allow_remote),
+                allow_exec_hooks=bool(args.allow_exec_hooks),
+            )
             return 0
 
         if cmd == "server":
             from .web import daemon
             if args.action == "start":
+                try:
+                    daemon.validate_bind_policy(
+                        args.host, certfile=args.cert, keyfile=args.key, allow_remote=bool(args.allow_remote)
+                    )
+                except ValueError as exc:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                    return 2
                 active = mgr.start(allow_passive=True)
                 if not active:
                     print(
@@ -741,8 +768,16 @@ def main(argv: Optional[list] = None) -> int:
                     )
                 for u in args.urls:
                     mgr.add(u, on_duplicate="policy")
-                daemon.serve(mgr, host=args.host, port=1700 if args.port is None else args.port, token=args.token,
-                             certfile=args.cert, keyfile=args.key)
+                daemon.serve(
+                    mgr,
+                    host=args.host,
+                    port=1700 if args.port is None else args.port,
+                    token=args.token,
+                    certfile=args.cert,
+                    keyfile=args.key,
+                    allow_remote=bool(args.allow_remote),
+                    allow_exec_hooks=bool(args.allow_exec_hooks),
+                )
             elif args.action == "status":
                 from .web.remote import RemoteMgr
                 live = daemon.discover_running_daemon(mgr.db_path)

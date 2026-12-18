@@ -22,7 +22,8 @@ class _RemoteStore:
         self.mgr = mgr
 
     def list_events(self, limit: int = 100) -> list:
-        return self.mgr._get("/api/events").get("data", [])[:limit]
+        lim = max(1, min(int(limit), 500))
+        return self.mgr._get(f"/api/events?limit={lim}").get("data", [])[:lim]
 
     def list_queues(self) -> list:
         return self.mgr._get("/api/queues").get("data", [])
@@ -138,10 +139,14 @@ class RemoteMgr:
         return data
 
     def get(self, job_id: str):
-        for j in self.list():
-            if j.id == job_id:
-                return j
-        return None
+        try:
+            r = self._get("/api/jobs/" + urllib.parse.quote(str(job_id), safe=""))
+            data = r.get("data")
+            return _JobView(data) if isinstance(data, dict) else None
+        except RuntimeError as exc:
+            if "HTTP 404" in str(exc):
+                return None
+            raise
 
     def list_queues(self) -> list:
         return self.store.list_queues()
@@ -199,15 +204,20 @@ class RemoteMgr:
         return bool(self._post("/api/prioritize_now", {"id": job_id}).get("ok"))
 
     def add_queue(self, q) -> None:
-        self._post("/api/queue_add", {
+        payload = {
             "name": getattr(q, "name", q),
             "concurrency": getattr(q, "concurrency", 4),
             "priority": getattr(q, "priority", 0),
             "speed_limit": getattr(q, "speed_limit", 0),
             "default_dir": getattr(q, "default_dir", None),
-            "on_success": getattr(q, "on_success", None),
-            "on_stop": getattr(q, "on_stop", None),
-        })
+        }
+        on_success = getattr(q, "on_success", None)
+        on_stop = getattr(q, "on_stop", None)
+        if on_success:
+            payload["on_success"] = on_success
+        if on_stop:
+            payload["on_stop"] = on_stop
+        self._post("/api/queue_add", payload)
 
     def remove_queue(self, name: str) -> bool:
         return bool(self._post("/api/queue_rm", {"name": name}).get("ok"))

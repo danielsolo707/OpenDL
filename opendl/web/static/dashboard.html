@@ -389,12 +389,17 @@
             <!-- 2. Daemon Auth & MCP Bridge -->
             <div class="set-box">
               <h4><svg class="i"><use href="#i-bot"/></svg>Daemon Auth & MCP Bridge</h4>
+              <div class="dr-alert warn" style="display:flex;margin-bottom:10px;font-size:12px">
+                <svg class="i" style="flex:none;margin-top:1px"><use href="#i-warn"/></svg>
+                <span><strong>Security notice:</strong> A daemon token is effectively <strong>shell-level control</strong> (full local file writes, plus command execution when <code>--allow-exec-hooks</code> or external backends are enabled). Stored only in an <code>HttpOnly; SameSite=Strict</code> session cookie, never in <code>localStorage</code> or URLs.</span>
+              </div>
               <div class="field">
-                <label for="tokenInput">Bearer Auth Token</label>
-                <input class="mono" id="tokenInput" type="password" placeholder="Paste token from opendl.token">
+                <label for="tokenInput">Bearer Auth Token (sign in or rotate)</label>
+                <input class="mono" id="tokenInput" type="password" placeholder="Paste token from opendl.token" autocomplete="off">
                 <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">
                   <button class="glass c-surface tb-btn" id="toggleTokVisBtn" type="button" style="height:31px;font-size:12px">Show</button>
-                  <button class="glass c-indigo tb-btn" id="applyTokenBtn" type="button" style="height:31px;font-size:12px">Apply</button>
+                  <button class="glass c-indigo tb-btn" id="applyTokenBtn" type="button" style="height:31px;font-size:12px">Sign In</button>
+                  <button class="glass c-surface tb-btn" id="logoutBtn" type="button" style="height:31px;font-size:12px">Sign Out</button>
                   <button class="glass c-cyan tb-btn" id="copyTokenBtn" type="button" style="height:31px;font-size:12px"><svg class="i"><use href="#i-copy"/></svg>Copy</button>
                   <button class="glass c-coral tb-btn" id="rotateTokenBtn" type="button" style="height:31px;font-size:12px" title="Generate and save a new daemon token">Rotate</button>
                 </div>
@@ -740,8 +745,11 @@
       </div>
       <button class="ico-btn" data-close="authModal" aria-label="Close"><svg class="i"><use href="#i-close"/></svg></button>
     </div>
-    <p style="font-size:13px;opacity:.75;margin-bottom:14px;line-height:1.5">
-      Paste the bearer token from your <code class="mono">opendl.token</code> file or <code class="mono">opendl token</code> CLI output.
+    <p style="font-size:13px;opacity:.75;margin-bottom:10px;line-height:1.5">
+      Paste the bearer token from your <code class="mono">opendl.token</code> file or <code class="mono">opendl token</code> CLI output. Authentication uses an <code class="mono">HttpOnly</code> session cookie (never stored in <code class="mono">localStorage</code> or URL query parameters).
+    </p>
+    <p style="font-size:12px;color:var(--amb-acc);margin-bottom:14px;line-height:1.45">
+      Warning: A daemon token grants effectively shell-level control over OpenDL downloads, local file writes, and (if <code class="mono">--allow-exec-hooks</code> is enabled) hook execution. Never share it.
     </p>
     <form id="tokenForm" style="display:flex;flex-direction:column;gap:12px">
       <div class="field">

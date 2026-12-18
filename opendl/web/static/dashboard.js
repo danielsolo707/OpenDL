@@ -100,17 +100,11 @@ const SFX = (()=>{
   return {tap, glide, chime, setEnabled:v=>{enabled=!!v; localStorage.setItem('opendl_sfx', enabled?'1':'0');}, isEnabled:()=>enabled};
 })();
 
-/* ═════════════ Token & Core Utilities ═════════════ */
-const qsTok = new URLSearchParams(location.search).get('token');
-if (qsTok) {
-  localStorage.setItem('opendl_token', qsTok);
-  try {
-    const u = new URL(location.href);
-    u.searchParams.delete('token');
-    history.replaceState(null, '', u.pathname + u.search + u.hash);
-  } catch (e) {}
-}
-let TOKEN = qsTok || localStorage.getItem('opendl_token') || '';
+/* ═════════════ Session Auth & Core Utilities ═════════════ */
+// Browser auth uses an HttpOnly; SameSite=Strict session cookie issued by POST /api/auth/login.
+// Never read tokens from URL query parameters and never persist tokens in localStorage.
+try { localStorage.removeItem('opendl_token'); } catch (_) {}
+let lastRotatedToken = '';
 
 const root = document.documentElement, $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
 const reduce = matchMedia('(prefers-reduced-motion:reduce)').matches;
@@ -212,9 +206,10 @@ const state = {
 /* ═════════════ API Transport ═════════════ */
 async function api(path, data=undefined){
   const headers = {'Content-Type':'application/json'};
-  if(TOKEN) headers['Authorization'] = 'Bearer ' + TOKEN;
+  if(data !== undefined) headers['X-OpenDL-CSRF'] = '1';
   const res = await fetch(path, {
     method: data !== undefined ? 'POST' : 'GET',
+    credentials: 'same-origin',
     headers,
     body: data !== undefined ? JSON.stringify(data) : undefined
   });
@@ -970,7 +965,7 @@ function renderSettings(){
     capSel.appendChild(opt); capSel.value = capVal;
   }
 
-  $('#tokenInput').value = TOKEN;
+  if(lastRotatedToken && $('#tokenInput')) $('#tokenInput').value = lastRotatedToken;
   renderMcpSnippet();
   renderDomainRules();
   renderStatusBarControls();
@@ -1037,7 +1032,7 @@ function closeMoreMenu(){
 
 function navigate(view, filter=null){
   state.activeView = view;
-  if(filter !== null) state.statusFilter = filter;
+  if(filter !== null){ state.statusFilter = filter; state.lastCheckedIdx = null; }
   closeMoreMenu();
   closeCtxMenu();
   $$('.nav-item, #navSettingsBtn').forEach(b => {
@@ -1065,6 +1060,7 @@ $('#sbQueueFilterList').addEventListener('click', e => {
   const b = e.target.closest('[data-qfilter]'); if(!b) return;
   const q = b.dataset.qfilter;
   state.queueFilter = state.queueFilter === q ? '' : q;
+  state.lastCheckedIdx = null;
   SFX.tap(600);
   navigate('downloads', state.statusFilter);
   renderSidebarQueueFilters();
@@ -1264,15 +1260,17 @@ document.addEventListener('drop', async e => {
   if(!dt) return;
   if(dt.files && dt.files.length){
     const file = dt.files[0];
-    try{
-      const content = await file.text();
-      const urls = extractUrlsFromText(content);
-      if(urls.length){
-        openAddModal(urls);
-        toast(`Loaded ${urls.length} URL(s) from ${file.name}`);
-        return;
-      }
-    }catch(_){}
+    if(file.size <= 1024 * 1024){
+      try{
+        const content = await file.text();
+        const urls = extractUrlsFromText(content);
+        if(urls.length){
+          openAddModal(urls);
+          toast(`Loaded ${urls.length} URL(s) from ${file.name}`);
+          return;
+        }
+      }catch(_){}
+    }
   }
   const raw = dt.getData('text/uri-list') || dt.getData('text/plain') || '';
   const urls = extractUrlsFromText(raw);
@@ -1363,6 +1361,11 @@ function renderInspectorData(j){
   } else if(st === 'failed'){
     if(j.error) kvRows.push(['Error', j.error]);
     if(j.retry_count) kvRows.push(['Retries', String(j.retry_count)]);
+    const qinfo = j.meta && typeof j.meta === 'object' ? j.meta.quarantine : null;
+    if(qinfo && qinfo.path){
+      kvRows.push(['Quarantined File', qinfo.path]);
+      if(qinfo.actual) kvRows.push(['Actual Hash', `${qinfo.checksum_type || 'sha256'}: ${qinfo.actual}`]);
+    }
   }
   if(j.speed_limit) kvRows.push(['Speed Cap', fmtSpeed(j.speed_limit)]);
   if(j.checksum) kvRows.push(['Checksum', `${j.checksum_type}: ${j.checksum}`]);
@@ -1678,7 +1681,7 @@ $('#drVerifyBtn').addEventListener('click', async () => {
 });
 
 /* Top Toolbar & Overflow Actions */
-$('#filterInput').addEventListener('input', e => { state.searchQuery = e.target.value; renderDownloads(); });
+$('#filterInput').addEventListener('input', e => { state.searchQuery = e.target.value; state.lastCheckedIdx = null; renderDownloads(); });
 $('#pauseAllBtn').addEventListener('click', async () => {
   try{
     const body = state.queueFilter ? {queue: state.queueFilter} : {};
@@ -1695,7 +1698,7 @@ $('#resumeAllBtn').addEventListener('click', async () => {
 });
 $('#retryFailedBtn').addEventListener('click', async () => {
   closeMoreMenu();
-  const failed = state.jobs.filter(j => j.status === 'failed');
+  const failed = state.jobs.filter(j => j.status === 'failed' && (!state.queueFilter || (j.queue || 'default') === state.queueFilter));
   if(!failed.length){ toast('No failed downloads to retry'); return; }
   try{
     await Promise.all(failed.map(j => api('/api/refresh', {id: j.id})));
@@ -1765,8 +1768,13 @@ function openQueueModal(q=null){
   $('#qPriority').value = q ? q.priority : 0;
   $('#qLimitKB').value = q && q.speed_limit ? Math.round(q.speed_limit / KB) : 0;
   $('#qDir').value = q && q.default_dir ? q.default_dir : '';
+  const hooksOn = Boolean(state.config && state.config.allow_exec_hooks);
   $('#qOnSuccess').value = q && q.on_success ? q.on_success : '';
   $('#qOnStop').value = q && q.on_stop ? q.on_stop : '';
+  $('#qOnSuccess').disabled = !hooksOn;
+  $('#qOnStop').disabled = !hooksOn;
+  $('#qOnSuccess').placeholder = hooksOn ? 'Optional shell command' : 'Disabled (--allow-exec-hooks required)';
+  $('#qOnStop').placeholder = hooksOn ? 'Optional shell command' : 'Disabled (--allow-exec-hooks required)';
   $('#queueModal').classList.add('open');
 }
 $('#addQueueBtn').addEventListener('click', () => openQueueModal(null));
@@ -1774,16 +1782,21 @@ $('#qForm').addEventListener('submit', async e => {
   e.preventDefault();
   const name = $('#qName').value.trim();
   if(!name) return;
+  const hooksOn = Boolean(state.config && state.config.allow_exec_hooks);
+  const payload = {
+    name,
+    concurrency: Math.max(1, parseInt($('#qConc').value, 10) || 4),
+    priority: parseInt($('#qPriority').value, 10) || 0,
+    speed_limit: Math.max(0, (parseInt($('#qLimitKB').value, 10) || 0) * KB),
+    default_dir: $('#qDir').value.trim() || null
+  };
+  if(hooksOn){
+    payload.on_success = $('#qOnSuccess').value.trim() || null;
+    payload.on_stop = $('#qOnStop').value.trim() || null;
+  }
   try{
-    await api('/api/queue_add', {
-      name,
-      concurrency: Math.max(1, parseInt($('#qConc').value, 10) || 4),
-      priority: parseInt($('#qPriority').value, 10) || 0,
-      speed_limit: Math.max(0, (parseInt($('#qLimitKB').value, 10) || 0) * KB),
-      default_dir: $('#qDir').value.trim() || null,
-      on_success: $('#qOnSuccess').value.trim() || null,
-      on_stop: $('#qOnStop').value.trim() || null
-    });
+    const r = await api('/api/queue_add', payload);
+    if(!r.ok){ toast(r.error || 'Failed to save queue'); return; }
     SFX.chime(); closeModal('queueModal'); toast(`Saved queue "${name}"`);
     await refreshQueues(); await pollNow();
   }catch(err){ toast(err.message); }
@@ -1965,7 +1978,8 @@ if($('#proxyModeSel')) $('#proxyModeSel').addEventListener('change', e => {
 if($('#saveProxyBtn')) $('#saveProxyBtn').addEventListener('click', () => {
   const pu = $('#proxyUrlInput') ? $('#proxyUrlInput').value.trim() : '';
   SFX.tap(640);
-  updateConfig({proxy_mode: 'custom', proxy_url: pu}, pu ? `Proxy set to ${pu}` : 'Custom proxy cleared');
+  const safeLbl = pu.replace(/\/\/([^:@/\s]+):([^@/\s]+)@/, '//$1:***@');
+  updateConfig({proxy_mode: 'custom', proxy_url: pu}, pu ? `Proxy set to ${safeLbl}` : 'Custom proxy cleared');
 });
 
 /* Domain Rules */
@@ -2008,30 +2022,59 @@ $('#domainRulesList').addEventListener('click', async e => {
   }catch(err){ toast(err.message); }
 });
 
-/* Token, Auth Modal & Daemon Stop */
-function saveAndConnectToken(raw){
-  TOKEN = (raw || '').trim();
-  localStorage.setItem('opendl_token', TOKEN);
-  $('#tokenInput').value = TOKEN;
-  $('#authTokenInput').value = TOKEN;
-  pollAll();
+/* Session Auth, Auth Modal, Rotate & Daemon Stop */
+async function saveAndConnectToken(raw){
+  const tok = (raw || '').trim();
+  if(!tok){ toast('Enter daemon token'); return false; }
+  try{
+    const r = await api('/api/auth/login', {token: tok});
+    if(!r || !r.ok){
+      setConnState('auth', (r && r.error) || 'Invalid daemon token');
+      toast((r && r.error) || 'Invalid daemon token');
+      return false;
+    }
+    lastRotatedToken = '';
+    if($('#tokenInput')) $('#tokenInput').value = '';
+    if($('#authTokenInput')) $('#authTokenInput').value = '';
+    await pollAll();
+    return true;
+  }catch(e){
+    setConnState('auth', e.message || 'Authentication failed');
+    toast(e.message || 'Authentication failed');
+    return false;
+  }
 }
-$('#openAuthBtn').addEventListener('click', () => { $('#authTokenInput').value = TOKEN; $('#authModal').classList.add('open'); setTimeout(()=>$('#authTokenInput').focus(), 100); });
+$('#openAuthBtn').addEventListener('click', () => { $('#authTokenInput').value = ''; $('#authModal').classList.add('open'); setTimeout(()=>$('#authTokenInput').focus(), 100); });
 $('#retryConnBtn').addEventListener('click', () => { SFX.tap(600); pollAll(); });
-$('#tokenForm').addEventListener('submit', e => {
+$('#tokenForm').addEventListener('submit', async e => {
   e.preventDefault();
-  SFX.chime();
-  closeModal('authModal');
-  saveAndConnectToken($('#authTokenInput').value);
+  const ok = await saveAndConnectToken($('#authTokenInput').value);
+  if(ok){ SFX.chime(); closeModal('authModal'); toast('Signed in with HttpOnly session cookie'); }
 });
-$('#applyTokenBtn').addEventListener('click', () => { SFX.chime(); saveAndConnectToken($('#tokenInput').value); toast('Token saved & reconnecting'); });
+$('#applyTokenBtn').addEventListener('click', async () => {
+  const ok = await saveAndConnectToken($('#tokenInput').value);
+  if(ok){ SFX.chime(); toast('Signed in with HttpOnly session cookie'); }
+});
+if($('#logoutBtn')) $('#logoutBtn').addEventListener('click', async () => {
+  try{
+    await api('/api/auth/logout', {});
+    lastRotatedToken = '';
+    if($('#tokenInput')) $('#tokenInput').value = '';
+    setConnState('auth', 'Signed out — enter daemon token to reconnect');
+    SFX.tap(460); toast('Signed out');
+  }catch(e){ toast(e.message); }
+});
 $('#toggleTokVisBtn').addEventListener('click', () => {
   const inp = $('#tokenInput');
   const show = inp.type === 'password';
   inp.type = show ? 'text' : 'password';
   $('#toggleTokVisBtn').textContent = show ? 'Hide' : 'Show';
 });
-$('#copyTokenBtn').addEventListener('click', () => copyText($('#tokenInput').value || TOKEN, 'Bearer token'));
+$('#copyTokenBtn').addEventListener('click', () => {
+  const val = ($('#tokenInput').value || lastRotatedToken || '').trim();
+  if(!val){ toast('Token is not stored in browser; paste or rotate to copy'); return; }
+  copyText(val, 'Bearer token');
+});
 let tokenRotating = false;
 $('#rotateTokenBtn').addEventListener('click', async () => {
   if(tokenRotating) return;
@@ -2039,12 +2082,11 @@ $('#rotateTokenBtn').addEventListener('click', async () => {
   try {
     const r = await api('/api/token_rotate', {});
     if (r && r.token) {
-      TOKEN = r.token;
-      try { localStorage.setItem('opendl_token', r.token); } catch (_) {}
+      lastRotatedToken = r.token;
       $('#tokenInput').value = r.token;
       if (typeof renderMcpSnippet === 'function') renderMcpSnippet();
       SFX.chime();
-      toast('Bearer token rotated & saved');
+      toast('Bearer token rotated (displayed once; copy now if needed)');
     }
   } catch (e) { toast(e.message || 'Rotate failed'); }
   finally {

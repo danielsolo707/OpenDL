@@ -457,7 +457,8 @@ class TestSecurityRegressions(_Temp):
                 return e.code
 
         self.assertEqual(code("/api/status?token=tokX"), 401)
-        self.assertEqual(code("/api/status?token=tok"), 200)
+        # B2: query-string token authentication is refused even for the exact token.
+        self.assertEqual(code("/api/status?token=tok"), 401)
         self.assertEqual(code("/api/status", {"Authorization": "Bearer tok"}), 200)
 
 
@@ -790,7 +791,8 @@ class TestAuditFixes(_Temp):
         from opendl.core.net import urlopen_safe
         from opendl.web.dashboard import DASHBOARD_HTML
         self.assertIn("esc(", DASHBOARD_HTML)
-        self.assertIn("qsTok || localStorage.getItem('opendl_token')", DASHBOARD_HTML)
+        self.assertNotIn("localStorage.getItem('opendl_token')", DASHBOARD_HTML)
+        self.assertIn("/api/auth/login", DASHBOARD_HTML)
         self.assertIn("concVal", DASHBOARD_HTML)
         self.assertNotIn("onclick=\"op(", DASHBOARD_HTML)
 

@@ -8,18 +8,24 @@ import secrets
 import ssl
 import threading
 import time
+from collections import deque
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .. import __version__
 from ..core import DownloadManager, aria2c_available, ytdlp_available
 from ..core.model import Queue, Schedule, Status
 from ..core.metrics import render_job_metrics
-from ..core.net import urlopen_safe
-from ..core.fsutil import secure_file_permissions
+from ..core.net import is_loopback_host, is_loopback_url, urlopen_safe
+from ..core.fsutil import write_secret_file
 
 _TOKEN_FILE = "opendl.token"
+_SESSION_COOKIE = "opendl_session"
+_MAX_SESSIONS = 64
+_ALLOWED_DAEMON_META_KEYS = {"origin", "actor", "note", "tags", "post_process", "webhook", "aria2_args"}
+_ALLOWED_DAEMON_ORIGINS = {"human", "web", "cli", "api"}
 MAX_BODY = 1024 * 1024  # 1 MiB is plenty for JSON commands
 _FAVICON_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
@@ -35,6 +41,90 @@ _FAVICON_SVG = (
 
 class _BadRequest(ValueError):
     pass
+
+
+class _Forbidden(PermissionError):
+    pass
+
+
+def validate_bind_policy(
+    host: str,
+    *,
+    certfile: Optional[str] = None,
+    keyfile: Optional[str] = None,
+    allow_remote: bool = False,
+) -> None:
+    """Refuse non-loopback binds unless TLS AND explicit `--allow-remote` opt-in are both set."""
+    if is_loopback_host(host):
+        return
+    if not certfile:
+        raise ValueError(
+            f"refusing non-loopback bind on {host!r} without TLS (--cert/--key) and --allow-remote"
+        )
+    if not allow_remote:
+        raise ValueError(
+            f"refusing non-loopback bind on {host!r} without explicit --allow-remote opt-in"
+        )
+
+
+def _sanitize_daemon_meta(raw_meta, body: dict, *, allow_exec_hooks: bool) -> dict:
+    """Strictly allowlist client-supplied `meta` fields on daemon `/api/add`."""
+    if raw_meta is None:
+        meta_in = {}
+    elif isinstance(raw_meta, dict):
+        meta_in = raw_meta
+    else:
+        raise _BadRequest("meta must be a JSON object")
+
+    unknown = set(meta_in.keys()) - _ALLOWED_DAEMON_META_KEYS
+    if unknown:
+        raise _BadRequest(f"disallowed meta field(s): {', '.join(sorted(unknown))}")
+
+    has_aria2_args = bool(body.get("aria2_args")) or bool(meta_in.get("aria2_args"))
+    if has_aria2_args and not allow_exec_hooks:
+        raise _Forbidden("raw aria2_args are disabled; start daemon with --allow-exec-hooks to enable")
+
+    out: dict = {}
+    if "origin" in meta_in and meta_in["origin"] is not None:
+        orig = str(meta_in["origin"]).strip().lower()
+        if orig not in _ALLOWED_DAEMON_ORIGINS:
+            raise _BadRequest(f"disallowed meta.origin: {meta_in['origin']!r}")
+        out["origin"] = orig
+    if "actor" in meta_in and meta_in["actor"] is not None:
+        out["actor"] = str(meta_in["actor"])[:120]
+    if "note" in meta_in and meta_in["note"] is not None:
+        out["note"] = str(meta_in["note"])[:500]
+    if "tags" in meta_in and meta_in["tags"] is not None:
+        if not isinstance(meta_in["tags"], list) or not all(isinstance(t, str) for t in meta_in["tags"]):
+            raise _BadRequest("meta.tags must be a list of strings")
+        out["tags"] = [t[:64] for t in meta_in["tags"][:32]]
+
+    pp_in = meta_in.get("post_process")
+    if pp_in is not None:
+        if not isinstance(pp_in, dict):
+            raise _BadRequest("meta.post_process must be an object")
+        bad_pp = set(pp_in.keys()) - {"extract"}
+        if bad_pp:
+            raise _BadRequest(f"disallowed post_process field(s): {', '.join(sorted(bad_pp))}")
+        if pp_in.get("extract"):
+            out["post_process"] = {"extract": True}
+    if body.get("extract"):
+        out.setdefault("post_process", {})["extract"] = True
+
+    wh = body.get("webhook") if body.get("webhook") is not None else meta_in.get("webhook")
+    if wh is not None and str(wh).strip():
+        wh_s = str(wh).strip()
+        if urlparse(wh_s).scheme.lower() not in ("http", "https"):
+            raise _BadRequest("webhook URL must use http or https")
+        out["webhook"] = wh_s
+
+    if has_aria2_args:
+        raw_args = body.get("aria2_args") if body.get("aria2_args") is not None else meta_in.get("aria2_args")
+        if not isinstance(raw_args, list) or not all(isinstance(a, str) for a in raw_args):
+            raise _BadRequest("aria2_args must be a list of strings")
+        out["aria2_args"] = list(raw_args)
+
+    return out
 
 
 class _ReuseThreadingHTTPServer(ThreadingHTTPServer):
@@ -158,7 +248,7 @@ def discover_running_daemon(db_path: str) -> Optional[dict]:
                 tok = f.read().strip() or None
         except OSError:
             pass
-    ssl_ctx = ssl._create_unverified_context() if url.startswith("https://") else None
+    ssl_ctx = ssl._create_unverified_context() if (url.startswith("https://") and is_loopback_url(url)) else None
     import urllib.error
     import urllib.request
     req = urllib.request.Request(
@@ -192,17 +282,13 @@ def read_token(mgr: DownloadManager) -> str | None:
 def ensure_token(mgr: DownloadManager, token: str | None = None) -> str:
     path = _token_path(mgr)
     if token:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(token)
-        secure_file_permissions(path)
+        write_secret_file(path, token)
         return token
     existing = read_token(mgr)
     if existing:
         return existing
     token = secrets.token_hex(18)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(token)
-    secure_file_permissions(path)
+    write_secret_file(path, token)
     return token
 
 
@@ -259,12 +345,23 @@ def _job_with_segments(job) -> dict:
     return d
 
 
-def serve(mgr: DownloadManager, host: str = "127.0.0.1", port: int = 1700,
-          token: str | None = None, certfile: str | None = None,
-          keyfile: str | None = None):
+def serve(
+    mgr: DownloadManager,
+    host: str = "127.0.0.1",
+    port: int = 1700,
+    token: str | None = None,
+    certfile: str | None = None,
+    keyfile: str | None = None,
+    *,
+    allow_remote: bool = False,
+    allow_exec_hooks: bool = False,
+):
+    validate_bind_policy(host, certfile=certfile, keyfile=keyfile, allow_remote=allow_remote)
     token = ensure_token(mgr, token)
     scheme = "https" if certfile else "http"
-    handler_cls = _make_handler(mgr, token)
+    handler_cls = _make_handler(
+        mgr, token, allow_exec_hooks=allow_exec_hooks, secure_cookie=(scheme == "https")
+    )
     httpd = _ReuseThreadingHTTPServer((host, port), handler_cls)
     actual_port = httpd.server_address[1]
     if certfile:
@@ -276,6 +373,8 @@ def serve(mgr: DownloadManager, host: str = "127.0.0.1", port: int = 1700,
     # Never print the secret itself; it lives in a 0600 file.
     print(f"OpenDL daemon listening on {scheme}://{host}:{actual_port}")
     print(f"token file: {_token_path(mgr)}")
+    if allow_exec_hooks:
+        print("WARNING: --allow-exec-hooks enabled (queue hooks and aria2_args accepted via daemon API)")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -286,9 +385,31 @@ def serve(mgr: DownloadManager, host: str = "127.0.0.1", port: int = 1700,
         httpd.server_close()
 
 
-def _make_handler(mgr: DownloadManager, token: str):
+def _make_handler(
+    mgr: DownloadManager,
+    token: str,
+    *,
+    allow_exec_hooks: bool = False,
+    secure_cookie: bool = False,
+):
     token_box = [token]
     token_lock = threading.Lock()
+    sessions: deque[str] = deque()
+
+    def _mint_session_locked() -> str:
+        sid = secrets.token_urlsafe(32)
+        sessions.append(sid)
+        while len(sessions) > _MAX_SESSIONS:
+            sessions.popleft()
+        return sid
+
+    def _session_cookie_header(sid: str, *, clear: bool = False) -> str:
+        attrs = [f"{_SESSION_COOKIE}={'' if clear else sid}", "Path=/", "HttpOnly", "SameSite=Strict"]
+        if clear:
+            attrs.append("Max-Age=0")
+        if secure_cookie:
+            attrs.append("Secure")
+        return "; ".join(attrs)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):  # quiet
@@ -300,22 +421,60 @@ def _make_handler(mgr: DownloadManager, token: str):
             except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError, OSError):
                 self.close_connection = True
 
-        def _auth_ok(self) -> bool:
+        def _extract_session_cookie(self) -> Optional[str]:
+            raw_cookie = self.headers.get("Cookie")
+            if not raw_cookie:
+                return None
+            jar = SimpleCookie()
+            try:
+                jar.load(raw_cookie)
+            except Exception:
+                return None
+            m = jar.get(_SESSION_COOKIE)
+            return m.value if m and m.value else None
+
+        def _auth_method(self) -> Optional[str]:
+            """Authenticate via Authorization: Bearer header or HttpOnly session cookie (never query string)."""
             with token_lock:
                 cur_tok = token_box[0]
+                active_sessions = list(sessions)
             auth = self.headers.get("Authorization", "")
-            if hmac.compare_digest(auth, f"Bearer {cur_tok}"):
-                return True
-            q = parse_qs(urlparse(self.path).query)
-            supplied = (q.get("token") or [""])[0]
-            return bool(supplied) and hmac.compare_digest(supplied, cur_tok)
+            if auth and hmac.compare_digest(auth, f"Bearer {cur_tok}"):
+                return "bearer"
+            sid = self._extract_session_cookie()
+            if sid and any(hmac.compare_digest(sid, s) for s in active_sessions):
+                return "cookie"
+            return None
+
+        def _auth_ok(self) -> bool:
+            return self._auth_method() is not None
+
+        def _csrf_ok(self) -> bool:
+            """CSRF defense-in-depth for cookie-authenticated state-changing requests."""
+            if self.headers.get("X-OpenDL-CSRF") != "1":
+                return False
+            origin = self.headers.get("Origin")
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            if origin and host_hdr:
+                orig_netloc = (urlparse(origin).netloc or "").strip().lower()
+                if orig_netloc != host_hdr:
+                    return False
+            return True
 
         def _security_headers(self):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "SAMEORIGIN")
             self.send_header("Referrer-Policy", "no-referrer")
 
-        def _send_bytes(self, body: bytes, content_type: str, code: int = 200, cache_control: str = "no-store", csp: str | None = None):
+        def _send_bytes(
+            self,
+            body: bytes,
+            content_type: str,
+            code: int = 200,
+            cache_control: str = "no-store",
+            csp: str | None = None,
+            extra_headers: Optional[list[tuple[str, str]]] = None,
+        ):
             try:
                 self.send_response(code)
                 self.send_header("Content-Type", content_type)
@@ -324,6 +483,8 @@ def _make_handler(mgr: DownloadManager, token: str):
                 self._security_headers()
                 if csp:
                     self.send_header("Content-Security-Policy", csp)
+                for hk, hv in (extra_headers or []):
+                    self.send_header(hk, hv)
                 self.end_headers()
                 if body:
                     self.wfile.write(body)
@@ -333,9 +494,9 @@ def _make_handler(mgr: DownloadManager, token: str):
         def _send_html(self, html: str, code=200, csp: str | None = None):
             self._send_bytes(html.encode("utf-8"), "text/html; charset=utf-8", code=code, cache_control="no-store", csp=csp)
 
-        def _send(self, obj, code=200):
+        def _send(self, obj, code=200, extra_headers: Optional[list[tuple[str, str]]] = None):
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-            self._send_bytes(body, "application/json", code=code, cache_control="no-store")
+            self._send_bytes(body, "application/json", code=code, cache_control="no-store", extra_headers=extra_headers)
 
         def _body(self) -> dict:
             try:
@@ -388,6 +549,7 @@ def _make_handler(mgr: DownloadManager, token: str):
                 elif path == "/api/config":
                     cfg = mgr.get_config()
                     cfg["version"] = __version__
+                    cfg["allow_exec_hooks"] = bool(allow_exec_hooks)
                     self._send({"ok": True, "data": cfg})
                 elif path == "/api/snapshot":
                     sel_id = (qs.get("job_id") or [None])[0]
@@ -404,6 +566,7 @@ def _make_handler(mgr: DownloadManager, token: str):
                                 "default_connections": mgr.default_connections,
                                 "proxy_mode": getattr(mgr, "proxy_mode", "system"),
                                 "duplicate_policy": getattr(mgr, "duplicate_policy", "smart"),
+                                "allow_exec_hooks": bool(allow_exec_hooks),
                             },
                         },
                     })
@@ -412,7 +575,7 @@ def _make_handler(mgr: DownloadManager, token: str):
                     queue = (qs.get("queue") or [None])[0]
                     self._send({"ok": True, "data": [j.to_dict() for j in mgr.list(status=status, queue=queue)]})
                 elif path.startswith("/api/jobs/"):
-                    jid = path[len("/api/jobs/"):].strip("/")
+                    jid = unquote(path[len("/api/jobs/"):].strip("/"))
                     j = mgr.get(jid)
                     if not j:
                         self._send({"ok": False, "error": "not found"}, 404)
@@ -439,10 +602,37 @@ def _make_handler(mgr: DownloadManager, token: str):
                 self._send({"ok": False, "error": str(e)}, 500)
 
         def do_POST(self):
-            if not self._auth_ok():
+            path = urlparse(self.path).path
+            if path == "/api/auth/login":
+                try:
+                    body = self._body()
+                except _BadRequest as e:
+                    self._send({"ok": False, "error": str(e)}, 400)
+                    return
+                except ValueError as e:
+                    self._send({"ok": False, "error": str(e)}, 413)
+                    return
+                supplied = str(body.get("token") or "").strip()
+                with token_lock:
+                    cur_tok = token_box[0]
+                    valid = bool(supplied) and hmac.compare_digest(supplied, cur_tok)
+                    sid = _mint_session_locked() if valid else None
+                if not valid or sid is None:
+                    self._send({"ok": False, "error": "unauthorized"}, 401)
+                    return
+                self._send(
+                    {"ok": True},
+                    extra_headers=[("Set-Cookie", _session_cookie_header(sid))],
+                )
+                return
+
+            auth_kind = self._auth_method()
+            if auth_kind is None:
                 self._send({"ok": False, "error": "unauthorized"}, 401)
                 return
-            path = urlparse(self.path).path
+            if auth_kind == "cookie" and not self._csrf_ok():
+                self._send({"ok": False, "error": "CSRF check failed"}, 403)
+                return
             try:
                 body = self._body()
             except _BadRequest as e:
@@ -452,6 +642,19 @@ def _make_handler(mgr: DownloadManager, token: str):
                 self._send({"ok": False, "error": str(e)}, 413)
                 return
             try:
+                if path == "/api/auth/logout":
+                    sid = self._extract_session_cookie()
+                    if sid:
+                        with token_lock:
+                            try:
+                                sessions.remove(sid)
+                            except ValueError:
+                                pass
+                    self._send(
+                        {"ok": True},
+                        extra_headers=[("Set-Cookie", _session_cookie_header("", clear=True))],
+                    )
+                    return
                 if path == "/api/add":
                     raw_urls = body.get("urls")
                     if isinstance(raw_urls, str):
@@ -467,13 +670,7 @@ def _make_handler(mgr: DownloadManager, token: str):
                     if not urls:
                         raise _BadRequest("url or urls is required")
 
-                    meta = dict(body.get("meta") or {}) if isinstance(body.get("meta"), dict) else {}
-                    if body.get("extract"):
-                        meta.setdefault("post_process", {})["extract"] = True
-                    if body.get("webhook"):
-                        meta["webhook"] = str(body["webhook"])
-                    if body.get("aria2_args") and isinstance(body.get("aria2_args"), list):
-                        meta["aria2_args"] = [str(a) for a in body["aria2_args"]]
+                    meta = _sanitize_daemon_meta(body.get("meta"), body, allow_exec_hooks=allow_exec_hooks)
 
                     conns_val = _opt_int(body.get("connections"), None)
                     on_dup = body.get("on_duplicate") or "policy"
@@ -571,14 +768,28 @@ def _make_handler(mgr: DownloadManager, token: str):
                     name = body.get("name")
                     if not name:
                         raise _BadRequest("name is required")
+                    qname = str(name)
+                    existing_q = mgr.store.get_queue(qname)
+                    has_hook_input = bool(body.get("on_success")) or bool(body.get("on_stop"))
+                    if has_hook_input and not allow_exec_hooks:
+                        raise _Forbidden(
+                            "queue shell hooks are disabled; start daemon with --allow-exec-hooks to enable"
+                        )
+                    if allow_exec_hooks:
+                        on_success = body.get("on_success") or None
+                        on_stop = body.get("on_stop") or None
+                    else:
+                        # Preserve any pre-existing CLI-configured hooks when editing other queue fields.
+                        on_success = existing_q.on_success if existing_q else None
+                        on_stop = existing_q.on_stop if existing_q else None
                     mgr.add_queue(Queue(
-                        name=str(name),
+                        name=qname,
                         concurrency=max(1, _opt_int(body.get("concurrency"), 4) or 4),
                         priority=_opt_int(body.get("priority"), 0) or 0,
                         speed_limit=max(0, _opt_int(body.get("speed_limit"), 0) or 0),
                         default_dir=body.get("default_dir") or None,
-                        on_success=body.get("on_success") or None,
-                        on_stop=body.get("on_stop") or None,
+                        on_success=on_success,
+                        on_stop=on_stop,
                     ))
                     self._send({"ok": True})
                 elif path == "/api/queue_rm":
@@ -666,14 +877,21 @@ def _make_handler(mgr: DownloadManager, token: str):
                     self._send({"ok": True})
                 elif path == "/api/token_rotate":
                     new_tok = ensure_token(mgr, secrets.token_hex(18))
+                    new_sid = None
                     with token_lock:
                         token_box[0] = new_tok
-                    self._send({"ok": True, "token": new_tok})
+                        sessions.clear()
+                        if auth_kind == "cookie":
+                            new_sid = _mint_session_locked()
+                    extra = [("Set-Cookie", _session_cookie_header(new_sid))] if new_sid else None
+                    self._send({"ok": True, "token": new_tok}, extra_headers=extra)
                 elif path == "/api/stop":
                     self._send({"ok": True})
                     threading.Thread(target=_shutdown, args=(self.server,), daemon=True).start()
                 else:
                     self._send({"ok": False, "error": "not found"}, 404)
+            except _Forbidden as e:
+                self._send({"ok": False, "error": str(e)}, 403)
             except (_BadRequest, ValueError, TypeError) as e:
                 self._send({"ok": False, "error": str(e)}, 400)
             except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError):
