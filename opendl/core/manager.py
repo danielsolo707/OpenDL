@@ -6,6 +6,7 @@ import logging
 import os
 import shutil
 import socket
+import sys
 import threading
 import time
 import uuid
@@ -24,8 +25,10 @@ from urllib.request import url2pathname
 
 from .categorize import categorize, category_dir
 from .errors import DownloadError, DownloadPaused, file_checksum, validate_checksum_type
+from .fsutil import secure_dir_permissions
 from .hooks import run_hook
 from .model import Event, Job, PRIORITY_HIGH, Queue, Schedule, Status, parse_priority
+from .net import redact_url, url_has_credentials
 from .probe import detect_protocol, probe, sanitize_filename
 from .ratelimit import RateLimiter
 from .scheduler import Scheduler
@@ -115,19 +118,27 @@ def ytdlp_available() -> bool:
 
 
 def default_state_dir() -> str:
-    """Return central OpenDL state dir (project folder when editable, else ~/.opendl)."""
-    env = os.environ.get("OPENDL_HOME") or os.environ.get("OPENDL_STATE_DIR")
+    """Return standard per-user OpenDL state directory (never inside a source checkout).
+
+    Precedence: OPENDL_STATE_DIR > OPENDL_HOME > OS standard per-user state dir:
+    - Windows: %LOCALAPPDATA%\\OpenDL
+    - macOS:   ~/Library/Application Support/OpenDL
+    - POSIX:   ${XDG_STATE_HOME:-~/.local/state}/opendl
+    """
+    env = os.environ.get("OPENDL_STATE_DIR") or os.environ.get("OPENDL_HOME")
     if env and env.strip():
         d = os.path.abspath(os.path.expanduser(env.strip()))
-        os.makedirs(d, exist_ok=True)
-        return d
-    here = os.path.dirname(os.path.abspath(__file__))
-    for cand in (os.path.dirname(os.path.dirname(here)), os.path.dirname(here)):
-        if os.path.isfile(os.path.join(cand, "pyproject.toml")) and os.access(cand, os.W_OK):
-            return cand
-    fallback = os.path.join(os.path.expanduser("~"), ".opendl")
-    os.makedirs(fallback, exist_ok=True)
-    return fallback
+    elif os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+        d = os.path.abspath(os.path.join(base, "OpenDL"))
+    elif sys.platform == "darwin":
+        d = os.path.abspath(os.path.join(os.path.expanduser("~"), "Library", "Application Support", "OpenDL"))
+    else:
+        xdg = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+        d = os.path.abspath(os.path.join(os.path.expanduser(xdg), "opendl"))
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    secure_dir_permissions(d)
+    return d
 
 
 def default_db_path(filename: str = "opendl.db") -> str:
@@ -1698,7 +1709,8 @@ class DownloadManager:
             "auto_categorize": self.auto_categorize,
             "tui_theme": getattr(self, "tui_theme", "magenta"),
             "proxy_mode": getattr(self, "proxy_mode", "system"),
-            "proxy_url": getattr(self, "proxy_url", ""),
+            "proxy_url": redact_url(getattr(self, "proxy_url", "")),
+            "has_proxy_credentials": url_has_credentials(getattr(self, "proxy_url", "")),
             "duplicate_policy": getattr(self, "duplicate_policy", "smart"),
             "user_agent": getattr(self, "user_agent", ""),
             "domain_limits": dom_limits,
@@ -1752,8 +1764,11 @@ class DownloadManager:
             self.proxy_mode = pm
             self.store.set_setting("proxy_mode", self.proxy_mode)
         if proxy_url is not None:
-            self.proxy_url = str(proxy_url).strip()
-            self.store.set_setting("proxy_url", self.proxy_url)
+            incoming = str(proxy_url).strip()
+            # Avoid clobbering stored proxy credentials when UI echoes back the redacted value.
+            if not (incoming and self.proxy_url and incoming == redact_url(self.proxy_url)):
+                self.proxy_url = incoming
+                self.store.set_setting("proxy_url", self.proxy_url)
         if duplicate_policy is not None and str(duplicate_policy).strip():
             dp = str(duplicate_policy).strip().lower()
             if dp not in VALID_DUPLICATE_POLICIES:

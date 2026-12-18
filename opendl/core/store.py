@@ -9,7 +9,10 @@ import time
 from typing import Optional
 from urllib.parse import urlparse, urlunparse
 
+from .fsutil import secure_file_permissions
 from .model import Event, Job, Queue, Schedule, Status
+from .net import redact_url, url_has_credentials
+from .secrets import SecretBox, is_encrypted
 
 
 def normalize_url_key(url: str) -> str:
@@ -64,22 +67,141 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created);
 class Store:
     def __init__(self, path: str):
         self.path = path
-        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+        if path and path != ":memory:" and not path.startswith("file::memory:"):
+            os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", mode=0o700, exist_ok=True)
+        self._secrets = SecretBox.for_db(path)
         self.lock = threading.RLock()
         self.db = sqlite3.connect(path, check_same_thread=False, timeout=30)
         self.db.row_factory = sqlite3.Row
         with self.lock:
             try:
+                self.db.execute("PRAGMA secure_delete=ON")
                 self.db.execute("PRAGMA journal_mode=WAL")
                 self.db.execute("PRAGMA busy_timeout=30000")
                 self.db.execute("PRAGMA synchronous=NORMAL")
             except sqlite3.Error:
                 pass
             self.db.executescript(SCHEMA)
-            self._migrate()
+            migrated_secrets = self._migrate()
             self.db.commit()
+            if migrated_secrets:
+                self._scrub_db_plaintext()
+        self._secure_db_files()
 
-    def _migrate(self) -> None:
+    def _secure_db_files(self) -> None:
+        if not self.path or self.path == ":memory:" or self.path.startswith("file::memory:"):
+            return
+        for suffix in ("", "-wal", "-shm"):
+            p = self.path + suffix
+            if os.path.exists(p):
+                secure_file_permissions(p)
+
+    def _scrub_db_plaintext(self) -> None:
+        """Checkpoint WAL and VACUUM so migrated plaintext secrets cannot linger in free pages."""
+        if not self.path or self.path == ":memory:" or self.path.startswith("file::memory:"):
+            return
+        try:
+            self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self.db.execute("VACUUM")
+            self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass
+
+    def _encrypt_setting_value(self, key: str, value):
+        if key == "domain_auth" and isinstance(value, dict):
+            out = {}
+            for dom, cfg in value.items():
+                if not isinstance(cfg, dict):
+                    out[dom] = cfg
+                    continue
+                d_key = str(dom).strip().lower()
+                enc_cfg = dict(cfg)
+                for field in ("password", "cookie"):
+                    raw_val = enc_cfg.get(field)
+                    if isinstance(raw_val, str) and raw_val and not is_encrypted(raw_val):
+                        enc_cfg[field] = self._secrets.encrypt_str(raw_val, aad=f"domain_auth:{d_key}:{field}")
+                if isinstance(enc_cfg.get("headers"), dict):
+                    enc_hdrs = {}
+                    for hk, hv in enc_cfg["headers"].items():
+                        if isinstance(hv, str) and hv and not is_encrypted(hv):
+                            enc_hdrs[hk] = self._secrets.encrypt_str(hv, aad=f"domain_auth:{d_key}:hdr:{hk.lower()}")
+                        else:
+                            enc_hdrs[hk] = hv
+                    enc_cfg["headers"] = enc_hdrs
+                out[dom] = enc_cfg
+            return out
+        if key == "proxy_url" and isinstance(value, str) and value.strip():
+            if not is_encrypted(value) and url_has_credentials(value):
+                return self._secrets.encrypt_str(value.strip(), aad="setting:proxy_url")
+        return value
+
+    def _decrypt_setting_value(self, key: str, value):
+        if key == "domain_auth" and isinstance(value, dict):
+            out = {}
+            for dom, cfg in value.items():
+                if not isinstance(cfg, dict):
+                    out[dom] = cfg
+                    continue
+                d_key = str(dom).strip().lower()
+                dec_cfg = dict(cfg)
+                for field in ("password", "cookie"):
+                    raw_val = dec_cfg.get(field)
+                    if is_encrypted(raw_val):
+                        dec_cfg[field] = self._secrets.decrypt_str(raw_val, aad=f"domain_auth:{d_key}:{field}")
+                if isinstance(dec_cfg.get("headers"), dict):
+                    dec_hdrs = {}
+                    for hk, hv in dec_cfg["headers"].items():
+                        if is_encrypted(hv):
+                            dec_hdrs[hk] = self._secrets.decrypt_str(hv, aad=f"domain_auth:{d_key}:hdr:{hk.lower()}")
+                        else:
+                            dec_hdrs[hk] = hv
+                    dec_cfg["headers"] = dec_hdrs
+                out[dom] = dec_cfg
+            return out
+        if key == "proxy_url" and isinstance(value, str) and is_encrypted(value):
+            return self._secrets.decrypt_str(value, aad="setting:proxy_url")
+        return value
+
+    def _redact_setting_value(self, key: str, value):
+        if key == "domain_auth" and isinstance(value, dict):
+            safe = {}
+            for dom, cfg in value.items():
+                if not isinstance(cfg, dict):
+                    continue
+                safe[dom] = {
+                    "username": cfg.get("username"),
+                    "has_password": bool(cfg.get("password")),
+                    "has_cookie": bool(cfg.get("cookie")),
+                    "insecure_tls": bool(cfg.get("insecure_tls")),
+                }
+            return safe
+        if key == "proxy_url" and isinstance(value, str):
+            try:
+                dec = self._decrypt_setting_value(key, value)
+            except Exception:
+                return "***"
+            return redact_url(dec)
+        return value
+
+    def _migrate_plaintext_secrets(self) -> bool:
+        """Encrypt any legacy plaintext secrets found in SQLite settings."""
+        migrated = False
+        for key in ("domain_auth", "proxy_url"):
+            r = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+            if not r or r["value"] is None:
+                continue
+            try:
+                raw_val = json.loads(r["value"])
+            except Exception:
+                continue
+            enc_val = self._encrypt_setting_value(key, raw_val)
+            enc_json = json.dumps(enc_val)
+            if enc_json != r["value"]:
+                self.db.execute("UPDATE settings SET value=? WHERE key=?", (enc_json, key))
+                migrated = True
+        return migrated
+
+    def _migrate(self) -> bool:
         """Add columns introduced after the first schema version (idempotent)."""
         def cols(table: str) -> set:
             return {r["name"] for r in self.db.execute(f"PRAGMA table_info({table})")}
@@ -92,6 +214,7 @@ class Store:
         sch_cols = cols("schedules")
         if "last_fired" not in sch_cols:
             self.db.execute("ALTER TABLE schedules ADD COLUMN last_fired REAL")
+        return self._migrate_plaintext_secrets()
 
     def close(self):
         with self.lock:
@@ -398,24 +521,32 @@ class Store:
         if not r or r["value"] is None:
             return default
         try:
-            return json.loads(r["value"])
+            raw = json.loads(r["value"])
+            return self._decrypt_setting_value(key, raw)
         except Exception:
             return default
 
     def set_setting(self, key: str, value) -> None:
+        stored = self._encrypt_setting_value(key, value)
         with self.lock:
             self.db.execute(
                 "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (key, json.dumps(value)),
+                (key, json.dumps(stored)),
             )
             self.db.commit()
 
     def bump_settings_rev(self) -> int:
         with self.lock:
-            cur = self.get_setting("_settings_rev", 0)
-            nxt = (int(cur) if isinstance(cur, (int, float)) else 0) + 1
-            self.set_setting("_settings_rev", nxt)
-            return nxt
+            self.db.execute(
+                """INSERT INTO settings (key, value) VALUES ('_settings_rev', '1')
+                   ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)"""
+            )
+            r = self.db.execute("SELECT value FROM settings WHERE key='_settings_rev'").fetchone()
+            self.db.commit()
+            try:
+                return int(r["value"]) if r else 1
+            except (TypeError, ValueError):
+                return 1
 
     def list_settings(self) -> dict:
         with self.lock:
@@ -423,7 +554,8 @@ class Store:
         out = {}
         for r in rows:
             try:
-                out[r["key"]] = json.loads(r["value"])
+                raw = json.loads(r["value"])
+                out[r["key"]] = self._redact_setting_value(r["key"], raw)
             except Exception:
                 pass
         return out

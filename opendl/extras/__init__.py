@@ -432,7 +432,11 @@ def connect_info(host: str, token: Optional[str] = None) -> dict:
 
 def service_plan(name: str = "opendl", root: str = "Downloads", port: int = 8000, token_env: str = "OPENDL_MCP_TOKEN") -> dict:
     """Return a plan + snippets to install OpenDL MCP/daemon as a user service."""
-    cmd = f"opendl-mcp --http --port {port} --root {root} --token ${token_env}"
+    for field_name, val in (("name", name), ("root", root), ("token_env", token_env)):
+        if any(ch in str(val) for ch in ("\r", "\n", "\x00")):
+            raise ValueError(f"invalid control character in {field_name}")
+    # Token is passed via environment variable (never on process argv).
+    cmd = f'opendl-mcp --http --port {int(port)} --root "{root}"'
     systemd = f"""[Unit]
 Description=OpenDL MCP download manager
 After=network-online.target
@@ -446,11 +450,11 @@ Environment={token_env}=CHANGE_ME
 [Install]
 WantedBy=default.target
 """
-    windows_task = f'schtasks /Create /SC ONLOGON /TN "{name}" /TR "opendl-mcp --http --port {port} --root {root}" /F'
+    windows_task = f'schtasks /Create /SC ONLOGON /TN "{name}" /TR "{cmd}" /F'
     return {
         "name": name, "command": cmd, "systemd_user_unit": systemd,
         "windows_scheduled_task": windows_task,
-        "note": "review token + paths; never commit secrets; `opendl service` prints snippets, does not auto-install",
+        "note": "review token + paths; token is loaded from environment (not argv); never commit secrets; `opendl service` prints snippets, does not auto-install",
     }
 
 

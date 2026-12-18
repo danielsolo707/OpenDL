@@ -4,12 +4,14 @@ from __future__ import annotations
 import os
 import queue
 import re
+import shlex
 import shutil
 import subprocess
 import threading
 import time
 
 from ..core.errors import DownloadError
+from ..core.fsutil import remove_file_quiet, write_secret_temp_file
 from ..core.net import is_loopback_url, resolve_proxy_for
 from ..core.probe import _origin_of, _strip_sensitive_headers, probe
 
@@ -74,8 +76,12 @@ class YtDlpEngine:
         stem = os.path.splitext(os.path.basename(dest_abs))[0] or "download"
         outtmpl = os.path.join(out_dir, stem + ".%(ext)s")
         started = time.time()
+        if "\r" in url or "\n" in url:
+            raise DownloadError("invalid URL containing newline")
+        conf_lines: list[str] = []
         args = [
-            self.binary, "--no-playlist", "--newline", "--continue", "-o", outtmpl,
+            self.binary, "--ignore-config", "--no-playlist", "--newline", "--continue", "--no-mtime",
+            "-o", outtmpl,
             "--retries", str(max(0, int(retries))),
             "--fragment-retries", str(max(0, int(retries))),
         ]
@@ -85,81 +91,107 @@ class YtDlpEngine:
             explicit_px = auth.proxy_for(url) if (auth is not None and hasattr(auth, "proxy_for")) else None
             px = resolve_proxy_for(url, explicit_proxy=explicit_px, proxy_mode=proxy_mode, proxy_url=proxy_url)
             if px:
-                args += ["--proxy", px]
+                if "\r" in px or "\n" in px:
+                    raise DownloadError("invalid proxy URL containing newline")
+                conf_lines.append(f"--proxy {shlex.quote(px)}")
             elif (proxy_mode or "system").lower() == "direct":
                 args += ["--proxy", ""]
         if speed_limit:
             args += ["--limit-rate", str(int(speed_limit))]
         for k, v in (headers or {}).items():
-            args += ["--add-header", f"{k}: {v}"]
-        args.append(url)
+            hdr_line = f"{k}: {v}"
+            if "\r" in hdr_line or "\n" in hdr_line:
+                raise DownloadError("invalid header containing newline")
+            conf_lines.append(f"--add-header {shlex.quote(hdr_line)}")
 
-        while True:
-            if stop_event is not None and stop_event.is_set():
-                raise DownloadError("canceled")
-            if pause_event is not None:
-                while pause_event.is_set():
-                    time.sleep(0.1)
-                    if stop_event is not None and stop_event.is_set():
-                        raise DownloadError("canceled")
+        conf_path = None
+        batch_path = None
+        try:
+            if conf_lines:
+                conf_path = write_secret_temp_file(
+                    "\n".join(conf_lines) + "\n", prefix="opendl-ytdlp-", suffix=".conf"
+                )
+                args += ["--config-locations", conf_path]
+            batch_path = write_secret_temp_file(url + "\n", prefix="opendl-ytdlp-url-", suffix=".txt")
+            args += ["--batch-file", batch_path]
 
-            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            lines_q: queue.Queue = queue.Queue()
-            eof_marker = object()
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    raise DownloadError("canceled")
+                if pause_event is not None:
+                    while pause_event.is_set():
+                        time.sleep(0.1)
+                        if stop_event is not None and stop_event.is_set():
+                            raise DownloadError("canceled")
 
-            def _reader():
+                proc = subprocess.Popen(
+                    args,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                lines_q: queue.Queue = queue.Queue()
+                eof_marker = object()
+
+                def _reader():
+                    try:
+                        if proc.stdout:
+                            for ln in proc.stdout:
+                                lines_q.put(ln)
+                    finally:
+                        lines_q.put(eof_marker)
+
+                rt = threading.Thread(target=_reader, daemon=True)
+                rt.start()
+                paused = False
                 try:
-                    if proc.stdout:
-                        for ln in proc.stdout:
-                            lines_q.put(ln)
-                finally:
-                    lines_q.put(eof_marker)
-
-            rt = threading.Thread(target=_reader, daemon=True)
-            rt.start()
-            paused = False
-            try:
-                while True:
-                    if stop_event is not None and stop_event.is_set():
-                        proc.terminate()
-                        raise DownloadError("canceled")
-                    if pause_event is not None and pause_event.is_set():
-                        proc.terminate()
-                        paused = True
-                        break
-                    try:
-                        item = lines_q.get(timeout=0.1)
-                    except queue.Empty:
-                        if proc.poll() is not None and not rt.is_alive():
+                    while True:
+                        if stop_event is not None and stop_event.is_set():
+                            proc.terminate()
+                            raise DownloadError("canceled")
+                        if pause_event is not None and pause_event.is_set():
+                            proc.terminate()
+                            paused = True
                             break
-                        continue
-                    if item is eof_marker:
-                        break
-                    parsed = _parse_progress(item)
-                    if parsed and progress:
-                        progress(parsed[0], parsed[1])
-                rc = proc.wait(timeout=10)
-            finally:
-                if proc.poll() is None:
-                    try:
-                        proc.terminate()
-                        proc.wait(timeout=3)
-                    except Exception:
                         try:
-                            proc.kill()
+                            item = lines_q.get(timeout=0.1)
+                        except queue.Empty:
+                            if proc.poll() is not None and not rt.is_alive():
+                                break
+                            continue
+                        if item is eof_marker:
+                            break
+                        parsed = _parse_progress(item)
+                        if parsed and progress:
+                            progress(parsed[0], parsed[1])
+                    rc = proc.wait(timeout=10)
+                finally:
+                    if proc.poll() is None:
+                        try:
+                            proc.terminate()
                             proc.wait(timeout=3)
                         except Exception:
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=3)
+                            except Exception:
+                                pass
+                    if proc.stdout:
+                        try:
+                            proc.stdout.close()
+                        except Exception:
                             pass
-                if proc.stdout:
-                    try:
-                        proc.stdout.close()
-                    except Exception:
-                        pass
-            if paused:
-                continue
-            if rc != 0:
-                raise DownloadError(f"yt-dlp exited {rc}")
-            break
+                if paused:
+                    continue
+                if rc != 0:
+                    raise DownloadError(f"yt-dlp exited {rc}")
+                break
+        finally:
+            remove_file_quiet(conf_path)
+            remove_file_quiet(batch_path)
 
         if os.path.exists(dest_abs):
             return dest_abs
@@ -170,7 +202,7 @@ class YtDlpEngine:
             p = os.path.join(out_dir, name)
             if not os.path.isfile(p):
                 continue
-            if not name.startswith(stem):
+            if not (name == stem or name.startswith(stem + ".")):
                 continue
             if os.path.getmtime(p) + 1 < started:
                 continue

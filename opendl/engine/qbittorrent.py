@@ -9,16 +9,38 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from typing import Optional
+
 from ..core.errors import DownloadError
 from ..core.net import urlopen_safe
 
 
 class QBittorrentAdapter:
-    def __init__(self, base_url: str = "http://127.0.0.1:8080", username: str = "admin", password: str = "adminadmin"):
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:8080",
+        username: Optional[str] = None,
+        password: Optional[str] = None,
+    ):
         self.base = base_url.rstrip("/")
         self.username = username
         self.password = password
         self._cookie = None
+
+    @staticmethod
+    def _extract_sid(headers) -> Optional[str]:
+        cookies = headers.get_all("Set-Cookie") if hasattr(headers, "get_all") else []
+        if not cookies:
+            sc = headers.get("Set-Cookie")
+            cookies = [sc] if sc else []
+        for sc in cookies:
+            if sc and "SID=" in sc:
+                for part in sc.split(";"):
+                    part = part.strip()
+                    if part.startswith("SID="):
+                        return part
+                return sc.split(";", 1)[0].strip()
+        return None
 
     def _req(self, path: str, data=None, headers=None, method="POST"):
         h = dict(headers or {})
@@ -29,13 +51,17 @@ class QBittorrentAdapter:
             body = urllib.parse.urlencode(data).encode()
         req = urllib.request.Request(self.base + path, data=body, headers=h, method=method)
         with urlopen_safe(req, timeout=15) as resp:
-            sc = resp.headers.get("Set-Cookie")
-            if sc and "SID=" in sc:
-                self._cookie = sc.split(";", 1)[0]
+            sid = self._extract_sid(resp.headers)
+            if sid:
+                self._cookie = sid
             raw = resp.read().decode()
             return json.loads(raw) if raw.strip().startswith(("{", "[")) else raw
 
     def login(self) -> bool:
+        if not self.username or not self.password:
+            raise DownloadError(
+                "qBittorrent credentials not configured; set OPENDL_QBITTORRENT_USER and OPENDL_QBITTORRENT_PASS"
+            )
         r = self._req("/api/v2/auth/login", {"username": self.username, "password": self.password})
         return r == "Ok." or r is True
 
@@ -70,9 +96,9 @@ class QBittorrentAdapter:
             headers["Cookie"] = self._cookie
         req = urllib.request.Request(self.base + "/api/v2/torrents/add", data=body, headers=headers, method="POST")
         with urlopen_safe(req, timeout=30) as resp:
-            sc = resp.headers.get("Set-Cookie")
-            if sc and "SID=" in sc:
-                self._cookie = sc.split(";", 1)[0]
+            sid = self._extract_sid(resp.headers)
+            if sid:
+                self._cookie = sid
             raw = resp.read().decode(errors="replace")
         return raw.strip() in ("", "Ok.") or raw is None
 
@@ -118,8 +144,21 @@ class QBittorrentEngine:
     def __init__(self, base_url: str | None = None, username: str | None = None,
                  password: str | None = None):
         self.base_url = base_url or os.environ.get("OPENDL_QBITTORRENT_URL", "http://127.0.0.1:8080")
-        self.username = username or os.environ.get("OPENDL_QBITTORRENT_USER", "admin")
-        self.password = password or os.environ.get("OPENDL_QBITTORRENT_PASS", "adminadmin")
+        self.username = username if username is not None else (os.environ.get("OPENDL_QBITTORRENT_USER") or None)
+        self.password = password if password is not None else (os.environ.get("OPENDL_QBITTORRENT_PASS") or None)
+
+    @staticmethod
+    def _extract_magnet_hash(url: str) -> Optional[str]:
+        if not url.lower().startswith("magnet:"):
+            return None
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        for xt in qs.get("xt") or []:
+            low = xt.lower()
+            if low.startswith("urn:btih:"):
+                h = low[len("urn:btih:"):].strip()
+                if len(h) == 40:
+                    return h
+        return None
 
     def download(self, url, dest, *, connections=4, speed_limit=0, retries=3, headers=None,
                  progress=None, stop_event=None, pause_event=None, checksum_type="sha256",
@@ -128,6 +167,10 @@ class QBittorrentEngine:
         if not (url.lower().startswith("magnet:") or url.lower().split("?", 1)[0].endswith(".torrent")
                 or os.path.isfile(url)):
             raise DownloadError("qbittorrent backend only supports magnet/.torrent URLs")
+        if not self.username or not self.password:
+            raise DownloadError(
+                "qBittorrent credentials not configured; set OPENDL_QBITTORRENT_USER and OPENDL_QBITTORRENT_PASS"
+            )
         dest = os.path.abspath(dest)
         save_dir = os.path.dirname(dest) or "."
         os.makedirs(save_dir, exist_ok=True)
@@ -135,9 +178,13 @@ class QBittorrentEngine:
         try:
             if not qb.login():
                 raise DownloadError("qBittorrent login failed")
+        except DownloadError:
+            raise
         except Exception as e:  # noqa
             raise DownloadError(f"qBittorrent unavailable: {e}")
-        before = {t.get("hash") for t in qb.list_torrents()}
+        expected_hash = self._extract_magnet_hash(url)
+        before_list = qb.list_torrents()
+        before = {t.get("hash") for t in before_list}
         if os.path.isfile(url):
             ok = qb.add_torrent_file(url, save_path=save_dir)
         else:
@@ -146,12 +193,29 @@ class QBittorrentEngine:
             raise DownloadError("qBittorrent rejected the torrent")
         info = None
         h = None
+        if expected_hash and expected_hash in before:
+            existing = qb.torrent_info(expected_hash)
+            if existing:
+                info = existing[0]
+                h = info.get("hash")
         for _ in range(100):
+            if h:
+                break
             if stop_event is not None and stop_event.is_set():
                 raise DownloadError("canceled")
-            new = [t for t in qb.list_torrents() if t.get("hash") not in before]
+            cur_list = qb.list_torrents()
+            if expected_hash:
+                matched = [t for t in cur_list if str(t.get("hash") or "").lower() == expected_hash]
+                if matched:
+                    info = matched[0]
+                    h = info.get("hash")
+                    break
+            new = [t for t in cur_list if t.get("hash") not in before]
             if new:
-                info = new[0]
+                # Prefer a torrent whose save_path matches our save_dir if multiple added concurrently.
+                norm_save = os.path.normcase(os.path.abspath(save_dir))
+                exact = [t for t in new if os.path.normcase(os.path.abspath(t.get("save_path") or "")) == norm_save]
+                info = exact[0] if exact else new[0]
                 h = info.get("hash")
                 break
             time.sleep(0.2)
@@ -192,7 +256,11 @@ class QBittorrentEngine:
             state = str(info.get("state") or "")
             if state in ("error", "missingFiles"):
                 raise DownloadError(f"qBittorrent state={state}")
-            if info.get("progress") is not None and float(info.get("progress") or 0) >= 1.0:
+            if (
+                info.get("progress") is not None
+                and float(info.get("progress") or 0) >= 1.0
+                and state not in ("moving", "checkingUP", "checkingDL", "checkingResumeData", "allocating")
+            ):
                 break
             time.sleep(0.5)
         content = info.get("content_path") or ""

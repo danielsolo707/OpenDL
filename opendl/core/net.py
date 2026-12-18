@@ -5,6 +5,7 @@ import base64
 import datetime
 import http.client
 import ipaddress
+import math
 import os
 import socket
 import ssl
@@ -12,7 +13,7 @@ import struct
 import time
 import urllib.request
 from typing import Optional
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlunparse
 
 DEFAULT_USER_AGENT = "OpenDL/0.1"
 
@@ -33,9 +34,70 @@ def is_loopback_host(host: str) -> bool:
         ip = ipaddress.ip_address(h)
         if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
             ip = ip.ipv4_mapped
-        return ip.is_loopback or ip.is_unspecified
+        return ip.is_loopback
     except ValueError:
         return False
+
+
+_SENSITIVE_QUERY_KEYS = {
+    "token", "access_token", "auth", "auth_token", "apikey", "api_key", "key",
+    "secret", "password", "passwd", "pwd", "sig", "signature", "sas",
+    "x-amz-signature", "x-amz-security-token", "x-amz-credential",
+    "cookie", "session", "sessionid", "jwt",
+}
+
+
+def url_has_credentials(url: str) -> bool:
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        p = urlparse(url.strip())
+    except Exception:
+        return False
+    return bool(p.username is not None or p.password is not None)
+
+
+def redact_url(url: str, *, redact_query: bool = False) -> str:
+    """Strip password/userinfo (and optionally sensitive query params) from a URL."""
+    if not url or not isinstance(url, str):
+        return ""
+    raw = url.strip()
+    try:
+        p = urlparse(raw)
+    except Exception:
+        return raw
+    if not p.scheme or not p.netloc:
+        return raw
+    host = p.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = host
+    if p.port is not None:
+        netloc = f"{netloc}:{p.port}"
+    if p.username is not None or p.password is not None:
+        if redact_query:
+            # In redacted DTOs (e.g. MCP), strip userinfo completely.
+            pass
+        elif p.username is not None and p.password is not None:
+            netloc = f"{p.username}:***@{netloc}"
+        elif p.username is not None:
+            netloc = f"***@{netloc}"
+        else:
+            netloc = f"***@{netloc}"
+    query = p.query
+    if redact_query and query:
+        pairs = parse_qsl(query, keep_blank_values=True)
+        cleaned = []
+        changed = False
+        for k, v in pairs:
+            if k.lower() in _SENSITIVE_QUERY_KEYS:
+                cleaned.append((k, "REDACTED"))
+                changed = True
+            else:
+                cleaned.append((k, v))
+        if changed:
+            query = urlencode(cleaned)
+    return urlunparse((p.scheme, netloc, p.path, p.params, query, p.fragment))
 
 
 def is_loopback_url(url: str) -> bool:
@@ -554,6 +616,8 @@ def parse_bytes(text) -> int:
     if text is None:
         return 0
     if isinstance(text, (int, float)):
+        if isinstance(text, float) and (math.isnan(text) or math.isinf(text)):
+            raise ValueError("byte limit must be finite")
         v = int(text)
         if v < 0:
             raise ValueError("byte limit cannot be negative")
@@ -574,6 +638,8 @@ def parse_bytes(text) -> int:
         mult = mults[s[-1]]
         s = s[:-1].strip()
     val = float(s)
+    if math.isnan(val) or math.isinf(val):
+        raise ValueError("byte limit must be finite")
     if val < 0:
         raise ValueError("byte limit cannot be negative")
     return int(val * mult)

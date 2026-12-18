@@ -1,19 +1,20 @@
-"""Optional aria2c backend via JSON-RPC (BitTorrent/Metalink/FTP/SFTP/advanced HTTP)."""
+"""Optional aria2c backend via JSON-RPC (BitTorrent/Metalink/FTP/advanced HTTP)."""
 from __future__ import annotations
 
 import base64
 import json
 import os
+import secrets
 import shutil
 import socket
 import subprocess
 import time
 import urllib.request
-import uuid
 
 from urllib.parse import urlparse
 
 from ..core.errors import DownloadError
+from ..core.fsutil import remove_file_quiet, write_secret_temp_file
 from ..core.net import is_loopback_url, resolve_proxy_for, urlopen_safe
 from ..core.probe import _origin_of, _strip_sensitive_headers, probe
 
@@ -79,12 +80,14 @@ class Aria2Engine:
             headers = eff_base
 
         is_magnet = url.lower().startswith("magnet:")
-        is_torrent = is_magnet or url.lower().split("?", 1)[0].endswith(".torrent") or os.path.isfile(url)
+        is_local_torrent = os.path.isfile(url) and url.lower().endswith(".torrent")
+        is_torrent = is_magnet or url.lower().split("?", 1)[0].endswith(".torrent") or is_local_torrent
         port = _free_port()
-        secret = uuid.uuid4().hex
+        secret = secrets.token_hex(16)
+        conf_lines = [f"rpc-secret={secret}"]
         args = [
             self.binary, "--enable-rpc=true", f"--rpc-listen-port={port}",
-            f"--rpc-secret={secret}", "--rpc-listen-all=false", "--rpc-allow-origin-all=false",
+            "--rpc-listen-all=false", "--rpc-allow-origin-all=false",
             "--console-log-level=warn", f"--max-connection-per-server={connections}",
             f"--split={connections}", f"--max-tries={max(1, 1 + max(0, int(retries)))}", f"--dir={out_dir}",
             "--file-allocation=none", "--continue=true",
@@ -97,15 +100,16 @@ class Aria2Engine:
             px = resolve_proxy_for(url, explicit_proxy=explicit_px, proxy_mode=proxy_mode, proxy_url=proxy_url)
             # aria2c only supports HTTP/HTTPS proxies in --all-proxy (not socks4/socks5).
             if px and urlparse(px).scheme.lower() in ("http", "https"):
-                args.append(f"--all-proxy={px}")
+                if "\r" in px or "\n" in px:
+                    raise DownloadError("invalid proxy URL containing newline")
+                conf_lines.append(f"all-proxy={px}")
             elif (proxy_mode or "system").lower() == "direct":
                 args.append("--all-proxy=")
 
         if speed_limit:
             args.append(f"--max-download-limit={int(speed_limit)}")
-        if checksum and not is_torrent:
-            algo = _ARIA2_HASH.get((checksum_type or "sha256").lower(), checksum_type)
-            args.append(f"--checksum={algo}={checksum}")
+        # Checksum verification and quarantine are handled consistently in core/manager.py
+        # after download completion so mismatched files are quarantined instead of left corrupt or deleted.
         if is_torrent:
             # Always default seed-time=0 so BitTorrent downloads don't hang forever;
             # user `--aria2-arg` entries are appended after and can override.
@@ -114,9 +118,13 @@ class Aria2Engine:
             if aria2_args:
                 args.extend(str(a) for a in aria2_args)
 
-        proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        conf_path = write_secret_temp_file("\n".join(conf_lines) + "\n", prefix="opendl-aria2-", suffix=".conf")
+        args.append(f"--conf-path={conf_path}")
+
+        proc = None
         gid = None
         try:
+            proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             ready = False
             for _ in range(50):
                 if proc.poll() is not None:
@@ -127,6 +135,8 @@ class Aria2Engine:
                     break
                 except Exception:
                     time.sleep(0.1)
+            # Remove secret config file immediately once aria2c has parsed it.
+            remove_file_quiet(conf_path)
             if not ready:
                 raise DownloadError("aria2 RPC did not start")
 
@@ -134,9 +144,8 @@ class Aria2Engine:
             if headers:
                 opts["header"] = [f"{k}: {v}" for k, v in headers.items()]
             if is_torrent:
-                local_torrent = url if os.path.isfile(url) else None
-                if local_torrent:
-                    with open(local_torrent, "rb") as f:
+                if is_local_torrent:
+                    with open(url, "rb") as f:
                         b64 = base64.b64encode(f.read()).decode()
                     gid = self._rpc(port, secret, "aria2.addTorrent", [b64, [], opts])
                 else:
@@ -181,13 +190,23 @@ class Aria2Engine:
                 time.sleep(0.3)
 
             paths = [f.get("path") for f in (last_st.get("files") or []) if f.get("path")]
-            for p in paths:
-                if os.path.isfile(p):
-                    return p
+            existing_files = [p for p in paths if os.path.isfile(p)]
+            if len(existing_files) > 1:
+                try:
+                    common = os.path.commonpath(existing_files)
+                    if os.path.isdir(common):
+                        return common
+                except ValueError:
+                    pass
+            if len(existing_files) == 1:
+                return existing_files[0]
             if paths:
-                common = os.path.commonpath(paths) if len(paths) > 1 else os.path.dirname(paths[0])
-                if os.path.isdir(common):
-                    return common
+                try:
+                    common = os.path.commonpath(paths) if len(paths) > 1 else os.path.dirname(paths[0])
+                    if os.path.isdir(common):
+                        return common
+                except ValueError:
+                    pass
             if os.path.exists(dest):
                 return dest
             cand = os.path.join(out_dir, out_name)
@@ -195,6 +214,7 @@ class Aria2Engine:
                 return cand
             return dest
         finally:
+            remove_file_quiet(conf_path)
             try:
                 if gid:
                     self._rpc(port, secret, "aria2.remove", [gid])
@@ -204,11 +224,12 @@ class Aria2Engine:
                 self._rpc(port, secret, "aria2.shutdown", [])
             except Exception:
                 pass
-            try:
-                proc.wait(timeout=5)
-            except Exception:
+            if proc is not None:
                 try:
-                    proc.kill()
                     proc.wait(timeout=5)
                 except Exception:
-                    pass
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass

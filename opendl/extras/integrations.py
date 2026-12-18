@@ -236,7 +236,12 @@ def ytdlp_postprocess(input_path: str, output_path: str, mode: str = "extract-au
 def write_service(name: str = "opendl", root: str = "Downloads", port: int = 8000, token_env: str = "OPENDL_MCP_TOKEN",
                   dest_dir: Optional[str] = None, token: str = "CHANGE_ME", dry_run: bool = True) -> dict:
     """Install a user service snippet. `dry_run=True` returns snippet; `dry_run=False` writes file (NOT auto-start)."""
+    from ..core.fsutil import write_secret_file
+    from ..core.manager import default_state_dir
     from . import service_plan
+    for field_name, val in (("name", name), ("root", root), ("token_env", token_env), ("token", token)):
+        if any(ch in str(val) for ch in ("\r", "\n", "\x00")):
+            raise ValueError(f"invalid control character in {field_name}")
     plan = service_plan(name=name, root=root, port=port, token_env=token_env)
     result = {"dry_run": dry_run, **plan}
     if not dry_run:
@@ -245,27 +250,26 @@ def write_service(name: str = "opendl", root: str = "Downloads", port: int = 800
             target_dir = dest_dir or os.path.expanduser("~/.config/systemd/user")
             os.makedirs(target_dir, exist_ok=True)
             path = os.path.join(target_dir, f"{name}.service")
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(unit)
-            try:
-                os.chmod(path, 0o600)
-            except OSError:
-                pass
+            write_secret_file(path, unit)
             result["written"] = path
             result["next"] = f"systemctl --user daemon-reload && systemctl --user enable --now {name}"
         else:
-            target_dir = dest_dir or os.getcwd()
+            target_dir = dest_dir or default_state_dir()
             os.makedirs(target_dir, exist_ok=True)
-            path = os.path.join(target_dir, f"{name}-install.cmd")
-            tok_flag = f" --token {token}" if (token and token != "CHANGE_ME") else ""
-            task = f'schtasks /Create /SC ONLOGON /TN "{name}" /TR "opendl-mcp --http --port {port} --root {root}{tok_flag}" /F'
-            with open(path, "w", encoding="utf-8", newline="\r\n") as f:
-                f.write("@echo off\n")
-                f.write(task + "\n")
+            run_path = os.path.join(target_dir, f"{name}-run.cmd")
+            install_path = os.path.join(target_dir, f"{name}-install.cmd")
+            run_lines = ["@echo off", "setlocal"]
+            if token and token != "CHANGE_ME":
+                run_lines.append(f'set "{token_env}={token}"')
+            run_lines.append(f'opendl-mcp --http --port {int(port)} --root "{root}"')
+            write_secret_file(run_path, "\r\n".join(run_lines) + "\r\n")
+            task = f'schtasks /Create /SC ONLOGON /TN "{name}" /TR "\\"{run_path}\\"" /F'
+            write_secret_file(install_path, "@echo off\r\n" + task + "\r\n")
             result["windows_scheduled_task"] = task
-            result["written"] = path
-            result["next"] = f'run "{path}" once to register the logon task'
-            result["note"] = "Windows: review the generated .cmd (contains token if set) before running"
+            result["written"] = run_path
+            result["install_script"] = install_path
+            result["next"] = f'run "{install_path}" once to register the logon task'
+            result["note"] = "Windows: token is stored in owner-only launcher env (never on schtasks or opendl-mcp argv)"
     return result
 
 
