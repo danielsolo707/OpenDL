@@ -26,6 +26,13 @@ from opendl.core.probe import probe
 from opendl.core.scheduler import should_fire
 from opendl.core.store import Store
 
+try:
+    import rich  # noqa: F401
+
+    _HAS_RICH = True
+except ImportError:
+    _HAS_RICH = False
+
 
 def _serve(handler_cls):
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
@@ -552,6 +559,7 @@ class TestTuiRegressions(unittest.TestCase):
         self.assertNotIn("\\n", out)
         self.assertIn("completed", out)
 
+    @unittest.skipUnless(_HAS_RICH, "requires the optional 'tui' extra (rich)")
     def test_rich_80_col_keeps_filename_visible(self):
         from rich.console import Console
         from opendl.tui import build_rich_renderable, handle_key, _TuiState

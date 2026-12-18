@@ -43,7 +43,12 @@ try:
 except Exception:  # noqa
     box = None
     Align = None
+    Console = None
+    Group = None
     Layout = None
+    Panel = None
+    Table = None
+    Text = None
     _HAS_RICH = False
 
 _FILTERS = ("all", "active", "queued", "paused", "failed", "completed")
@@ -728,6 +733,10 @@ def build_rich_renderable(
     term_width: Optional[int] = None,
     term_height: Optional[int] = None,
 ):
+    if not _HAS_RICH:
+        raise ImportError(
+            "The Rich TUI requires the optional 'tui' extra: pip install 'opendl[tui]'"
+        )
     sz = shutil.get_terminal_size((110, 30))
     width = term_width or sz.columns
     height = term_height or sz.lines

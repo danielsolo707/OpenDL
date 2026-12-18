@@ -15,7 +15,11 @@ try:
     _HAS_RICH = True
 except Exception:  # noqa
     box = None
+    Group = None
+    Panel = None
     Style = None
+    Table = None
+    Text = None
     _HAS_RICH = False
 
 
@@ -560,6 +564,10 @@ def render_modal_rich(
     width: int = 80,
     max_height: Optional[int] = None,
 ):
+    if not _HAS_RICH:
+        raise ImportError(
+            "The Rich TUI requires the optional 'tui' extra: pip install 'opendl[tui]'"
+        )
     if modal.kind == "menu_overlay":
         return _render_unified_menu(modal, theme=theme, accent2=accent2, width=width, max_height=max_height)
 

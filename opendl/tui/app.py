@@ -75,6 +75,10 @@ try:
     from rich.text import Text
     _HAS_RICH = True
 except Exception:  # noqa
+    Console = None
+    Live = None
+    Panel = None
+    Text = None
     _HAS_RICH = False
 
 _BACKENDS = ["auto", "http", "aria2", "ytdlp", "qbittorrent"]

@@ -5,12 +5,14 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![MCP: 28 Tools](https://img.shields.io/badge/MCP-28%20Tools%20%C2%B7%208%20Resources-38e8df.svg)](#4-mcp-server-ai-agents)
-[![Tests: 225](https://img.shields.io/badge/tests-225%20unit%20%26%20regression-34d399.svg)](#testing)
+[![Tests: 234](https://img.shields.io/badge/tests-234%20unit%20%26%20regression-34d399.svg)](#testing)
 [![CI](https://github.com/danielsolo707/OpenDL/actions/workflows/ci.yml/badge.svg)](https://github.com/danielsolo707/OpenDL/actions/workflows/ci.yml)
 
 **OpenDL** unites a **mouse-enabled interactive TUI Control Center**, a scriptable **CLI**, a headless **HTTP JSON daemon with a Dark Sea Glass Web Dashboard**, and a policy-scoped **Model Context Protocol (MCP) server** — all powered by a pure Python standard-library core with SQLite WAL persistence and optional `aria2c`, `yt-dlp`, and `qBittorrent` backends.
 
 ![OpenDL Architecture](docs/screenshots/architecture.svg)
+
+> **Alpha status:** OpenDL is pre-1.0 software. Start with `opendl doctor`, keep the daemon on loopback, and verify release checksums before upgrading. See [Quickstart](docs/QUICKSTART.md), [Privacy](PRIVACY.md), [Security](SECURITY.md), [MCP guide](docs/MCP.md), [FAQ](docs/FAQ.md), and the [browser extension](extension/README.md).
 
 ---
 
@@ -63,6 +65,7 @@ pip install -e .
 
 # Recommended full desktop setup (Rich interactive TUI + MCP server + yt-dlp)
 pip install -e ".[all]"
+opendl doctor
 ```
 
 | Extra | Purpose |
@@ -209,7 +212,7 @@ OpenDL/
 
 ## Testing
 
-All 225 tests run locally against an embedded Range-capable HTTP server and temporary SQLite databases (no external network required; on Windows without Developer Mode / symlink privilege, 1 symlink-escape test skips automatically):
+All 234 tests run locally against an embedded Range-capable HTTP server and temporary SQLite databases (no external network required; on Windows without Developer Mode / symlink privilege, 1 symlink-escape test skips automatically):
 
 ```bash
 python -m unittest discover -s tests -t . -v
