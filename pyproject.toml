@@ -13,6 +13,7 @@ requires-python = ">=3.10"
 authors = [{ name = "OpenDL" }]
 keywords = ["download", "download-manager", "terminal", "tui", "cli", "aria2", "bittorrent", "yt-dlp"]
 classifiers = [
+  "Development Status :: 3 - Alpha",
   "Environment :: Console",
   "Intended Audience :: End Users/Desktop",
   "Intended Audience :: Developers",

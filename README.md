@@ -1,14 +1,17 @@
 # OpenDL
 
-**A modern, zero-dependency core download manager built for terminal users, browser control, and AI agents.**
+**An early-alpha (`0.1.0`), zero-dependency core download manager for terminal users, local web control, and AI agents.**
 
+[![Status: Alpha 0.1.0](https://img.shields.io/badge/status-alpha%200.1.0-f59e0b.svg)](CHANGELOG.md)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![MCP: 28 Tools](https://img.shields.io/badge/MCP-28%20Tools%20%C2%B7%208%20Resources-38e8df.svg)](#4-mcp-server-ai-agents)
-[![Tests: 225](https://img.shields.io/badge/tests-225%20unit%20%26%20regression-34d399.svg)](#testing)
+[![Tests: 256](https://img.shields.io/badge/tests-256%20unit%20%26%20regression-34d399.svg)](#testing)
 [![CI](https://github.com/danielsolo707/OpenDL/actions/workflows/ci.yml/badge.svg)](https://github.com/danielsolo707/OpenDL/actions/workflows/ci.yml)
 
-**OpenDL** unites a **mouse-enabled interactive TUI Control Center**, a scriptable **CLI**, a headless **HTTP JSON daemon with a Dark Sea Glass Web Dashboard**, and a policy-scoped **Model Context Protocol (MCP) server** — all powered by a pure Python standard-library core with SQLite WAL persistence and optional `aria2c`, `yt-dlp`, and `qBittorrent` backends.
+> **Alpha Notice (`v0.1.0`):** OpenDL is an early public alpha. Its zero-dependency core engine, SQLite persistence, CLI, Web Dashboard, TUI, and MCP server are tested locally against embedded servers, while optional external backends (`aria2c`, `yt-dlp`, `qBittorrent`) and live multi-environment edge cases are still being hardened. See [CHANGELOG.md](CHANGELOG.md) for current scope and known caveats.
+
+**OpenDL** unites a **mouse-enabled interactive TUI Control Center**, a scriptable **CLI**, a headless **HTTP JSON daemon with a Dark Sea Glass Web Dashboard**, a **browser extension Native Messaging host**, and a policy-scoped **Model Context Protocol (MCP) server** — all powered by a pure Python standard-library core with SQLite WAL persistence and optional `aria2c`, `yt-dlp`, and `qBittorrent` backends.
 
 ![OpenDL Architecture](docs/screenshots/architecture.svg)
 
@@ -16,31 +19,37 @@
 
 ## Screenshots
 
+### Dark Sea Glass Web Dashboard (`opendl web`)
+![OpenDL Web Dashboard](docs/screenshots/webui-downloads-dark.png)
+
 ### Interactive TUI Control Center (Split View + Live Inspector)
 ![OpenDL TUI Control Center](docs/screenshots/tui-control-center.svg)
 
 ### Queues & Bandwidth Pools
 ![OpenDL TUI Queues](docs/screenshots/tui-queues.svg)
 
-> **Web Dashboard Screenshots:** OpenDL ships with a built-in **Dark Sea Glass Web UI** (`opendl web --port 1700`). To generate fresh live browser PNG screenshots on your machine with Chrome/Chromium, run `python scripts/capture_screenshots.py` (outputs to `docs/screenshots/webui-downloads-dark.png`).
+> To regenerate the live browser PNG screenshot locally with Chrome/Chromium, run `python scripts/capture_screenshots.py`.
 
 ---
 
 ## Highlights
 
 - **Dark Sea Glass Web Dashboard** (`opendl web`, `opendl server`)
-  - Ergonomic 3-zone desktop layout with **6 swappable Sea Glass themes** (*Abyssal*, *Obsidian Reef*, *Amethyst*, *Volcanic*, *Lunar Slate*, and *Sea Glass Light*), collapsible sidebar with dynamic queue filters, context-aware top toolbar + `⋯` overflow menu, native **Fullscreen** toggle (`F`), and a persistent FDM-style bottom status bar (live speed + sparkline, clickable `! N missing` alert, 1-click `SEQ 1-BY-1` toggle, and Speed Cap selector).
+  - Ergonomic 3-zone desktop layout with **6 swappable Sea Glass themes** (*Abyssal*, *Obsidian Reef*, *Amethyst*, *Volcanic*, *Lunar Slate*, and *Sea Glass Light*), collapsible sidebar with dynamic queue filters, context-aware top toolbar + `⋯` overflow menu, **1-click Snail Mode** background throttle pill, native **Fullscreen** toggle (`F`), and a persistent bottom status bar (live speed + sparkline, clickable `! N missing` alert, 1-click `SEQ 1-BY-1` toggle, and Speed Cap selector).
   - Power-user workflow: global `Ctrl+V` URL paste & Drag-and-Drop (links or `.txt` batch files), multi-select checkboxes + `Shift+Click` range select + `Ctrl+A` with a floating **Bulk Action Bar** (Pause, Resume, Low/Normal/High priority, Move Queue, Delete), sortable columns, native **Right-Click Context Menu**, and an instant auto-save **Smart Inspector** (`Overview` + `Job Events` tabs, live segment bars, `Download First` preemption, speed preset chips, and hash verification).
   - Optimized for speed & zero external stalls: system font stacks (instant first paint), single-request `/api/snapshot` polling, idle-pausing `rAF` wave animation, tab-visibility awareness (`visibilitychange`), HttpOnly `SameSite=Strict` cookie sessions (`POST /api/auth/login`), live **Bearer Token Rotation** (`POST /api/token_rotate`), HTML-escaped dynamic fields, and a nonce-gated script CSP (`script-src 'nonce-...'`; inline styles allowed via `style-src 'self' 'unsafe-inline'`).
 - **Interactive Live TUI Control Center** (`opendl` or `opendl tui`)
   - Full-viewport split workspace with live transfer inspector, multi-tab management (**Downloads · Queues · Schedules · Events · Settings**), and keyboard + mouse click/wheel support (Linux/macOS ANSI SGR and native Windows ConPTY/Console).
   - Automatically attaches to a live `opendl web`/`opendl server` daemon via `RemoteMgr`, includes an in-TUI folder picker (`[f]`), sequential 1-by-1 mode (`[s]`), batch URL/file queues (`[a]`), multi-select (`[v]`/`[A]`), checksum verification, and live search (`[/]`).
-- **High-Reliability FDM-Style Download Core**
-  - Multi-connection HTTP(S) segmented downloads writing to a pre-allocated `.part` file (when total size is known) with v2 `.opendl` byte-span metadata — preserves progress across connection-count changes, dynamic work-stealing, CDN redirect URL rotation, and `HTTP 416` range boundaries.
+- **Pure-Stdlib Multi-Segment HTTP(S) & HLS Core**
+  - Speculative lazy section ramp-up (`1 -> 2 -> ... -> N`) using open-ended `Range: bytes=<start>-`, commit-on-206 parent compaction, over-read trimming, adjacent finished span coalescing, and automatic ramp-halt on `429`/`503` without breaking the active stream.
+  - Warm probe-to-download stream handoff (downloads single-use signed URLs in 1 `GET`), smart fail-fast on permanent HTTP (`400/401/403/404/405/410/451`) and OS (`ENOSPC`/`EROFS`) errors, `Retry-After` backoff parsing, and `Last-Modified` + strong-`ETag` resume validation.
+  - Decoupled `AsyncFileWriter` with bounded backpressure, contiguous write coalescing, 50ms-adaptive chunked background preallocation, and preallocation-aware sliding-window split placement.
+  - Global 4-tier `ConnectionGovernor` enforcing shared per-`(host, port)` and global total active connection limits across all concurrent jobs, plus Traffic Usage Profiles (`high` / `medium` / `low` / `snail`) with 1-click Snail Mode (`opendl snail`, `POST /api/snail`) that remembers and restores prior limits, and optional OS sleep prevention (`off` / `active` / `non_resumable`).
+  - Parallel multi-mirror byte-range downloads with automatic failover, native pure-stdlib **HLS/M3U8** streaming (`opendl/engine/hls.py`, auto-detected on `.m3u8` URLs), browser-fidelity `Sec-Fetch-*` headers & `POST` downloads (`--data`, `--browser-headers`), pre-download free disk-space & writability checks, late post-redirect/`Content-Disposition` duplicate detection, and browser extension **Native Messaging** host (`opendl native-host`).
   - Built-in pure-stdlib **SOCKS5 (`ATYP=0x03`) / SOCKS4a / HTTP `CONNECT`** proxy tunneling (`proxy_mode="system"` default with automatic loopback bypass and optional `"direct"` / `"custom"` override).
   - Smart duplicate-URL & existing-file policy (`smart` resume/skip, `resume`, `skip`, `rename`, `overwrite`, `error`) unified across CLI, TUI, Web UI, and MCP on shared `opendl.db`.
-  - Token-bucket bandwidth limiting: global, shared per-queue pools, per-job, and per-domain (`--domain-limit`).
-  - Retry with transient-TLS backoff, mirror failover, atomic file finalization, `Content-Length` truncation verification, checksum verification (`sha256`, `sha1`, `md5`, `sha512`) that quarantines mismatched files for inspection instead of deleting them, safe cross-origin redirect header stripping, auto-categorization, and post-processing hooks (archive extraction, webhooks, shell hooks).
+  - Token-bucket bandwidth limiting: global, shared per-queue pools, per-job, and per-domain (`--domain-limit`), atomic file finalization, checksum verification (`sha256`, `sha1`, `md5`, `sha512`) with quarantine instead of deletion, safe cross-origin redirect header stripping, auto-categorization, and post-processing hooks.
 - **AI Agent Integration via MCP** (`opendl-mcp` or `opendl mcp`)
   - Shares `opendl.db` by default with CLI/TUI/Web so agent-queued downloads appear immediately across every interface, while persisting an immutable `origin_policy` enforced across every process.
   - **28 tools**, **8 resources**, and **4 prompts** over `stdio` or authenticated `streamable-http`.
@@ -71,7 +80,7 @@ pip install -e ".[all]"
 | `pip install -e ".[mcp]"` | MCP server for AI agents (`fastmcp>=2`) |
 | `pip install -e ".[ytdlp]"` | Video/audio downloads via `yt-dlp` |
 | `pip install -e ".[all]"` | TUI + MCP + `yt-dlp` |
-| `pip install -e ".[dev]"` | All features + `pytest` |
+| `pip install -e ".[dev]"` | All features + `pytest`, `mypy`, `ruff` |
 
 Optional system binaries on `PATH`:
 - **`aria2c`** for BitTorrent (`.torrent` / `magnet:`), Metalink, and FTP.
@@ -135,6 +144,12 @@ opendl add --batch urls.txt --sequential --wait
 # One-shot fetch with multi-connection, speed cap, and SHA-256 verification
 opendl --connections 8 --max-download-limit 5M fetch https://example.com/iso.img --checksum <SHA256>
 
+# Traffic profiles, Snail Mode, POST downloads, and browser extension native messaging
+opendl snail on && opendl snail off
+opendl mode medium
+opendl fetch https://example.com/export --data "format=csv" --browser-headers
+opendl native-host --manifest chrome --extension-id <CHROME_EXT_ID>
+
 # Manage queues, schedules, jobs, and logs
 opendl ls --json
 opendl pause <ID> && opendl resume <ID> && opendl limit <ID> 500K
@@ -183,14 +198,16 @@ OpenDL/
 ├── opendl/
 │   ├── cli.py                    # Unified CLI entrypoint (`opendl`)
 │   ├── core/                     # Pure-stdlib DownloadManager, SQLite WAL store, secrets encryption,
-│   │                             # origin policy, rate limiter, scheduler, probe, hooks, categorization
-│   ├── engine/                   # Protocol & external CLI engines (http, aria2, ytdlp, qbittorrent)
+│   │                             # origin policy, AsyncFileWriter, ConnectionGovernor, SleepInhibitor,
+│   │                             # rate limiter, scheduler, probe, hooks, categorization
+│   ├── engine/                   # Protocol & external CLI engines (http, hls, aria2, ytdlp, qbittorrent)
 │   ├── tui/                      # Full-viewport interactive Control Center (app, views, widgets, modals)
-│   ├── web/                      # Headless HTTP JSON daemon, Sea Glass dashboard (static assets) & RemoteMgr
+│   ├── web/                      # Headless HTTP JSON daemon, Sea Glass dashboard, RemoteMgr & native_host
 │   ├── mcp/                      # FastMCP AI-agent server (28 tools) & SSRF/root-confinement guards
 │   └── extras/                   # Mirrors, per-domain auth/rate, post-processing, SSH/Colab helpers
-├── scripts/                      # Secret scanner, screenshot & Colab test helpers
-├── tests/                        # Unit, integration, regression, MCP, Web & TUI suites
+├── scripts/                      # Secret scanner, mypy baseline gate, screenshot & Colab test helpers
+├── tests/                        # Unit, integration, regression, crypto, MCP, Web & TUI suites
+├── CHANGELOG.md
 ├── CONTRIBUTING.md
 ├── LICENSE
 └── pyproject.toml
@@ -209,13 +226,23 @@ OpenDL/
 
 ## Testing
 
-All 225 tests run locally against an embedded Range-capable HTTP server and temporary SQLite databases (no external network required; on Windows without Developer Mode / symlink privilege, 1 symlink-escape test skips automatically):
+Tests run locally against embedded Range-capable HTTP servers and temporary SQLite databases (no external network required):
 
-```bash
-python -m unittest discover -s tests -t . -v
-# or
-python -m pytest -q
-```
+- **Core-only (zero dependencies)**: Installing only the base package (`pip install --no-deps .`) runs the pure-stdlib core suite cleanly via `unittest` with **zero errors**, automatically skipping optional-dependency tests (`rich` TUI rendering, `fastmcp` MCP server, `yt-dlp` integration):
+
+  ```bash
+  python -m unittest discover -s tests -t .
+  ```
+
+- **Full test suite & static checks (requires dev extras)**: Install `pip install -e ".[dev]"` to exercise all 256 tests (including Rich TUI, MCP, and `yt-dlp` unit suites; on Windows without symlink privilege, 1 symlink-escape test skips automatically) plus lint and typecheck gates:
+
+  ```bash
+  python -m unittest discover -s tests -t . -v
+  python -m pytest -q
+  ruff check opendl tests scripts
+  python scripts/check_mypy_baseline.py
+  python scripts/scan_secrets.py
+  ```
 
 ---
 
