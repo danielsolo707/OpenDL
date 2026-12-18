@@ -136,13 +136,13 @@ class YtDlpEngine:
                 lines_q: queue.Queue = queue.Queue()
                 eof_marker = object()
 
-                def _reader():
+                def _reader(_p=proc, _q=lines_q, _eof=eof_marker):
                     try:
-                        if proc.stdout:
-                            for ln in proc.stdout:
-                                lines_q.put(ln)
+                        if _p.stdout:
+                            for ln in _p.stdout:
+                                _q.put(ln)
                     finally:
-                        lines_q.put(eof_marker)
+                        _q.put(_eof)
 
                 rt = threading.Thread(target=_reader, daemon=True)
                 rt.start()

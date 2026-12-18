@@ -518,7 +518,7 @@ def main(argv: Optional[list] = None) -> int:
     if cmd == "tui" and args.host:
         from .web.remote import RemoteMgr
         from .tui import run_tui
-        tok = args.token
+        tok = args.token or os.environ.get("OPENDL_TOKEN") or None
         if not tok:
             tok_path = os.path.join(_token_lookup_dir(args), "opendl.token")
             if os.path.exists(tok_path):
@@ -531,7 +531,7 @@ def main(argv: Optional[list] = None) -> int:
         from .web.daemon import discover_running_daemon
         from .web.remote import RemoteMgr
         live = discover_running_daemon(_resolved_db_path(args))
-        tok = args.token
+        tok = args.token or os.environ.get("OPENDL_TOKEN") or None
         if not tok and live and live.get("token"):
             tok = live["token"]
         if not tok:
@@ -788,7 +788,7 @@ def main(argv: Optional[list] = None) -> int:
                 mgr,
                 host=args.host,
                 port=1700 if args.port is None else args.port,
-                token=args.token,
+                token=args.token or os.environ.get("OPENDL_TOKEN") or None,
                 certfile=args.cert,
                 keyfile=args.key,
                 allow_remote=bool(args.allow_remote),
@@ -818,7 +818,7 @@ def main(argv: Optional[list] = None) -> int:
                     mgr,
                     host=args.host,
                     port=1700 if args.port is None else args.port,
-                    token=args.token,
+                    token=args.token or os.environ.get("OPENDL_TOKEN") or None,
                     certfile=args.cert,
                     keyfile=args.key,
                     allow_remote=bool(args.allow_remote),

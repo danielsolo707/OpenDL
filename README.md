@@ -5,10 +5,10 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![MCP: 28 Tools](https://img.shields.io/badge/MCP-28%20Tools%20%C2%B7%208%20Resources-38e8df.svg)](#4-mcp-server-ai-agents)
-[![Tests: 182](https://img.shields.io/badge/tests-182%20unit%20%26%20regression-34d399.svg)](#testing)
+[![Tests: 225](https://img.shields.io/badge/tests-225%20unit%20%26%20regression-34d399.svg)](#testing)
 [![CI](https://github.com/danielsolo707/OpenDL/actions/workflows/ci.yml/badge.svg)](https://github.com/danielsolo707/OpenDL/actions/workflows/ci.yml)
 
-**OpenDL** unites a **mouse-enabled interactive TUI Control Center**, a scriptable **CLI**, a headless **HTTP JSON daemon with a Dark Sea Glass Web Dashboard**, and a security-hardened **Model Context Protocol (MCP) server** — all powered by a pure Python standard-library core with SQLite WAL persistence and optional `aria2c`, `yt-dlp`, and `qBittorrent` backends.
+**OpenDL** unites a **mouse-enabled interactive TUI Control Center**, a scriptable **CLI**, a headless **HTTP JSON daemon with a Dark Sea Glass Web Dashboard**, and a policy-scoped **Model Context Protocol (MCP) server** — all powered by a pure Python standard-library core with SQLite WAL persistence and optional `aria2c`, `yt-dlp`, and `qBittorrent` backends.
 
 ![OpenDL Architecture](docs/screenshots/architecture.svg)
 
@@ -31,22 +31,22 @@
 - **Dark Sea Glass Web Dashboard** (`opendl web`, `opendl server`)
   - Ergonomic 3-zone desktop layout with **6 swappable Sea Glass themes** (*Abyssal*, *Obsidian Reef*, *Amethyst*, *Volcanic*, *Lunar Slate*, and *Sea Glass Light*), collapsible sidebar with dynamic queue filters, context-aware top toolbar + `⋯` overflow menu, native **Fullscreen** toggle (`F`), and a persistent FDM-style bottom status bar (live speed + sparkline, clickable `! N missing` alert, 1-click `SEQ 1-BY-1` toggle, and Speed Cap selector).
   - Power-user workflow: global `Ctrl+V` URL paste & Drag-and-Drop (links or `.txt` batch files), multi-select checkboxes + `Shift+Click` range select + `Ctrl+A` with a floating **Bulk Action Bar** (Pause, Resume, Low/Normal/High priority, Move Queue, Delete), sortable columns, native **Right-Click Context Menu**, and an instant auto-save **Smart Inspector** (`Overview` + `Job Events` tabs, live segment bars, `Download First` preemption, speed preset chips, and hash verification).
-  - Optimized for speed & zero external stalls: system font stacks (instant first paint), single-request `/api/snapshot` polling, idle-pausing `rAF` wave animation, tab-visibility awareness (`visibilitychange`), live **Bearer Token Rotation** (`POST /api/token_rotate`), and full XSS escaping.
+  - Optimized for speed & zero external stalls: system font stacks (instant first paint), single-request `/api/snapshot` polling, idle-pausing `rAF` wave animation, tab-visibility awareness (`visibilitychange`), HttpOnly `SameSite=Strict` cookie sessions (`POST /api/auth/login`), live **Bearer Token Rotation** (`POST /api/token_rotate`), HTML-escaped dynamic fields, and a nonce-gated script CSP (`script-src 'nonce-...'`; inline styles allowed via `style-src 'self' 'unsafe-inline'`).
 - **Interactive Live TUI Control Center** (`opendl` or `opendl tui`)
   - Full-viewport split workspace with live transfer inspector, multi-tab management (**Downloads · Queues · Schedules · Events · Settings**), and keyboard + mouse click/wheel support (Linux/macOS ANSI SGR and native Windows ConPTY/Console).
   - Automatically attaches to a live `opendl web`/`opendl server` daemon via `RemoteMgr`, includes an in-TUI folder picker (`[f]`), sequential 1-by-1 mode (`[s]`), batch URL/file queues (`[a]`), multi-select (`[v]`/`[A]`), checksum verification, and live search (`[/]`).
 - **High-Reliability FDM-Style Download Core**
-  - Multi-connection HTTP(S) segmented downloads writing to a pre-allocated `.part` file with v2 `.opendl` byte-span metadata — preserves progress across connection-count changes, dynamic work-stealing, CDN redirect URL rotation, and `HTTP 416` range boundaries.
+  - Multi-connection HTTP(S) segmented downloads writing to a pre-allocated `.part` file (when total size is known) with v2 `.opendl` byte-span metadata — preserves progress across connection-count changes, dynamic work-stealing, CDN redirect URL rotation, and `HTTP 416` range boundaries.
   - Built-in pure-stdlib **SOCKS5 (`ATYP=0x03`) / SOCKS4a / HTTP `CONNECT`** proxy tunneling (`proxy_mode="system"` default with automatic loopback bypass and optional `"direct"` / `"custom"` override).
   - Smart duplicate-URL & existing-file policy (`smart` resume/skip, `resume`, `skip`, `rename`, `overwrite`, `error`) unified across CLI, TUI, Web UI, and MCP on shared `opendl.db`.
-  - Token-bucket bandwidth limiting: global, per-queue, per-job, and per-domain (`--domain-limit`).
-  - Retry with transient-TLS backoff, mirror failover, atomic file finalization, `Content-Length` truncation verification, checksum verification (`sha256`, `sha1`, `md5`, `sha512`), safe cross-origin redirect header stripping, auto-categorization, and post-processing hooks (archive extraction, webhooks, shell hooks).
+  - Token-bucket bandwidth limiting: global, shared per-queue pools, per-job, and per-domain (`--domain-limit`).
+  - Retry with transient-TLS backoff, mirror failover, atomic file finalization, `Content-Length` truncation verification, checksum verification (`sha256`, `sha1`, `md5`, `sha512`) that quarantines mismatched files for inspection instead of deleting them, safe cross-origin redirect header stripping, auto-categorization, and post-processing hooks (archive extraction, webhooks, shell hooks).
 - **AI Agent Integration via MCP** (`opendl-mcp` or `opendl mcp`)
-  - Shares `opendl.db` by default with CLI/TUI/Web so agent-queued downloads appear immediately across every interface.
+  - Shares `opendl.db` by default with CLI/TUI/Web so agent-queued downloads appear immediately across every interface, while persisting an immutable `origin_policy` enforced across every process.
   - **28 tools**, **8 resources**, and **4 prompts** over `stdio` or authenticated `streamable-http`.
-  - Built-in SSRF protection (strict scheme allowlist, private/loopback/link-local/metadata IP blocking, redirect re-validation), path sandboxing (`--allowed-roots`), embedded-credential blocking, and `--protocol legacy` support for broad client compatibility.
+  - Internal pure-Python HTTP(S) backend only by default (`--allow-external-backends` opt-in for external tools), redacted DTOs (relative paths, no raw `meta`, no credential-bearing URLs), hard resource/disk caps, SSRF protection (scheme allowlist, private/loopback/link-local/metadata IP blocking, redirect re-validation), path sandboxing (`--allowed-roots`), embedded-credential blocking, and `--protocol legacy` support.
 - **Optional Power Backends**
-  - Seamlessly delegates torrents/magnet links/FTP/Metalink to `aria2c`, video/audio extraction to `yt-dlp`, or torrents to `qBittorrent`.
+  - Automatically routes non-HTTP schemes (`magnet:`, `.torrent`, `.metalink`, `ftp://`) to `aria2c` when `backend="auto"`; explicitly select `yt-dlp` (`--backend ytdlp`) for media extraction or `qBittorrent` (`--backend qbittorrent`, credentials via `OPENDL_QBITTORRENT_USER` / `OPENDL_QBITTORRENT_PASS`) for WebUI torrents.
 
 ---
 
@@ -74,8 +74,8 @@ pip install -e ".[all]"
 | `pip install -e ".[dev]"` | All features + `pytest` |
 
 Optional system binaries on `PATH`:
-- **`aria2c`** for BitTorrent (`.torrent` / `magnet:`), Metalink, FTP, and SFTP.
-- **`ffmpeg`** / **`gpg`** / **`cosign`** for optional media conversion and signature verification helpers.
+- **`aria2c`** for BitTorrent (`.torrent` / `magnet:`), Metalink, and FTP.
+- **`ffmpeg`** / **`gpg`** / **`cosign`** for optional Python helper functions in `opendl.extras` (media conversion and signature verification).
 
 Windows note: install **`tzdata`** (`pip install tzdata`) so named IANA timezones work in schedules; without it OpenDL warns once and falls back to UTC.
 
@@ -89,13 +89,16 @@ Windows note: install **`tzdata`** (`pip install tzdata`) so named IANA timezone
 # Start local daemon + Sea Glass Web UI (http://127.0.0.1:1700/)
 opendl web --port 1700
 
-# Headless daemon with explicit bearer token or TLS
-opendl server start --port 1700 --token "$TOKEN"
+# Headless daemon (auto-generates owner-only opendl.token, or pass OPENDL_TOKEN via env)
+OPENDL_TOKEN="$TOKEN" opendl server start --port 1700
 opendl server start --port 1700 --cert cert.pem --key key.pem
-opendl server stop --port 1700 --token "$TOKEN"
+opendl server start --host 0.0.0.0 --port 1700 --cert cert.pem --key key.pem --allow-remote
+OPENDL_TOKEN="$TOKEN" opendl server stop --port 1700
 ```
 
-Endpoints bind to `127.0.0.1` by default with `SO_REUSEADDR` enabled, require a bearer token (`0600` file permissions in `opendl.token`), emit `Referrer-Policy: no-referrer`, and support live token rotation via `POST /api/token_rotate`, Prometheus `/metrics`, and remote TUI attachment (`opendl tui --host http://127.0.0.1:1700 --token "$TOKEN"`).
+> **Trust Boundary Warning:** A daemon bearer token grants effectively **shell-level control** over the host account (especially when `--allow-exec-hooks` is enabled, and via arbitrary download paths, webhooks, and file deletion). Treat the daemon token like an interactive shell credential and never expose it to untrusted callers or browsers.
+
+The daemon binds to `127.0.0.1` by default with `SO_REUSEADDR` enabled, refuses non-loopback binds unless **both** TLS (`--cert`/`--key`) and `--allow-remote` are supplied, stores auto-generated tokens with owner-only (`0600` / user ACL) permissions in `opendl.token` inside the per-user state directory (or accepts `OPENDL_TOKEN` from the environment), rejects `?token=` query-string authentication, uses HttpOnly `SameSite=Strict` session cookies for the Web UI (never `localStorage`), keeps queue shell hooks and raw `aria2_args` disabled (`403`) unless `--allow-exec-hooks` is passed, emits `Referrer-Policy: no-referrer`, and supports live token rotation (`POST /api/token_rotate`), Prometheus `/metrics`, and remote TUI attachment (`OPENDL_TOKEN="$TOKEN" opendl tui --host http://127.0.0.1:1700`).
 
 ### 2. Terminal UI Control Center
 
@@ -149,8 +152,8 @@ opendl-mcp --root ~/Downloads
 # Legacy stdio handshake compatibility (recommended for OpenCode)
 opendl-mcp --root ~/Downloads --protocol legacy
 
-# Local HTTP transport with bearer token & root confinement
-opendl-mcp --http --port 8000 --token "$OPENDL_MCP_TOKEN" --allowed-roots ~/Downloads
+# Local HTTP transport with bearer token (read from OPENDL_MCP_TOKEN env) & root confinement
+OPENDL_MCP_TOKEN="$TOKEN" opendl-mcp --http --port 8000 --allowed-roots ~/Downloads
 ```
 
 Example MCP client configuration (`~/.config/opencode/opencode.json`, Claude Desktop, or Cursor):
@@ -168,7 +171,7 @@ Example MCP client configuration (`~/.config/opencode/opencode.json`, Claude Des
 
 - **28 Tools**: `opendl_add`, `opendl_fetch`, `opendl_ls`, `opendl_status`, `opendl_pause`, `opendl_resume`, `opendl_cancel`, `opendl_pause_all`, `opendl_resume_all`, `opendl_cancel_all`, `opendl_refresh`, `opendl_job_edit`, `opendl_rm`, `opendl_purge_completed`, `opendl_limit`, `opendl_wait`, `opendl_queue_add`, `opendl_queue_ls`, `opendl_queue_rm`, `opendl_schedule_add`, `opendl_schedule_ls`, `opendl_schedule_toggle`, `opendl_schedule_rm`, `opendl_events`, `opendl_config`, `opendl_checksum`, `opendl_stats`, `opendl_version`.
 - **8 Resources**: `opendl://version`, `opendl://config`, `opendl://jobs`, `opendl://jobs/{id}`, `opendl://jobs/{id}/file`, `opendl://queues`, `opendl://schedules`, `opendl://events`.
-- **4 Prompts**: `download`, `download-and-summarize`, `batch-download`, `check-download`.
+- **4 Prompts**: `download`, `download_and_summarize`, `batch_download`, `check_download`.
 
 ---
 
@@ -179,14 +182,14 @@ OpenDL/
 ├── docs/screenshots/             # TUI SVG captures & architecture diagram
 ├── opendl/
 │   ├── cli.py                    # Unified CLI entrypoint (`opendl`)
-│   ├── core/                     # Pure-stdlib DownloadManager, SQLite WAL store, rate limiter,
-│   │                             # scheduler, probe, hooks, categorization
+│   ├── core/                     # Pure-stdlib DownloadManager, SQLite WAL store, secrets encryption,
+│   │                             # origin policy, rate limiter, scheduler, probe, hooks, categorization
 │   ├── engine/                   # Protocol & external CLI engines (http, aria2, ytdlp, qbittorrent)
 │   ├── tui/                      # Full-viewport interactive Control Center (app, views, widgets, modals)
 │   ├── web/                      # Headless HTTP JSON daemon, Sea Glass dashboard (static assets) & RemoteMgr
 │   ├── mcp/                      # FastMCP AI-agent server (28 tools) & SSRF/root-confinement guards
 │   └── extras/                   # Mirrors, per-domain auth/rate, post-processing, SSH/Colab helpers
-├── scripts/                      # Screenshot & Colab test helpers
+├── scripts/                      # Secret scanner, screenshot & Colab test helpers
 ├── tests/                        # Unit, integration, regression, MCP, Web & TUI suites
 ├── CONTRIBUTING.md
 ├── LICENSE
@@ -197,15 +200,16 @@ OpenDL/
 
 ## Security & Safety
 
-- **SSRF & Agent Safety (`opendl/mcp/safety.py`)**: Strictly enforces `http`/`https` schemes (optional `magnet` only with `--allow-torrent`), blocks private, loopback, link-local, and cloud metadata IPs, rejects embedded credentials and `file://` URLs, and re-validates every HTTP redirect hop.
-- **Path Confinement**: Filename sanitization (`sanitize_filename`) and symlink-aware path sandbox checks (`safe_output_path` / `is_inside_root`) prevent directory traversal and symlink escapes.
-- **Auth & Tokens**: HTTP daemons and MCP HTTP transport default to loopback with `0600` bearer tokens, support live token rotation (`POST /api/token_rotate`), emit `Referrer-Policy: no-referrer`, and strip `Authorization` headers across cross-origin redirects.
+- **Daemon Trust Boundary & Browser Auth**: A daemon token is effectively **shell-level control** over the user account. API clients authenticate with `Authorization: Bearer <token>`; the Web Dashboard exchanges the token once over `POST /api/auth/login` (requiring `X-OpenDL-CSRF: 1` and same-origin `Origin`) for an in-memory, `HttpOnly`, `SameSite=Strict` (`Secure` on HTTPS) session cookie (`opendl_session`) and never persists the token in `localStorage` or accepts `?token=` query parameters. All mutating cookie-authenticated requests require `X-OpenDL-CSRF: 1` and a same-origin `Origin`, and rotating the token (`POST /api/token_rotate`) invalidates prior browser sessions. Threat model: protects against URL/referrer/history leakage, JS-readable token theft from `localStorage`, and cross-site request forgery; does not defend against hostile code running in the same browser origin or under the same OS user. Non-loopback binds are refused without TLS (`--cert`/`--key`) plus `--allow-remote`. `/api/add` strictly allowlists `meta` fields, and queue shell hooks (`on_success`/`on_stop`) plus raw `aria2_args` return `403` unless the daemon is started with `--allow-exec-hooks`. Dashboard HTML escapes dynamic fields and serves a per-request nonce CSP (`script-src 'nonce-...'`; inline styles remain permitted via `style-src 'self' 'unsafe-inline'`).
+- **MCP Agent Boundary & SSRF Guard (`opendl/mcp/safety.py`, `opendl/core/policy.py`)**: By default, `opendl-mcp` permits only the internal pure-Python `http` backend (`--allow-external-backends` is required for `aria2`, `yt-dlp`, or `qBittorrent`, and `--allow-torrent` also requires `--allow-external-backends`), redacts all returned DTOs (relative paths inside allowed roots instead of full local paths, no raw `meta`, no credential-bearing URLs), and enforces hard caps on connections (default `8`), retries (`5`), concurrency (`4`), per-job bytes (`512 MiB`), total root bytes (`2 GiB`), and minimum free disk (`256 MiB`). Every MCP-created job and schedule persists an immutable `origin_policy` in SQLite that CLI, daemon, scheduler, and MCP dispatchers enforce across processes so later runs cannot widen backend, path, URL, hook, or byte-cap permissions. URL validation enforces `http`/`https`, blocks private/loopback/link-local/metadata IPs, rejects embedded credentials and `file://`, and re-validates every HTTP redirect hop. *Residual risk*: stdlib `urllib` resolves DNS before opening the socket without pinning the resolved IP into the connection, so a short-TTL DNS rebinding attack remains possible against hostile DNS servers.
+- **Credentials at Rest, Subprocess `argv`, & Per-User State (`opendl/core/secrets.py`)**: Stored domain credentials (HTTP Basic passwords, cookies) and credential-bearing proxy URLs are encrypted before writing to SQLite (`enc:v1:` using pure-stdlib HKDF-SHA256 + HMAC-SHA256-CTR + Encrypt-then-HMAC-SHA256 with 128-bit random nonces and field/domain AAD). On Windows the random 32-byte master key is wrapped with user-scoped DPAPI (`CryptProtectData`); on macOS/Linux it uses the OS keyring (`security`/`secret-tool`) when available for the default state directory, falling back to an owner-only (`0600`) `.opendl.key` inside a `0700` state directory, or an explicit `OPENDL_MASTER_KEY` environment variable. Existing plaintext rows are migrated automatically on open with `PRAGMA secure_delete=ON`, WAL truncate checkpoint, and `VACUUM`. Threat model: protects `.db` files against casual inspection, accidental commits, backups, and cross-user local reads; does not defend against live code execution as the same OS user. Secrets are kept out of subprocess `argv` (`aria2c` uses an unlinked `0600` `--conf-path`, `yt-dlp` uses `0600` `--config-locations` + `--batch-file`, `qBittorrent` has no default credentials and reads `OPENDL_QBITTORRENT_USER`/`OPENDL_QBITTORRENT_PASS`, and service templates read tokens from the environment). Default state files live in OS per-user directories (`%LOCALAPPDATA%\OpenDL`, `~/Library/Application Support/OpenDL`, or `${XDG_STATE_HOME:-~/.local/state}/opendl`, overridable via `OPENDL_STATE_DIR` / `OPENDL_HOME`), never inside a source checkout.
+- **Path Confinement & Checksum Quarantine**: Filename sanitization (`sanitize_filename`) and symlink-aware path checks (`safe_output_path` / `is_inside_root`) block directory traversal and symlink escapes (including zip symlink entries during extraction). When a verified download fails its expected checksum, OpenDL moves the file to `<dest>.quarantine.<ts>.<hex>`, records quarantine metadata (`meta["quarantine"]`) and emits a `job.quarantined` event so operators can inspect the mismatched bytes instead of losing them.
 
 ---
 
 ## Testing
 
-All 182 tests run locally against an embedded Range-capable HTTP server and temporary SQLite databases (no external network required):
+All 225 tests run locally against an embedded Range-capable HTTP server and temporary SQLite databases (no external network required; on Windows without Developer Mode / symlink privilege, 1 symlink-escape test skips automatically):
 
 ```bash
 python -m unittest discover -s tests -t . -v
