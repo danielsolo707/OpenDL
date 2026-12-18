@@ -501,6 +501,18 @@ def _make_handler(
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self._send_bytes(body, "application/json", code=code, cache_control="no-store", extra_headers=extra_headers)
 
+        def _drain_small_body(self) -> None:
+            """Drain small unread POST bodies before early 401/403 responses to avoid Windows TCP RST."""
+            try:
+                n = int(self.headers.get("Content-Length", 0) or 0)
+            except ValueError:
+                return
+            if 0 < n <= 65536:
+                try:
+                    self.rfile.read(n)
+                except OSError:
+                    pass
+
         def _body(self) -> dict:
             try:
                 n = int(self.headers.get("Content-Length", 0) or 0)
@@ -636,9 +648,11 @@ def _make_handler(
 
             auth_kind = self._auth_method()
             if auth_kind is None:
+                self._drain_small_body()
                 self._send({"ok": False, "error": "unauthorized"}, 401)
                 return
             if auth_kind == "cookie" and not self._csrf_ok():
+                self._drain_small_body()
                 self._send({"ok": False, "error": "CSRF check failed"}, 403)
                 return
             try:
