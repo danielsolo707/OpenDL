@@ -551,6 +551,7 @@ class HttpEngine:
         method: str = "GET",
         post_data: Optional[bytes | str] = None,
         browser_headers: bool = False,
+        mirrors: Optional[list[str]] = None,
     ) -> str:
         dest = os.path.abspath(dest)
         os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
@@ -787,10 +788,73 @@ class HttpEngine:
             span_lock = threading.Lock()
             meta_save_lock = threading.Lock()
             conn_lock = threading.Lock()
+            mirror_lock = threading.Lock()
             active_conns: set = set()
             span_active = [False] * len(spans)
             last_meta_flush = [time.monotonic()]
             last_ramp_probe = [0.0]
+
+            # Parallel multi-mirror pool: validate optional mirrors (size + Range + ETag/checksum safety).
+            mirror_pool: list[dict] = [{
+                "url": transfer_url,
+                "etag": info.etag,
+                "last_modified": info.last_modified,
+                "active": 0,
+                "errors": 0,
+                "dead": False,
+            }]
+            if mirrors:
+                seen_m = {source_url, transfer_url}
+                for murl in mirrors:
+                    if not murl or murl in seen_m:
+                        continue
+                    seen_m.add(murl)
+                    if redirect_guard is not None and not redirect_guard(murl):
+                        continue
+                    try:
+                        mp = probe(
+                            murl, headers=base_headers, timeout=min(timeout, 15),
+                            redirect_guard=redirect_guard, auth=auth,
+                            proxy_mode=proxy_mode, proxy_url=proxy_url,
+                            retries=0,
+                        )
+                    except Exception:
+                        continue
+                    if mp.blocked_redirect or not mp.supports_ranges or mp.size != total:
+                        continue
+                    if (
+                        not checksum
+                        and _is_strong_etag(info.etag)
+                        and _is_strong_etag(mp.etag)
+                        and mp.etag != info.etag
+                    ):
+                        continue
+                    mirror_pool.append({
+                        "url": mp.final_url or murl,
+                        "etag": mp.etag,
+                        "last_modified": mp.last_modified,
+                        "active": 0,
+                        "errors": 0,
+                        "dead": False,
+                    })
+
+            def _pick_mirror() -> dict:
+                with mirror_lock:
+                    alive = [m for m in mirror_pool if not m["dead"]]
+                    cand_list = alive if alive else mirror_pool
+                    best = min(cand_list, key=lambda m: (m["errors"], m["active"]))
+                    best["active"] += 1
+                    return best
+
+            def _mark_mirror_done(entry: Optional[dict], *, failed: bool = False) -> None:
+                if entry is None:
+                    return
+                with mirror_lock:
+                    entry["active"] = max(0, entry["active"] - 1)
+                    if failed:
+                        entry["errors"] += 1
+                        if entry["errors"] >= 2 and sum(1 for m in mirror_pool if not m["dead"]) > 1:
+                            entry["dead"] = True
 
             def _snapshot_meta(flush_writer: Optional[AsyncFileWriter] = None, force: bool = False):
                 now = time.monotonic()
@@ -930,7 +994,7 @@ class HttpEngine:
                         progress(cur_total_done, total)
                 return resp_read
 
-            def _validate_206_response(resp, expected_start: int):
+            def _validate_206_response(resp, expected_start: int, *, expected_lm: Optional[str] = None):
                 if resp.status == 200:
                     raise DownloadError("server ignored Range request (HTTP 200)")
                 if resp.status in _PERMANENT_HTTP_ERRORS:
@@ -955,12 +1019,12 @@ class HttpEngine:
                 if total and rtotal is not None and rtotal != total:
                     raise DownloadError(f"remote size changed: {rtotal} != {total}")
                 r_lm = resp.headers.get("Last-Modified")
-                if info.last_modified and r_lm and r_lm != info.last_modified:
-                    raise DownloadError(f"remote Last-Modified changed: {r_lm!r} != {info.last_modified!r}")
+                ref_lm = expected_lm if expected_lm is not None else info.last_modified
+                if ref_lm and r_lm and r_lm != ref_lm:
+                    raise DownloadError(f"remote Last-Modified changed: {r_lm!r} != {ref_lm!r}")
                 return rs, re_end, rtotal
 
             def _download_span(idx: int, preopened=None) -> None:
-                strong_if_range = info.etag if _is_strong_etag(info.etag) else None
                 last_err = None
                 attempt = 0
                 triggered_ramp = False
@@ -976,35 +1040,52 @@ class HttpEngine:
                         return
                     conn = None
                     lease = None
+                    m_entry = None
+                    m_failed = False
                     try:
                         if preopened is not None:
                             conn, resp, active_url, lease = preopened
                             preopened = None
+                            m_entry = mirror_pool[0]
+                            with mirror_lock:
+                                m_entry["active"] += 1
                             with conn_lock:
                                 active_conns.add(conn)
                         else:
+                            m_entry = _pick_mirror()
+                            m_url = m_entry["url"]
+                            strong_if_range = m_entry["etag"] if _is_strong_etag(m_entry["etag"]) else None
                             lease = _acquire_primary_lease(
-                                connection_governor, transfer_url, job_id=job_id,
+                                connection_governor, m_url, job_id=job_id,
                                 stop_event=stop_event, pause_event=pause_event,
                                 release_on_pause=release_on_pause,
                             )
 
-                            def _make_hdrs(u: str, *, initial_url: Optional[str] = None, _start: int = cur_start) -> dict:
-                                h = _headers_for_url(u, base_headers, auth=auth, initial_url=initial_url or source_url)
+                            def _make_hdrs(
+                                u: str,
+                                *,
+                                initial_url: Optional[str] = None,
+                                _start: int = cur_start,
+                                _ir: Optional[str] = strong_if_range,
+                                _src: str = m_url,
+                            ) -> dict:
+                                h = _headers_for_url(u, base_headers, auth=auth, initial_url=initial_url or _src)
                                 h["Range"] = f"bytes={_start}-"
-                                if strong_if_range:
-                                    h["If-Range"] = strong_if_range
+                                if _ir:
+                                    h["If-Range"] = _ir
                                 return h
 
                             conn, resp, active_url = _request_with_redirects(
-                                transfer_url, _make_hdrs, timeout,
+                                m_url, _make_hdrs, timeout,
                                 redirect_guard=redirect_guard, auth=auth,
                                 proxy_mode=proxy_mode, proxy_url=proxy_url,
                                 stop_event=stop_event, pause_event=pause_event,
                                 release_on_pause=release_on_pause,
                                 active_conns=active_conns, conn_lock=conn_lock,
                             )
-                        _rs, re_end, _rtotal = _validate_206_response(resp, cur_start)
+                        _rs, re_end, _rtotal = _validate_206_response(
+                            resp, cur_start, expected_lm=(m_entry["last_modified"] if m_entry else info.last_modified)
+                        )
                         if not triggered_ramp:
                             triggered_ramp = True
                             _maybe_spawn_speculative()
@@ -1024,6 +1105,7 @@ class HttpEngine:
                     except (_Canceled, DownloadPaused, _PermanentHttpError):
                         raise
                     except Exception as e:  # noqa
+                        m_failed = True
                         if _is_permanent_os_error(e):
                             raise _PermanentHttpError(str(e)) from e
                         _abort_if_needed(stop_event, pause_event, release_on_pause)
@@ -1041,32 +1123,44 @@ class HttpEngine:
                     finally:
                         _close_conn_now(conn, active_conns, conn_lock)
                         _release_lease(lease)
+                        _mark_mirror_done(m_entry, failed=m_failed)
                 raise DownloadError(f"span {idx} failed after {retries} retries: {last_err}")
 
             def _run_speculative_child(parent_idx: int, cand_start: int) -> None:
-                strong_if_range = info.etag if _is_strong_etag(info.etag) else None
                 conn = None
                 lease = None
+                m_entry = None
+                m_failed = False
                 committed_idx: Optional[int] = None
                 try:
                     _abort_if_needed(stop_event, pause_event, release_on_pause)
                     if fail_ev.is_set():
                         return
+                    m_entry = _pick_mirror()
+                    m_url = m_entry["url"]
+                    strong_if_range = m_entry["etag"] if _is_strong_etag(m_entry["etag"]) else None
                     if connection_governor is not None:
-                        lease = _try_acquire_secondary_lease(connection_governor, transfer_url, job_id=job_id)
+                        lease = _try_acquire_secondary_lease(connection_governor, m_url, job_id=job_id)
                         if lease is None:
                             # Per-host or global connection cap is currently full; do NOT halt ramp-up permanently.
                             return
 
-                    def _make_hdrs(u: str, *, initial_url: Optional[str] = None, _start: int = cand_start) -> dict:
-                        h = _headers_for_url(u, base_headers, auth=auth, initial_url=initial_url or source_url)
+                    def _make_hdrs(
+                        u: str,
+                        *,
+                        initial_url: Optional[str] = None,
+                        _start: int = cand_start,
+                        _ir: Optional[str] = strong_if_range,
+                        _src: str = m_url,
+                    ) -> dict:
+                        h = _headers_for_url(u, base_headers, auth=auth, initial_url=initial_url or _src)
                         h["Range"] = f"bytes={_start}-"
-                        if strong_if_range:
-                            h["If-Range"] = strong_if_range
+                        if _ir:
+                            h["If-Range"] = _ir
                         return h
 
                     conn, resp, active_url = _request_with_redirects(
-                        transfer_url, _make_hdrs, timeout,
+                        m_url, _make_hdrs, timeout,
                         redirect_guard=redirect_guard, auth=auth,
                         proxy_mode=proxy_mode, proxy_url=proxy_url,
                         stop_event=stop_event, pause_event=pause_event,
@@ -1074,11 +1168,15 @@ class HttpEngine:
                         active_conns=active_conns, conn_lock=conn_lock,
                     )
                     if resp.status in _RAMP_HALT_HTTP_ERRORS or resp.status == 200:
+                        m_failed = True
                         # Server throttled/refused extra concurrent connection: drop child silently, keep parent running!
-                        with span_lock:
-                            ramp_state["halted"] = True
+                        if len(mirror_pool) == 1:
+                            with span_lock:
+                                ramp_state["halted"] = True
                         return
-                    _rs, re_end, _rtotal = _validate_206_response(resp, cand_start)
+                    _rs, re_end, _rtotal = _validate_206_response(
+                        resp, cand_start, expected_lm=m_entry["last_modified"]
+                    )
 
                     # Commit parent compaction ONLY now that child got HTTP 206 OK!
                     with span_lock:
@@ -1102,6 +1200,8 @@ class HttpEngine:
                     conn = None
                     _release_lease(lease)
                     lease = None
+                    _mark_mirror_done(m_entry, failed=False)
+                    m_entry = None
 
                     with span_lock:
                         s, done, e = spans[committed_idx]
@@ -1145,6 +1245,7 @@ class HttpEngine:
                 finally:
                     _close_conn_now(conn, active_conns, conn_lock)
                     _release_lease(lease)
+                    _mark_mirror_done(m_entry, failed=m_failed)
                     with span_lock:
                         if committed_idx is None:
                             ramp_state["creating"] = False

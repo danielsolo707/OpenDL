@@ -17,7 +17,7 @@ from .core.metrics import render_job_metrics
 from .core.net import format_bytes, format_eta, parse_bytes, redact_url
 
 OUTPUT_SCHEMA_VERSION = 1
-BACKENDS = ["auto", "http", "native", "aria2", "ytdlp", "yt-dlp", "qbittorrent", "qb"]
+BACKENDS = ["auto", "http", "native", "hls", "aria2", "ytdlp", "yt-dlp", "qbittorrent", "qb"]
 
 
 def _explicit_dir(args) -> Optional[str]:
@@ -400,6 +400,14 @@ def build_parser() -> argparse.ArgumentParser:
     modep = sub.add_parser("mode", help="set traffic usage profile (high, medium, low, snail)")
     modep.add_argument("profile", choices=["high", "medium", "low", "snail"])
     add_mgr_overrides(modep)
+    nhp = sub.add_parser("native-host", help="run browser extension Native Messaging stdio host or print manifest")
+    nhp.add_argument("--manifest", choices=["chrome", "chromium", "edge", "firefox"], default=None,
+                     help="print native messaging host manifest JSON instead of running stdio loop")
+    nhp.add_argument("--extension-id", action="append", default=[],
+                     help="allowed browser extension ID (repeatable, required with --manifest)")
+    nhp.add_argument("--daemon-url", default=None, help="explicit loopback daemon URL (default: auto-discover)")
+    nhp.add_argument("--token", default=None, help="explicit daemon bearer token (default: auto-discover)")
+    add_mgr_overrides(nhp)
     tokp = sub.add_parser("token", help="show active daemon token file or generate a new token")
     tokp.add_argument("--new", action="store_true", help="always print a newly generated token")
     add_mgr_overrides(tokp)
@@ -502,6 +510,21 @@ def main(argv: Optional[list] = None) -> int:
                 return 0
         print(secrets.token_hex(18))
         return 0
+
+    if cmd == "native-host":
+        from .web.native_host import generate_native_messaging_manifest, serve_native_host
+        if args.manifest:
+            try:
+                _json(generate_native_messaging_manifest(args.manifest, extension_ids=args.extension_id))
+                return 0
+            except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+        return serve_native_host(
+            db_path=_resolved_db_path(args),
+            daemon_url=args.daemon_url,
+            token=args.token,
+        )
 
     if cmd == "service":
         from .extras.integrations import write_service

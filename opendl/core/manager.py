@@ -1143,7 +1143,10 @@ class DownloadManager:
         if pol is not None:
             backend = validate_policy_backend(pol, backend)
         if backend == "auto":
-            if job.protocol in CORE_PROTOCOLS:
+            from ..engine.hls import is_hls_url
+            if job.protocol in CORE_PROTOCOLS and is_hls_url(job.url) and (pol is None or "hls" in (pol.get("allowed_backends") or [])):
+                backend = "hls"
+            elif job.protocol in CORE_PROTOCOLS:
                 backend = "http"
             elif aria2c_available() and (pol is None or "aria2" in (pol.get("allowed_backends") or [])):
                 backend = "aria2"
@@ -1154,6 +1157,9 @@ class DownloadManager:
         if backend in ("http", "native"):
             from ..engine.http import HttpEngine
             return HttpEngine()
+        if backend == "hls":
+            from ..engine.hls import HlsEngine
+            return HlsEngine()
         if backend == "aria2":
             from ..engine.aria2 import Aria2Engine
             return Aria2Engine()
@@ -1517,8 +1523,19 @@ class DownloadManager:
             if late_skipped_path is not None:
                 out_path = late_skipped_path
             elif mirrors and engine.name == "http":
-                from ..extras import download_with_mirrors
-                out_path = download_with_mirrors(engine, [job.url, *mirrors], job.dest, **{**kw, **{k: v for k, v in extra_kw.items() if v is not None}})
+                try:
+                    out_path = self._call_engine_download(
+                        engine, job.url, job.dest, kw, {**extra_kw, "mirrors": list(mirrors)}
+                    )
+                except (DownloadPaused, ChecksumMismatchError):
+                    raise
+                except Exception:
+                    if stop.is_set() or pause.is_set():
+                        raise
+                    # Primary unreachable/failed: fall back to sequential mirror failover (dropping stale probe_info).
+                    from ..extras import download_with_mirrors
+                    fb_extra = {k: v for k, v in extra_kw.items() if v is not None and k != "probe_info"}
+                    out_path = download_with_mirrors(engine, list(mirrors), job.dest, **{**kw, **fb_extra})
             else:
                 out_path = self._call_engine_download(engine, job.url, job.dest, kw, extra_kw)
 
