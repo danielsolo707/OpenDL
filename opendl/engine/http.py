@@ -14,7 +14,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any, Optional
 from urllib.parse import urljoin
 
-from ..core.errors import ChecksumMismatchError, DownloadError, DownloadPaused, file_checksum
+from ..core.errors import ChecksumMismatchError, DownloadError, DownloadPaused, file_checksum, validate_checksum_type
 from ..core.fsutil import AsyncFileWriter, check_disk_space_and_writable, quarantine_file, replace_with_retry
 from ..core.net import (
     DEFAULT_USER_AGENT,
@@ -552,6 +552,8 @@ class HttpEngine:
         browser_headers: bool = False,
         mirrors: Optional[list[str]] = None,
     ) -> str:
+        if checksum:
+            validate_checksum_type(checksum_type)
         dest = os.path.abspath(dest)
         os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
         source_url = url
