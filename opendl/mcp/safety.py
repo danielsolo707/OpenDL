@@ -38,7 +38,10 @@ _BLOCKED_IPS = [
 ]
 
 
-def ip_is_blocked(ip_str: str) -> bool:
+FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+
+
+def ip_is_blocked(ip_str: str, *, allow_fake_ip: bool = False) -> bool:
     clean = (ip_str or "").split("%", 1)[0]
     try:
         ip = ipaddress.ip_address(clean)
@@ -49,13 +52,15 @@ def ip_is_blocked(ip_str: str) -> bool:
         ip = ip.ipv4_mapped
     if any(ip == b for b in _BLOCKED_IPS):
         return True
+    if allow_fake_ip and isinstance(ip, ipaddress.IPv4Address) and ip in FAKE_IP_NETWORK:
+        return False
     return (
         ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
         or ip.is_reserved or ip.is_unspecified or ip.is_global is False
     )
 
 
-def host_is_blocked(host: str) -> bool:
+def host_is_blocked(host: str, *, allow_fake_ip: bool = False) -> bool:
     if not host:
         return True
     h = host.strip().lower().rstrip(".")
@@ -66,7 +71,7 @@ def host_is_blocked(host: str) -> bool:
         h = h[1:-1]
     # literal IP?
     try:
-        if ip_is_blocked(h):
+        if ip_is_blocked(h, allow_fake_ip=allow_fake_ip):
             return True
     except Exception:
         return True
@@ -77,7 +82,7 @@ def host_is_blocked(host: str) -> bool:
         return True  # cannot resolve -> block
     for info in infos:
         sockaddr = info[4]
-        if sockaddr and ip_is_blocked(str(sockaddr[0])):
+        if sockaddr and ip_is_blocked(str(sockaddr[0]), allow_fake_ip=allow_fake_ip):
             return True
     return False
 
@@ -89,6 +94,7 @@ def validate_url(
     allow_private: bool = False,
     allow_torrent: bool = False,
     allow_embedded_credentials: bool = False,
+    allow_fake_ip: bool = False,
 ) -> str:
     if not url or not isinstance(url, str):
         raise UnsafeUrl("empty url")
@@ -110,7 +116,7 @@ def validate_url(
         raise UnsafeUrl("no host in url")
     if not allow_embedded_credentials and (p.username or p.password):
         raise UnsafeUrl("embedded credentials in url not allowed")
-    if not allow_private and host_is_blocked(host):
+    if not allow_private and host_is_blocked(host, allow_fake_ip=allow_fake_ip):
         raise UnsafeUrl(f"blocked host (SSRF protection): {host}")
     return url
 

@@ -126,6 +126,10 @@ class QBittorrentAdapter:
             else:
                 raise
 
+    def set_download_limit(self, hashes: str, limit_bytes_per_sec: int) -> None:
+        self._req("/api/v2/torrents/setDownloadLimit",
+                  {"hashes": hashes, "limit": int(limit_bytes_per_sec)})
+
     def delete(self, hashes: str, delete_files: bool = False) -> None:
         self._req("/api/v2/torrents/delete", {"hashes": hashes, "deleteFiles": "true" if delete_files else "false"})
 
@@ -220,7 +224,18 @@ class QBittorrentEngine:
                 break
             time.sleep(0.2)
         if not h:
-            raise DownloadError("qBittorrent did not register the torrent")
+            raise DownloadError(
+                "qBittorrent did not register the torrent within 20s; when added by URL, "
+                "qBittorrent itself must fetch the .torrent file, so check its network/proxy "
+                "settings or add a magnet link / local .torrent file instead"
+            )
+        if speed_limit:
+            # Per-job limits (incl. Snail Mode) must reach qBittorrent; without this
+            # the backend silently downloads at full speed.
+            try:
+                qb.set_download_limit(h, int(speed_limit))
+            except Exception as e:  # noqa
+                raise DownloadError(f"qBittorrent rejected the download speed limit: {e}")
         while True:
             if stop_event is not None and stop_event.is_set():
                 try:

@@ -40,6 +40,7 @@ def build_mcp_origin_policy(
     *,
     allowed_roots: list[str],
     allow_private: bool = False,
+    allow_fake_ip: bool = False,
     allow_torrent: bool = False,
     allow_external_backends: bool = False,
     max_connections: int = DEFAULT_MCP_MAX_CONNECTIONS,
@@ -59,6 +60,7 @@ def build_mcp_origin_policy(
         "allowed_backends": backends,
         "allowed_schemes": schemes,
         "allow_private": bool(allow_private),
+        "allow_fake_ip": bool(allow_fake_ip),
         "allow_torrent": eff_torrent,
         "allow_embedded_credentials": False,
         "allow_hooks": False,
@@ -87,6 +89,7 @@ def effective_origin_policy(obj) -> Optional[dict]:
         return build_mcp_origin_policy(
             allowed_roots=roots,
             allow_private=bool(meta.get("mcp_allow_private", False)),
+            allow_fake_ip=bool(meta.get("mcp_allow_fake_ip", False)),
             allow_torrent=False,
             allow_external_backends=False,
         )
@@ -106,6 +109,7 @@ def validate_policy_url(policy: dict, url: str) -> str:
             allow_private=allow_private,
             allow_torrent=allow_torrent,
             allow_embedded_credentials=allow_creds,
+            allow_fake_ip=bool(policy.get("allow_fake_ip", False)),
         )
     except UnsafeUrl as exc:
         raise DownloadError(f"blocked by origin policy: {exc}") from exc

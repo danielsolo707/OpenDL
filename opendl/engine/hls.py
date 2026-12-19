@@ -210,6 +210,8 @@ class HlsEngine:
         if checksum:
             validate_checksum_type(checksum_type)
         dest = os.path.abspath(dest)
+        if os.path.splitext(dest)[1].lower() in (".m3u8", ".m3u"):
+            dest = os.path.splitext(dest)[0] + ".ts"
         os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
         ok_sp, sp_err = check_disk_space_and_writable(os.path.dirname(dest) or ".", required_bytes=0)
         if not ok_sp:

@@ -418,6 +418,13 @@ def build_parser() -> argparse.ArgumentParser:
     tui.add_argument("--host", default=None, help="connect TUI to a running `opendl web`/`opendl server` daemon")
     tui.add_argument("--token", default=None)
     add_mgr_overrides(tui)
+    doc = sub.add_parser("doctor", help="diagnose first-run setup, backends, state, and permissions")
+    doc.add_argument("--json", action="store_true")
+    add_mgr_overrides(doc)
+    upd = sub.add_parser("update", help="check for a newer OpenDL release (never auto-installs)")
+    upd.add_argument("--json", action="store_true")
+    tel = sub.add_parser("telemetry", help="show opt-in telemetry status")
+    tel.add_argument("--json", action="store_true")
     sub.add_parser("version")
     return p
 
@@ -500,6 +507,53 @@ def main(argv: Optional[list] = None) -> int:
         return mcp_main(forwarded)
 
     # Utility commands that do NOT need to touch/create opendl.db.
+    if cmd == "doctor":
+        from .core.doctor import format_doctor, run_doctor
+        from .core.telemetry import record_event
+        report = run_doctor(download_dir=_explicit_dir(args))
+        record_event("doctor_run")
+        if args.json:
+            _json(report)
+        else:
+            print(format_doctor(report))
+        return 1 if report["summary"]["fail"] else 0
+
+    if cmd == "update":
+        from .core.telemetry import record_event
+        from .core.updates import check_for_update
+        result = check_for_update()
+        record_event("update_checked")
+        if args.json:
+            _json(result)
+        elif result["error"]:
+            print(f"Could not check for updates: {result['error']}")
+        elif result["update_available"]:
+            print(f"OpenDL {result['latest']} is available (current {result['current']}).")
+            if result["release_url"]:
+                print(result["release_url"])
+            print("OpenDL does not auto-install updates; upgrade explicitly after verifying release checksums.")
+        elif result.get("message"):
+            print(result["message"])
+        else:
+            print(f"OpenDL {result['current']} is up to date.")
+        return 0
+
+    if cmd == "telemetry":
+        from .core.telemetry import telemetry_enabled
+        enabled = telemetry_enabled()
+        result = {
+            "enabled": enabled,
+            "mode": "local-only" if enabled else "off",
+            "network_upload": False,
+            "enable_with": "OPENDL_TELEMETRY=1",
+        }
+        if args.json:
+            _json(result)
+        else:
+            print("Telemetry: " + ("enabled (local-only, no upload)" if enabled else "off (default)"))
+            print("Enable explicitly with OPENDL_TELEMETRY=1. URLs, filenames, tokens, and credentials are never recorded.")
+        return 0
+
     if cmd == "token":
         tok_path = os.path.join(_token_lookup_dir(args), "opendl.token")
         if not getattr(args, "new", False) and os.path.exists(tok_path):
@@ -956,8 +1010,8 @@ def main(argv: Optional[list] = None) -> int:
             if getattr(args, "speed", None) is not None:
                 mgr.update_config(snail_speed_limit=parse_bytes(args.speed))
             st = args.state
-            enabled = None if st == "toggle" else (st == "on")
-            _json(mgr.toggle_snail_mode(enabled))
+            snail_enabled: Optional[bool] = None if st == "toggle" else (st == "on")
+            _json(mgr.toggle_snail_mode(snail_enabled))
             return 0
 
         if cmd == "mode":

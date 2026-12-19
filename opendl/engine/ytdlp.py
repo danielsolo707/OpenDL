@@ -147,6 +147,7 @@ class YtDlpEngine:
                 rt = threading.Thread(target=_reader, daemon=True)
                 rt.start()
                 paused = False
+                recent_lines: list[str] = []
                 try:
                     while True:
                         if stop_event is not None and stop_event.is_set():
@@ -164,6 +165,8 @@ class YtDlpEngine:
                             continue
                         if item is eof_marker:
                             break
+                        recent_lines.append(str(item).strip())
+                        recent_lines = recent_lines[-5:]
                         parsed = _parse_progress(item)
                         if parsed and progress:
                             progress(parsed[0], parsed[1])
@@ -187,7 +190,8 @@ class YtDlpEngine:
                 if paused:
                     continue
                 if rc != 0:
-                    raise DownloadError(f"yt-dlp exited {rc}")
+                    detail = " | ".join(line for line in recent_lines if line)[-500:]
+                    raise DownloadError(f"yt-dlp exited {rc}" + (f": {detail}" if detail else ""))
                 break
         finally:
             remove_file_quiet(conf_path)
