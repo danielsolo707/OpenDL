@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed the mypy type error in the daemon pairing state (`opendl/web/daemon.py`) that turned CI red on every platform before tests could run; the pairing state is now a typed record and the daemon module is back to zero mypy errors.
+- `opendl doctor` now reports the real console-script location for the running interpreter (e.g. `<venv>/bin/opendl`) when `opendl` is installed but its directory is not on `PATH`, instead of always suggesting `~/.local/bin`.
+- MCP tests no longer depend on the test runner's free disk space (the 256 MiB headroom is disabled in test servers and covered by a dedicated mocked policy test), so the suite passes on small tmpfs/CI volumes.
+- README/quickstart/FAQ/MCP docs now say plainly that `opendl-cli` is not on PyPI and no GitHub Release exists yet, with source install as the working path and PyPI/portable builds marked as coming soon.
 - Renamed the PyPI distribution to **`opendl-cli`** (the `opendl` name on PyPI belongs to an unrelated project); the console commands remain `opendl` and `opendl-mcp`.
 - Separated download folders from state: `-o` / `--download-dir` now only selects where files are saved, while the SQLite DB, daemon token, and encryption key always live in the per-user state directory unless `--db` is given explicitly.
 - `opendl web` now opens the dashboard in the default browser and signs in automatically via a single-use, 2-minute `#pair=` fragment (use `--no-open` or `OPENDL_NO_BROWSER=1` to disable). The dashboard also opens the sign-in dialog automatically on `401`.

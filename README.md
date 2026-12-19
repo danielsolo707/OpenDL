@@ -6,7 +6,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![MCP: 28 Tools](https://img.shields.io/badge/MCP-28%20Tools%20%C2%B7%208%20Resources-38e8df.svg)](#4-mcp-server-ai-agents)
-[![Tests: 276](https://img.shields.io/badge/tests-276%20unit%20%26%20regression-34d399.svg)](#testing)
+[![Tests: 278](https://img.shields.io/badge/tests-278%20unit%20%26%20regression-34d399.svg)](#testing)
 [![CI](https://github.com/danielsolo707/OpenDL/actions/workflows/ci.yml/badge.svg)](https://github.com/danielsolo707/OpenDL/actions/workflows/ci.yml)
 
 > **Alpha Notice (`v0.1.0`):** OpenDL is an early public alpha. Its zero-dependency core engine, SQLite persistence, CLI, Web Dashboard, TUI, and MCP server are tested locally against embedded servers, while optional external backends (`aria2c`, `yt-dlp`, `qBittorrent`) and live multi-environment edge cases are still being hardened. See [CHANGELOG.md](CHANGELOG.md) for current scope and known caveats.
@@ -65,44 +65,41 @@
 
 OpenDL's core engine, CLI, and Web Daemon require **only Python 3.10+** (zero third-party dependencies).
 
-> **PyPI package name:** OpenDL is distributed as **`opendl-cli`** (the `opendl` name on PyPI belongs to an unrelated project). The installed commands remain **`opendl`** and **`opendl-mcp`**. Quote extras so your shell does not expand brackets: `pip install "opendl-cli[tui,mcp]"`.
+> **Status:** OpenDL is an early alpha and is **not published to PyPI yet**, and there is **no GitHub Release yet**. Install from source today (below); the PyPI package and portable release builds are coming with the first tagged release. When published, the distribution name will be **`opendl-cli`** (the `opendl` name on PyPI belongs to an unrelated project) and the installed commands will remain **`opendl`** and **`opendl-mcp`**.
 
-### Easiest install (PyPI or portable build)
-
-```bash
-# Recommended: full feature set in an isolated environment
-pipx install "opendl-cli[all]"
-# or: python -m pip install --user "opendl-cli[all]"
-opendl doctor
-```
-
-- **From this checkout:** `bash scripts/install.sh` (macOS/Linux) or `powershell -ExecutionPolicy Bypass -File scripts\install.ps1` (Windows) install `opendl-cli` for the current user from PyPI (once published); to run the checkout itself use `pip install -e ".[all]"`.
-- **Without Python:** release CI builds portable one-file executables + `OpenDL-Web.bat` / `opendl-web.sh` launchers for Windows, Linux, and macOS (`scripts/build_binaries.py`). Download the zip for your OS from GitHub Releases, unzip it, double-click the launcher (or run `./opendl-web.sh`), and verify files against the release `SHA256SUMS`.
-- **Browser extension:** release CI packages ready-to-load Chrome and Firefox zips (`scripts/build_extension.py`); see [extension/README.md](extension/README.md). The extension talks directly to `http://127.0.0.1:1700` over loopback HTTP and does not need native-messaging registration.
-
-### From a source checkout
+### Install from source (the way that works today)
 
 ```bash
 git clone https://github.com/danielsolo707/OpenDL.git
 cd OpenDL
 
-# Core CLI + Web Dashboard + basic TUI
-pip install -e .
-
 # Recommended full desktop setup (Rich interactive TUI + MCP server + yt-dlp)
 pip install -e ".[all]"
 opendl doctor
+
+# Or core only: CLI + Web Dashboard + basic TUI, zero third-party dependencies
+# pip install -e .
 ```
 
-| Extra | Purpose |
+| Extra (from a checkout) | Purpose |
 | :--- | :--- |
-| `pip install "opendl-cli[tui]"` | Full-viewport Rich TUI Control Center (`rich>=13`) |
-| `pip install "opendl-cli[mcp]"` | MCP server for AI agents (`fastmcp>=2`) |
-| `pip install "opendl-cli[ytdlp]"` | Video/audio downloads via `yt-dlp` |
-| `pip install "opendl-cli[all]"` | TUI + MCP + `yt-dlp` + Windows `tzdata` |
-| `pip install "opendl-cli[dev]"` | All features + `pytest`, `mypy`, `ruff` |
+| `pip install -e ".[tui]"` | Full-viewport Rich TUI Control Center (`rich>=13`) |
+| `pip install -e ".[mcp]"` | MCP server for AI agents (`fastmcp>=2`) |
+| `pip install -e ".[ytdlp]"` | Video/audio downloads via `yt-dlp` |
+| `pip install -e ".[all]"` | TUI + MCP + `yt-dlp` + Windows `tzdata` |
+| `pip install -e ".[dev]"` | All features + `pytest`, `mypy`, `ruff` |
 
-From a checkout, use `pip install -e ".[tui]"`, `".[mcp]"`, `".[ytdlp]"`, `".[all]"`, or `".[dev]"` with the same extras.
+Quote extras so your shell does not expand brackets. A virtual environment (`python -m venv .venv`, then activate it) is recommended so the `opendl` command lands in an isolated environment.
+
+- **Browser extension:** build the ready-to-load Chrome/Firefox zips locally with `python scripts/build_extension.py`; see [extension/README.md](extension/README.md). The extension talks directly to `http://127.0.0.1:1700` over loopback HTTP and does not need native-messaging registration.
+
+### Coming soon (not available yet)
+
+These paths are prepared in the release pipeline but **do not work today** — there is nothing to download or install from them yet:
+
+- **PyPI:** `pipx install "opendl-cli[all]"` (or `python -m pip install --user "opendl-cli[all]"`) once `opendl-cli` is published. The `scripts/install.sh` / `scripts/install.ps1` helpers target that future PyPI install.
+- **Portable builds without Python:** one-file executables + `OpenDL-Web.bat` / `opendl-web.sh` launchers for Windows, Linux, and macOS (`scripts/build_binaries.py`), published as zips on GitHub Releases with `SHA256SUMS` to verify against.
+- **Extension zips** on GitHub Releases (until then, build them locally as above).
 
 Optional system binaries on `PATH`:
 - **`aria2c`** for BitTorrent (`.torrent` / `magnet:`), Metalink, and FTP.
@@ -112,7 +109,7 @@ Windows note: the `all` and `dev` extras include **`tzdata`** so named IANA time
 
 ### Releases & verification
 
-Tagged releases (`v*`) run `.github/workflows/release.yml`: tests + wheel/sdist build, clean-venv install check, PyInstaller portable binaries, Chrome/Firefox extension zips, PyPI Trusted Publishing for `opendl-cli`, and a GitHub Release with `SHA256SUMS` generated by `scripts/release_checksums.py`. Verify checksums before installing; see [SECURITY.md](SECURITY.md).
+No release has been tagged yet. When the first release is tagged (`v*`), `.github/workflows/release.yml` will run: tests + wheel/sdist build, clean-venv install check, PyInstaller portable binaries, Chrome/Firefox extension zips, PyPI Trusted Publishing for `opendl-cli`, and a GitHub Release with `SHA256SUMS` generated by `scripts/release_checksums.py`. Verify checksums before installing; see [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -265,7 +262,7 @@ Tests run locally against embedded Range-capable HTTP servers and temporary SQLi
   python -m unittest discover -s tests -t .
   ```
 
-- **Full test suite & static checks (requires dev extras)**: Install `pip install -e ".[dev]"` to exercise all 276 tests (including Rich TUI, MCP, and `yt-dlp` unit suites; on Windows without symlink privilege, 1 symlink-escape test skips automatically) plus lint and typecheck gates:
+- **Full test suite & static checks (requires dev extras)**: Install `pip install -e ".[dev]"` to exercise all 278 tests (including Rich TUI, MCP, and `yt-dlp` unit suites; on Windows without symlink privilege, 1 symlink-escape test skips automatically) plus lint and typecheck gates:
 
   ```bash
   python -m unittest discover -s tests -t . -v

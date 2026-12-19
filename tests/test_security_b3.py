@@ -37,7 +37,7 @@ class TestB3McpBoundary(unittest.TestCase):
     def test_default_mcp_mode_blocks_external_backends_until_explicit_opt_in(self):
         mgr = DownloadManager(download_dir=self.dl, db_path=self.db_path, auto_categorize=False)
         self.addCleanup(mgr.store.close)
-        mcp = build_mcp(mgr, allowed_roots=[self.dl], allow_private=True)
+        mcp = build_mcp(mgr, allowed_roots=[self.dl], allow_private=True, min_free_disk_bytes=0)
 
         async def run_default():
             from fastmcp import Client
@@ -57,7 +57,7 @@ class TestB3McpBoundary(unittest.TestCase):
         self.assertFalse(r5["ok"], r5)
 
         # Explicit opt-in allows external backends.
-        mcp_ext = build_mcp(mgr, allowed_roots=[self.dl], allow_private=True, allow_external_backends=True)
+        mcp_ext = build_mcp(mgr, allowed_roots=[self.dl], allow_private=True, allow_external_backends=True, min_free_disk_bytes=0)
 
         async def run_optin():
             from fastmcp import Client
@@ -84,7 +84,7 @@ class TestB3McpBoundary(unittest.TestCase):
         mgr.store.upsert_job(human_job)
         mgr.add_queue(Queue(name="hookq", concurrency=2, default_dir=self.tmp, on_success="echo SECRET_HOOK_CMD", on_stop="echo SECRET_STOP"))
 
-        mcp = build_mcp(mgr, allowed_roots=[self.dl], allow_private=True)
+        mcp = build_mcp(mgr, allowed_roots=[self.dl], allow_private=True, min_free_disk_bytes=0)
 
         async def run():
             from fastmcp import Client
@@ -134,6 +134,7 @@ class TestB3McpBoundary(unittest.TestCase):
             max_retries=2,
             max_bytes_per_job=50_000,
             max_total_bytes=100_000,
+            min_free_disk_bytes=0,
         )
 
         async def run():
@@ -161,6 +162,7 @@ class TestB3McpBoundary(unittest.TestCase):
             max_connections=4,
             max_retries=2,
             max_bytes_per_job=10_000,
+            min_free_disk_bytes=0,
         )
 
         async def create_in_mcp():

@@ -1,13 +1,15 @@
 # Using OpenDL with AI agents (MCP)
 
-Install the MCP extra and start the server:
+Install the MCP extra from a source checkout (OpenDL is not on PyPI yet) and start the server:
 
 ```bash
-python -m pip install "opendl-cli[mcp]"
+git clone https://github.com/danielsolo707/OpenDL.git
+cd OpenDL
+python -m pip install -e ".[mcp]"
 opendl-mcp --help
 ```
 
-If you use `pipx`: `pipx install "opendl-cli[mcp]"`.
+Once `opendl-cli` is published to PyPI, `pipx install "opendl-cli[mcp]"` will work instead.
 
 Example agent task: "Find the official Hugging Face download URLs for these three models, queue them in OpenDL, and report progress until all finish or fail."
 

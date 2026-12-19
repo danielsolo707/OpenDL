@@ -34,16 +34,36 @@ def _cli_path_check() -> Check:
     path = shutil.which("opendl")
     if path:
         return Check("cli_path", "ok", f"found at {path}")
-    if os.name == "nt":
+    # The console script for *this* interpreter lives in its scripts dir:
+    # <venv>/bin (or <venv>\Scripts on Windows) inside a virtualenv, the
+    # user site scripts dir for `pip install --user`, etc. Report that real
+    # location instead of guessing ~/.local/bin, which is wrong in a venv.
+    in_venv = sys.prefix != sys.base_prefix
+    if in_venv:
+        scripts_dir = sysconfig.get_path("scripts") or ""
+    elif os.name == "nt":
         scripts_dir = sysconfig.get_path("scripts", "nt_user") or sysconfig.get_path("scripts") or ""
-        hint = (
-            f"Add {scripts_dir} to your User PATH (or run `python -m opendl web`)."
-            if scripts_dir
-            else "Add Python's Scripts folder to your User PATH (or run `python -m opendl web`)."
-        )
     else:
-        scripts_dir = os.path.join(os.path.expanduser("~"), ".local", "bin")
-        hint = f"Add {scripts_dir} to your PATH (or run `python3 -m opendl web`)."
+        scripts_dir = sysconfig.get_path("scripts", "posix_user") or sysconfig.get_path("scripts") or ""
+    exe_name = "opendl.exe" if os.name == "nt" else "opendl"
+    exe_path = os.path.join(scripts_dir, exe_name) if scripts_dir else ""
+    python_cmd = "python" if os.name == "nt" else "python3"
+    if exe_path and os.path.isfile(exe_path):
+        detail = f"installed at {exe_path} but {scripts_dir} is not on PATH"
+        if in_venv:
+            hint = (
+                f"Activate the virtualenv at {sys.prefix}, add {scripts_dir} to your PATH, "
+                f"or run `{python_cmd} -m opendl web`."
+            )
+        else:
+            hint = f"Add {scripts_dir} to your PATH (or run `{python_cmd} -m opendl web`)."
+        return Check("cli_path", "warn", detail, hint)
+    if scripts_dir:
+        hint = f"Add {scripts_dir} to your PATH (or run `{python_cmd} -m opendl web`)."
+    elif os.name == "nt":
+        hint = "Add Python's Scripts folder to your User PATH (or run `python -m opendl web`)."
+    else:
+        hint = f"Add your Python scripts folder to your PATH (or run `{python_cmd} -m opendl web`)."
     return Check("cli_path", "warn", "`opendl` command is not on PATH", hint)
 
 

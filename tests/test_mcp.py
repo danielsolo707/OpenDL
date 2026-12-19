@@ -84,6 +84,10 @@ class TestMCP(unittest.TestCase):
         self.addCleanup(self.mgr.stop); self.addCleanup(self.mgr.store.close)
 
     def _mcp(self, **kw):
+        # Tests must not depend on the runner's free disk space: the default
+        # 256 MiB MCP headroom fails on small tmpfs/CI volumes. Headroom
+        # enforcement itself is covered by TestDiskHeadroomPolicy below.
+        kw.setdefault("min_free_disk_bytes", 0)
         return build_mcp(self.mgr, allowed_roots=[self.dl], **kw)
 
     def url(self, name):
@@ -251,6 +255,31 @@ class TestMCP(unittest.TestCase):
         self.assertNotIn("_lock", cfg_text)
 
 
+class TestDiskHeadroomPolicy(unittest.TestCase):
+    """Free-disk headroom is enforced from the policy value, with the actual
+    filesystem reading mocked so the result never depends on the runner."""
+
+    def test_headroom_enforced_and_zero_disables_it(self):
+        from collections import namedtuple
+        from unittest import mock
+
+        from opendl.core.errors import DownloadError
+        from opendl.core.policy import check_policy_disk_budget
+
+        usage = namedtuple("usage", "total used free")(total=512, used=300, free=212)
+        target = os.path.join(tempfile.gettempdir(), "opendl-headroom-target.bin")
+        with mock.patch("opendl.core.policy.shutil.disk_usage", return_value=usage):
+            # 212 bytes free < 256 required headroom -> rejected.
+            with self.assertRaises(DownloadError):
+                check_policy_disk_budget({"min_free_disk_bytes": 256}, target)
+            # Projected download that would eat into the headroom -> rejected.
+            with self.assertRaises(DownloadError):
+                check_policy_disk_budget({"min_free_disk_bytes": 200}, target, projected_bytes=50)
+            # Headroom satisfied, and 0 (what the MCP tests use) disables it.
+            check_policy_disk_budget({"min_free_disk_bytes": 200}, target, projected_bytes=10)
+            check_policy_disk_budget({"min_free_disk_bytes": 0}, target, projected_bytes=10_000)
+
+
 @unittest.skipUnless(mcp_available(), "fastmcp not installed")
 class TestTokenVerifier(unittest.TestCase):
     def test_static_token_verifier(self):
@@ -324,7 +353,7 @@ class TestTokenVerifier(unittest.TestCase):
 
         async def run():
             from fastmcp import Client
-            async with Client(build_mcp(mgr, allowed_roots=[dl], allow_private=True)) as c:
+            async with Client(build_mcp(mgr, allowed_roots=[dl], allow_private=True, min_free_disk_bytes=0)) as c:
                 res = await c.call_tool("opendl_purge_completed", {"remove_files": True})
                 return res.data
 

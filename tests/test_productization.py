@@ -131,6 +131,30 @@ class ProductizationTests(unittest.TestCase):
         self.assertIn("optional/info", text)
         self.assertEqual(report["summary"]["fail"], 0)
 
+    def test_doctor_cli_path_reports_venv_scripts_dir(self):
+        # Inside a venv whose bin/ is not on PATH, doctor must point at the
+        # venv's real scripts dir, not guess ~/.local/bin.
+        from opendl.core import doctor as doctor_mod
+
+        venv = os.path.join(tempfile.gettempdir(), "opendl-fake-venv")
+        scripts_dir = os.path.join(venv, "Scripts" if os.name == "nt" else "bin")
+        exe_name = "opendl.exe" if os.name == "nt" else "opendl"
+        with mock.patch.object(doctor_mod.shutil, "which", return_value=None), mock.patch.object(
+            doctor_mod.sys, "prefix", venv
+        ), mock.patch.object(
+            doctor_mod.sys, "base_prefix", os.path.join(tempfile.gettempdir(), "opendl-fake-base")
+        ), mock.patch.object(
+            doctor_mod.sysconfig, "get_path", return_value=scripts_dir
+        ), mock.patch.object(
+            doctor_mod.os.path, "isfile", return_value=True
+        ):
+            check = doctor_mod._cli_path_check()
+        self.assertEqual(check.status, "warn")
+        self.assertIn(os.path.join(scripts_dir, exe_name), check.detail)
+        self.assertIn(scripts_dir, check.action)
+        self.assertIn(venv, check.action)
+        self.assertNotIn(os.path.join("~", ".local", "bin"), check.detail + check.action)
+
     def test_web_command_reopens_already_running_daemon(self):
         import contextlib
         import io

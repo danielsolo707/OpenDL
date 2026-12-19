@@ -110,7 +110,7 @@ class TestWebDashboardAndDaemon(unittest.TestCase):
 
     @unittest.skipUnless(mcp_available(), "fastmcp not installed")
     def test_mcp_add_tags_origin_metadata(self):
-        mcp = build_mcp(self.mgr, allow_private=True)
+        mcp = build_mcp(self.mgr, allow_private=True, min_free_disk_bytes=0)
         tools = {t.name: t for t in mcp._tool_manager.list_tools()} if hasattr(mcp, "_tool_manager") else {}
         if "opendl_add" in tools:
             out = tools["opendl_add"].fn(url="https://example.com/model.gguf")

@@ -17,7 +17,7 @@ import webbrowser
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Optional
+from typing import Optional, TypedDict
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from .. import __version__
@@ -44,6 +44,12 @@ _FAVICON_SVG = (
     'stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>'
     '</svg>'
 ).encode("utf-8")
+
+
+class _PairState(TypedDict):
+    code: Optional[str]
+    expires_at: float
+    used: bool
 
 
 class _BadRequest(ValueError):
@@ -509,7 +515,7 @@ def _make_handler(
     token_box = [token]
     token_lock = threading.Lock()
     sessions: deque[str] = deque()
-    pair_state = {
+    pair_state: _PairState = {
         "code": pair_code,
         "expires_at": time.monotonic() + _PAIR_TTL if pair_code else 0.0,
         "used": False,
@@ -523,12 +529,13 @@ def _make_handler(
         return sid
 
     def _consume_pair_locked(supplied: str) -> bool:
-        if not pair_state["code"] or pair_state["used"]:
+        code = pair_state["code"]
+        if not code or pair_state["used"]:
             return False
-        if time.monotonic() > float(pair_state["expires_at"]):
+        if time.monotonic() > pair_state["expires_at"]:
             pair_state["used"] = True
             return False
-        if supplied and hmac.compare_digest(supplied, str(pair_state["code"])):
+        if supplied and hmac.compare_digest(supplied, code):
             pair_state["used"] = True
             return True
         return False
