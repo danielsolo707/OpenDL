@@ -234,10 +234,12 @@ class DownloadManager:
         user_agent: Optional[str] = None,
     ):
         explicit_dl = os.path.abspath(os.path.expanduser(download_dir)) if (download_dir is not None and str(download_dir).strip()) else None
+        # State (SQLite DB, master key, daemon token) always stays in the
+        # per-user state directory unless --db explicitly says otherwise.
+        # The download folder (-o / --download-dir) only controls where
+        # downloaded files are written.
         if db_path:
             self.db_path = os.path.abspath(os.path.expanduser(db_path))
-        elif explicit_dl:
-            self.db_path = os.path.join(explicit_dl, "opendl.db")
         else:
             self.db_path = default_db_path()
         self.store = Store(self.db_path)
@@ -266,7 +268,7 @@ class DownloadManager:
         saved_conn = self.store.get_setting("default_connections", 4)
         saved_backend = self.store.get_setting("backend", "auto")
         saved_limit = self.store.get_setting("speed_limit", 0)
-        saved_cat = self.store.get_setting("auto_categorize", True)
+        saved_cat = self.store.get_setting("auto_categorize", False)
         saved_pm = self.store.get_setting("proxy_mode", "system")
         saved_pu = self.store.get_setting("proxy_url", "")
         saved_dp = self.store.get_setting("duplicate_policy", "smart")

@@ -1,7 +1,9 @@
 """OpenDL test suite (stdlib unittest; runs on Colab and local)."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -11,6 +13,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 from opendl import __version__
 from opendl.core.categorize import categorize
@@ -235,9 +238,13 @@ class TestManager(_ServerMixin):
         self.addCleanup(m.store.close)
         return m
 
+    def test_default_auto_categorize_is_off(self):
+        m = self._mgr()
+        self.assertFalse(m.auto_categorize)
+
     def test_queue_and_wait_and_categorize(self):
         p = os.path.join(self.www, "movie.mp4"); make_file(p, 200000); src_sha = sha256(p)
-        m = self._mgr(max_concurrent=2)
+        m = self._mgr(max_concurrent=2, auto_categorize=True)
         jobs = m.add_batch([self.url("movie.mp4")])
         m.start(); ok = m.wait(timeout=30); m.stop()
         self.assertTrue(ok)
@@ -345,7 +352,36 @@ class TestCli(unittest.TestCase):
 
     def test_token(self):
         from opendl.cli import main
-        self.assertEqual(main(["token"]), 0)
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+            os.environ, {"OPENDL_STATE_DIR": td}, clear=False
+        ):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(main(["token"]), 0)
+            tok = buf.getvalue().strip()
+            self.assertEqual(len(tok), 36)
+            token_file = os.path.join(td, "opendl.token")
+            self.assertTrue(os.path.isfile(token_file))
+            with open(token_file, encoding="utf-8") as f:
+                self.assertEqual(f.read().strip(), tok)
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                self.assertEqual(main(["token"]), 0)
+            self.assertEqual(buf2.getvalue().strip(), tok)
+            buf3 = io.StringIO()
+            with contextlib.redirect_stdout(buf3):
+                self.assertEqual(main(["token", "--new"]), 0)
+            new_tok = buf3.getvalue().strip()
+            self.assertNotEqual(new_tok, tok)
+            self.assertEqual(len(new_tok), 36)
+            with open(token_file, encoding="utf-8") as f:
+                self.assertEqual(f.read().strip(), new_tok)
+            buf4 = io.StringIO()
+            with contextlib.redirect_stdout(buf4):
+                self.assertEqual(main(["token"]), 0)
+            self.assertEqual(buf4.getvalue().strip(), new_tok)
+            # `token` is a lookup/generator utility and must not create the DB.
+            self.assertFalse(os.path.exists(os.path.join(td, "opendl.db")))
 
 
 @unittest.skipUnless(aria2c_available(), "aria2c not installed")

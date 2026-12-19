@@ -6,10 +6,12 @@ download, changes credentials, or prints secret values.
 """
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
 import socket
 import sys
+import sysconfig
 import tempfile
 import urllib.error
 import urllib.parse
@@ -23,17 +25,53 @@ from .manager import default_db_path, default_state_dir
 @dataclass
 class Check:
     name: str
-    status: str  # ok | warn | fail
+    status: str  # ok | info | warn | fail
     detail: str
     action: str = ""
 
 
-def _binary(name: str, env_var: str | None = None) -> Check:
+def _cli_path_check() -> Check:
+    path = shutil.which("opendl")
+    if path:
+        return Check("cli_path", "ok", f"found at {path}")
+    if os.name == "nt":
+        scripts_dir = sysconfig.get_path("scripts", "nt_user") or sysconfig.get_path("scripts") or ""
+        hint = (
+            f"Add {scripts_dir} to your User PATH (or run `python -m opendl web`)."
+            if scripts_dir
+            else "Add Python's Scripts folder to your User PATH (or run `python -m opendl web`)."
+        )
+    else:
+        scripts_dir = os.path.join(os.path.expanduser("~"), ".local", "bin")
+        hint = f"Add {scripts_dir} to your PATH (or run `python3 -m opendl web`)."
+    return Check("cli_path", "warn", "`opendl` command is not on PATH", hint)
+
+
+def _binary(name: str, *, optional_note: str = "", env_var: str | None = None) -> Check:
     path = shutil.which(name)
     if path:
         return Check(name, "ok", f"found at {path}")
-    hint = f"Install {name} or set {env_var}." if env_var else f"Install {name} if you need this backend."
-    return Check(name, "warn", "not found on PATH", hint)
+    hint = f"Install {name} or set {env_var}." if env_var else (optional_note or f"Optional: install {name} if you need this backend.")
+    return Check(name, "info", "not installed (optional)", hint)
+
+
+def _ytdlp_check() -> Check:
+    path = shutil.which("yt-dlp") or shutil.which("youtube-dl")
+    if path:
+        return Check("yt-dlp", "ok", f"found at {path}")
+    if importlib.util.find_spec("yt_dlp") is not None:
+        return Check(
+            "yt-dlp",
+            "info",
+            "Python module `yt_dlp` installed, but `yt-dlp` binary is not on PATH",
+            "Add your Python Scripts/bin folder to PATH so `--backend ytdlp` can invoke it.",
+        )
+    return Check(
+        "yt-dlp",
+        "info",
+        "not installed (optional)",
+        'Optional: install with `pip install "opendl-cli[ytdlp]"` for video/audio sites.',
+    )
 
 
 def _writable_dir(path: str, label: str) -> Check:
@@ -63,16 +101,16 @@ def _qbittorrent_check() -> Check:
     if not reachable:
         return Check(
             "qbittorrent",
-            "warn",
-            f"Web UI not reachable at {base}",
-            "Start qBittorrent, enable its Web UI, or set OPENDL_QBITTORRENT_URL.",
+            "info",
+            f"Web UI not reachable at {base} (optional)",
+            "Only needed if you use `--backend qbittorrent` (enable qBittorrent Web UI or set OPENDL_QBITTORRENT_URL).",
         )
     if not user or not password:
         return Check(
             "qbittorrent",
-            "warn",
+            "info",
             f"Web UI reachable at {base}, credentials not configured",
-            "Set OPENDL_QBITTORRENT_USER and OPENDL_QBITTORRENT_PASS.",
+            "Set OPENDL_QBITTORRENT_USER and OPENDL_QBITTORRENT_PASS if you want to use `--backend qbittorrent`.",
         )
     # Verify login without ever printing the password or session cookie.
     try:
@@ -103,12 +141,13 @@ def run_doctor(download_dir: str | None = None) -> dict:
         f"Python {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}; OpenDL {__version__}",
         "" if py_ok else "Install Python 3.10 or newer.",
     ))
+    checks.append(_cli_path_check())
     checks.append(_writable_dir(state_dir, "state_dir"))
     checks.append(Check(
         "database",
-        "ok" if os.path.exists(db_path) else "warn",
+        "ok" if os.path.exists(db_path) else "info",
         db_path if os.path.exists(db_path) else f"will be created at {db_path}",
-        "" if os.path.exists(db_path) else "Run any OpenDL command once to initialize state.",
+        "" if os.path.exists(db_path) else "Created automatically on first run.",
     ))
     if os.environ.get("OPENDL_TOKEN"):
         checks.append(Check("daemon_token", "ok", "provided via OPENDL_TOKEN (value hidden)"))
@@ -117,27 +156,32 @@ def run_doctor(download_dir: str | None = None) -> dict:
         checks.append(Check("daemon_token", "ok", f"token file exists at {token_path} with mode {mode}"))
     else:
         checks.append(Check(
-            "daemon_token", "warn", "no daemon token found yet",
-            "Start `opendl web` once or set OPENDL_TOKEN in your environment.",
+            "daemon_token", "info", "not created yet",
+            "Created automatically the first time you run `opendl web` or `opendl token`.",
         ))
     if download_dir:
         checks.append(_writable_dir(os.path.abspath(os.path.expanduser(download_dir)), "download_dir"))
-    checks.append(_binary("aria2c"))
-    checks.append(_binary("yt-dlp"))
+    checks.append(_binary("aria2c", optional_note="Optional: install aria2c for BitTorrent/magnet/Metalink/FTP downloads."))
+    checks.append(_ytdlp_check())
     checks.append(_qbittorrent_check())
-    try:
-        import rich  # noqa: F401
+    if importlib.util.find_spec("rich") is not None:
         checks.append(Check("rich_tui", "ok", "Rich installed; full TUI available"))
-    except ImportError:
-        checks.append(Check("rich_tui", "warn", "Rich not installed", "Install with: pip install 'opendl[tui]'"))
-    try:
-        import fastmcp  # noqa: F401
+    else:
+        checks.append(Check(
+            "rich_tui", "info", "Rich not installed (optional)",
+            'Optional: install with `pip install "opendl-cli[tui]"` for the full TUI.',
+        ))
+    if importlib.util.find_spec("fastmcp") is not None:
         checks.append(Check("mcp", "ok", "FastMCP installed; MCP server available"))
-    except ImportError:
-        checks.append(Check("mcp", "warn", "FastMCP not installed", "Install with: pip install 'opendl[mcp]'"))
+    else:
+        checks.append(Check(
+            "mcp", "info", "FastMCP not installed (optional)",
+            'Optional: install with `pip install "opendl-cli[mcp]"` for AI-agent MCP support.',
+        ))
 
     summary = {
         "ok": sum(c.status == "ok" for c in checks),
+        "info": sum(c.status == "info" for c in checks),
         "warn": sum(c.status == "warn" for c in checks),
         "fail": sum(c.status == "fail" for c in checks),
     }
@@ -145,12 +189,19 @@ def run_doctor(download_dir: str | None = None) -> dict:
 
 
 def format_doctor(report: dict) -> str:
-    icons = {"ok": "OK  ", "warn": "WARN", "fail": "FAIL"}
+    icons = {"ok": "OK  ", "info": "INFO", "warn": "WARN", "fail": "FAIL"}
     lines = [f"OpenDL doctor — version {report['version']}"]
     for check in report["checks"]:
         lines.append(f"[{icons[check['status']]}] {check['name']}: {check['detail']}")
         if check["action"]:
             lines.append(f"       -> {check['action']}")
     s = report["summary"]
-    lines.append(f"Summary: {s['ok']} ok, {s['warn']} warnings, {s['fail']} failures")
+    info_n = s.get("info", 0)
+    lines.append(f"Summary: {s['ok']} ok, {info_n} optional/info, {s['warn']} warnings, {s['fail']} failures")
+    if s["fail"] > 0:
+        lines.append("Status: Fix the [FAIL] item(s) above before running OpenDL.")
+    elif s["warn"] > 0:
+        lines.append("Status: Core is ready — review the [WARN] item(s) above for the best experience.")
+    else:
+        lines.append("Status: Ready to use! Run `opendl web` to open the dashboard.")
     return "\n".join(lines)

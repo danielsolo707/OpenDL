@@ -1,18 +1,24 @@
 """Headless HTTP JSON daemon with bearer token (Surge + aria2 RPC style)."""
 from __future__ import annotations
 
+import errno
 import hmac
 import json
 import os
 import secrets
+import shutil
+import socket
 import ssl
+import subprocess
+import sys
 import threading
 import time
+import webbrowser
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from .. import __version__
 from ..core import DownloadManager
@@ -24,6 +30,7 @@ from ..core.fsutil import write_secret_file
 _TOKEN_FILE = "opendl.token"
 _SESSION_COOKIE = "opendl_session"
 _MAX_SESSIONS = 64
+_PAIR_TTL = 120.0
 _ALLOWED_DAEMON_META_KEYS = {"origin", "actor", "note", "tags", "post_process", "webhook", "aria2_args"}
 _ALLOWED_DAEMON_ORIGINS = {"human", "web", "cli", "api"}
 MAX_BODY = 1024 * 1024  # 1 MiB is plenty for JSON commands
@@ -127,9 +134,22 @@ def _sanitize_daemon_meta(raw_meta, body: dict, *, allow_exec_hooks: bool) -> di
     return out
 
 
+class DaemonBindError(RuntimeError):
+    """Raised when the daemon cannot bind its listening socket."""
+
+
 class _ReuseThreadingHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    # On Windows SO_REUSEADDR allows a second process to bind the same port,
+    # hiding "port already in use" errors and splitting traffic between two
+    # daemons. Keep exclusive binds there via SO_EXCLUSIVEADDRUSE; SO_REUSEADDR
+    # is only useful for quick TIME_WAIT restarts on POSIX.
+    allow_reuse_address = os.name != "nt"
     daemon_threads = True
+
+    def server_bind(self):
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 def _opt_int(val, default: Optional[int] = 0) -> Optional[int]:
@@ -138,9 +158,39 @@ def _opt_int(val, default: Optional[int] = 0) -> Optional[int]:
     return int(val)
 
 
-def _token_path(mgr: DownloadManager) -> str:
-    base = os.path.dirname(os.path.abspath(mgr.db_path)) if getattr(mgr, "db_path", None) else mgr.download_dir
+def token_path_for_db(db_path: str) -> str:
+    base = os.path.dirname(os.path.abspath(db_path)) or "."
     return os.path.join(base, _TOKEN_FILE)
+
+
+def _token_path(mgr: DownloadManager) -> str:
+    db_path = getattr(mgr, "db_path", None)
+    if db_path:
+        return token_path_for_db(db_path)
+    return os.path.join(mgr.download_dir, _TOKEN_FILE)
+
+
+def read_token_at(path: str) -> Optional[str]:
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                tok = f.read().strip()
+                return tok or None
+        except OSError:
+            return None
+    return None
+
+
+def ensure_token_at(path: str, token: Optional[str] = None) -> str:
+    if token:
+        write_secret_file(path, token)
+        return token
+    existing = read_token_at(path)
+    if existing:
+        return existing
+    new_token = secrets.token_hex(18)
+    write_secret_file(path, new_token)
+    return new_token
 
 
 def daemon_info_path(db_path: str) -> str:
@@ -271,28 +321,11 @@ def discover_running_daemon(db_path: str) -> Optional[dict]:
 
 
 def read_token(mgr: DownloadManager) -> str | None:
-    path = _token_path(mgr)
-    if os.path.exists(path):
-        try:
-            with open(path, encoding="utf-8") as f:
-                tok = f.read().strip()
-                return tok or None
-        except OSError:
-            return None
-    return None
+    return read_token_at(_token_path(mgr))
 
 
 def ensure_token(mgr: DownloadManager, token: str | None = None) -> str:
-    path = _token_path(mgr)
-    if token:
-        write_secret_file(path, token)
-        return token
-    existing = read_token(mgr)
-    if existing:
-        return existing
-    token = secrets.token_hex(18)
-    write_secret_file(path, token)
-    return token
+    return ensure_token_at(_token_path(mgr), token)
 
 
 def _job_with_segments(job) -> dict:
@@ -348,6 +381,54 @@ def _job_with_segments(job) -> dict:
     return d
 
 
+def _open_path_in_file_manager(target: str) -> str:
+    """Reveal a downloaded file or open a folder without executing the file."""
+    path = os.path.abspath(target)
+    is_file = os.path.isfile(path)
+    folder = os.path.dirname(path) if is_file else path
+    if not os.path.isdir(folder):
+        raise FileNotFoundError(f"folder not found: {folder}")
+    if os.name == "nt":
+        if is_file:
+            subprocess.Popen(["explorer", f"/select,{path}"], close_fds=True)
+        else:
+            subprocess.Popen(["explorer", folder], close_fds=True)
+    elif sys.platform == "darwin":
+        if is_file:
+            subprocess.Popen(["open", "-R", path], close_fds=True)
+        else:
+            subprocess.Popen(["open", folder], close_fds=True)
+    else:
+        opener = shutil.which("xdg-open")
+        if not opener:
+            raise RuntimeError("xdg-open is not installed on this system")
+        subprocess.Popen([opener, folder], close_fds=True)
+    return path if is_file else folder
+
+
+def _dashboard_url(host: str, port: int, scheme: str) -> str:
+    connect_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    if ":" in connect_host and not connect_host.startswith("["):
+        connect_host = f"[{connect_host}]"
+    return f"{scheme}://{connect_host}:{int(port)}/"
+
+
+def _bind_error_message(host: str, port: int, exc: OSError) -> str:
+    code = getattr(exc, "winerror", None) or exc.errno
+    if code in (errno.EADDRINUSE, 10048, 48, 98):
+        reason = (
+            f"port {port} is already in use. Another OpenDL daemon or local app may own it; "
+            "run `opendl server status`, stop the other program, or pick another port with `--port`."
+        )
+    elif code in (errno.EACCES, 13, 10013):
+        reason = (
+            f"permission denied binding port {port}. Choose a non-privileged port (for example `--port 1701`)."
+        )
+    else:
+        reason = str(exc)
+    return f"cannot start OpenDL daemon on {host}:{port}: {reason}"
+
+
 def serve(
     mgr: DownloadManager,
     host: str = "127.0.0.1",
@@ -358,14 +439,28 @@ def serve(
     *,
     allow_remote: bool = False,
     allow_exec_hooks: bool = False,
+    open_browser: bool = False,
 ):
     validate_bind_policy(host, certfile=certfile, keyfile=keyfile, allow_remote=allow_remote)
     token = ensure_token(mgr, token)
     scheme = "https" if certfile else "http"
+    pair_code = secrets.token_urlsafe(24) if open_browser else None
     handler_cls = _make_handler(
-        mgr, token, allow_exec_hooks=allow_exec_hooks, secure_cookie=(scheme == "https")
+        mgr,
+        token,
+        allow_exec_hooks=allow_exec_hooks,
+        allow_remote=allow_remote,
+        secure_cookie=(scheme == "https"),
+        pair_code=pair_code,
     )
-    httpd = _ReuseThreadingHTTPServer((host, port), handler_cls)
+    try:
+        httpd = _ReuseThreadingHTTPServer((host, port), handler_cls)
+    except OSError as exc:
+        try:
+            mgr.stop()
+        except Exception:
+            pass
+        raise DaemonBindError(_bind_error_message(host, port, exc)) from exc
     actual_port = httpd.server_address[1]
     if certfile:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -376,6 +471,20 @@ def serve(
     # Never print the secret itself; it lives in a 0600 file.
     print(f"OpenDL daemon listening on {scheme}://{host}:{actual_port}")
     print(f"token file: {_token_path(mgr)}")
+    if open_browser and pair_code:
+        base_url = _dashboard_url(host, actual_port, scheme)
+        pair_url = f"{base_url}#pair={quote(pair_code, safe='')}"
+        opened = False
+        try:
+            opened = bool(webbrowser.open(pair_url))
+        except Exception:
+            opened = False
+        if opened:
+            print("Dashboard opened in your browser with a one-time sign-in link.")
+        else:
+            print(
+                f"Open {base_url} in your browser, then paste the token from `opendl token` to sign in."
+            )
     if allow_exec_hooks:
         print("WARNING: --allow-exec-hooks enabled (queue hooks and aria2_args accepted via daemon API)")
     try:
@@ -393,11 +502,18 @@ def _make_handler(
     token: str,
     *,
     allow_exec_hooks: bool = False,
+    allow_remote: bool = False,
     secure_cookie: bool = False,
+    pair_code: Optional[str] = None,
 ):
     token_box = [token]
     token_lock = threading.Lock()
     sessions: deque[str] = deque()
+    pair_state = {
+        "code": pair_code,
+        "expires_at": time.monotonic() + _PAIR_TTL if pair_code else 0.0,
+        "used": False,
+    }
 
     def _mint_session_locked() -> str:
         sid = secrets.token_urlsafe(32)
@@ -405,6 +521,17 @@ def _make_handler(
         while len(sessions) > _MAX_SESSIONS:
             sessions.popleft()
         return sid
+
+    def _consume_pair_locked(supplied: str) -> bool:
+        if not pair_state["code"] or pair_state["used"]:
+            return False
+        if time.monotonic() > float(pair_state["expires_at"]):
+            pair_state["used"] = True
+            return False
+        if supplied and hmac.compare_digest(supplied, str(pair_state["code"])):
+            pair_state["used"] = True
+            return True
+        return False
 
     def _session_cookie_header(sid: str, *, clear: bool = False) -> str:
         attrs = [f"{_SESSION_COOKIE}={'' if clear else sid}", "Path=/", "HttpOnly", "SameSite=Strict"]
@@ -623,7 +750,36 @@ def _make_handler(
 
         def do_POST(self):
             path = urlparse(self.path).path
+            if path == "/api/auth/pair":
+                if not self._csrf_ok():
+                    self._drain_small_body()
+                    self._send({"ok": False, "error": "CSRF check failed"}, 403)
+                    return
+                try:
+                    body = self._body()
+                except _BadRequest as e:
+                    self._send({"ok": False, "error": str(e)}, 400)
+                    return
+                except ValueError as e:
+                    self._send({"ok": False, "error": str(e)}, 413)
+                    return
+                supplied = str(body.get("code") or "").strip()
+                with token_lock:
+                    valid = _consume_pair_locked(supplied)
+                    sid = _mint_session_locked() if valid else None
+                if not valid or sid is None:
+                    self._send({"ok": False, "error": "invalid or expired pairing code"}, 401)
+                    return
+                self._send(
+                    {"ok": True},
+                    extra_headers=[("Set-Cookie", _session_cookie_header(sid))],
+                )
+                return
             if path == "/api/auth/login":
+                if not self._csrf_ok():
+                    self._drain_small_body()
+                    self._send({"ok": False, "error": "CSRF check failed"}, 403)
+                    return
                 try:
                     body = self._body()
                 except _BadRequest as e:
@@ -637,6 +793,8 @@ def _make_handler(
                     cur_tok = token_box[0]
                     valid = bool(supplied) and hmac.compare_digest(supplied, cur_tok)
                     sid = _mint_session_locked() if valid else None
+                    if valid:
+                        pair_state["used"] = True
                 if not valid or sid is None:
                     self._send({"ok": False, "error": "unauthorized"}, 401)
                     return
@@ -907,12 +1065,34 @@ def _make_handler(
                         raise _BadRequest("id is required")
                     mgr.remove_schedule(str(sid))
                     self._send({"ok": True})
+                elif path == "/api/open_folder":
+                    if allow_remote or not is_loopback_host(str(self.client_address[0])):
+                        raise _Forbidden("open_folder is only available on a local loopback daemon")
+                    jid = str(body.get("id") or "").strip()
+                    if jid:
+                        job = mgr.get(jid)
+                        if not job:
+                            self._send({"ok": False, "error": "not found"}, 404)
+                            return
+                        cand = job.dest or mgr.download_dir
+                        if not os.path.exists(cand):
+                            parent = os.path.dirname(os.path.abspath(cand))
+                            cand = parent if os.path.isdir(parent) else mgr.download_dir
+                    else:
+                        cand = mgr.download_dir
+                    try:
+                        opened = _open_path_in_file_manager(cand)
+                    except FileNotFoundError as exc:
+                        self._send({"ok": False, "error": str(exc)}, 404)
+                        return
+                    self._send({"ok": True, "path": opened})
                 elif path == "/api/token_rotate":
                     new_tok = ensure_token(mgr, secrets.token_hex(18))
                     new_sid = None
                     with token_lock:
                         token_box[0] = new_tok
                         sessions.clear()
+                        pair_state["used"] = True
                         if auth_kind == "cookie":
                             new_sid = _mint_session_locked()
                     extra = [("Set-Cookie", _session_cookie_header(new_sid))] if new_sid else None

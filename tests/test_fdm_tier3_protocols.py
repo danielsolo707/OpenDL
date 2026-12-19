@@ -220,7 +220,11 @@ class TestNativeHlsEngine(_Temp):
                 self.assertEqual(f.read(), expected)
 
             # Also verify DownloadManager auto-picks HlsEngine for .m3u8!
-            mgr = DownloadManager(download_dir=self.tmp, auto_categorize=False)
+            mgr = DownloadManager(
+                download_dir=self.tmp,
+                db_path=os.path.join(self.tmp, "opendl-t3-hls.db"),
+                auto_categorize=False,
+            )
             mgr.start()
             try:
                 j = mgr.add(f"http://{host}:{port}/master.m3u8", filename="auto_hls.ts")
@@ -265,7 +269,11 @@ class TestNativeMessagingHost(_Temp):
         self.assertIn("opendl@example.org", m_ff["allowed_extensions"])
 
         # 3. Live forwarding to loopback daemon with Bearer auth
-        mgr = DownloadManager(download_dir=self.tmp, auto_categorize=False)
+        mgr = DownloadManager(
+            download_dir=self.tmp,
+            db_path=os.path.join(self.tmp, "opendl-t3-native.db"),
+            auto_categorize=False,
+        )
         mgr.start()
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(mgr, "native-secret-tok"))
         st = threading.Thread(target=srv.serve_forever, daemon=True)

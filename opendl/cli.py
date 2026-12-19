@@ -32,8 +32,7 @@ def _token_lookup_dir(args) -> str:
     explicit_db = getattr(args, "db", None) or None
     if explicit_db:
         return os.path.dirname(os.path.abspath(os.path.expanduser(explicit_db))) or "."
-    explicit = _explicit_dir(args)
-    return os.path.abspath(os.path.expanduser(explicit)) if explicit else default_state_dir()
+    return default_state_dir()
 
 
 def _mgr(args) -> DownloadManager:
@@ -42,12 +41,14 @@ def _mgr(args) -> DownloadManager:
     backend = getattr(args, "backend", None)
     raw_lim = getattr(args, "max_download_limit", None)
     speed_lim = parse_bytes(raw_lim) if raw_lim is not None else None
-    no_cat = getattr(args, "no_categorize", None)
-    auto_cat = (not no_cat) if no_cat else None
+    auto_cat = getattr(args, "auto_categorize", None)
+    if auto_cat is None and getattr(args, "no_categorize", False):
+        auto_cat = False
     explicit_dir = _explicit_dir(args)
     explicit_db = getattr(args, "db", None) or None
-    # Centralize state inside the project folder when launched without explicit -o/--db.
-    db_path = explicit_db or (None if explicit_dir else default_db_path())
+    # State (DB/key/token) stays in the central per-user state directory even
+    # when -o/--output/--download-dir selects a different download folder.
+    db_path = explicit_db or default_db_path()
     proxy_mode = getattr(args, "proxy_mode", None)
     proxy_url = getattr(args, "proxy", None)
     if proxy_url is not None:
@@ -198,9 +199,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-concurrent", type=int, default=argparse.SUPPRESS,
                    help="max concurrent active jobs (default: preserved in DB or 4)")
     p.add_argument("--connections", type=int, default=argparse.SUPPRESS, help="max connections per server (default: saved or 4)")
+    def add_categorize_flags(sp):
+        sp.add_argument("--categorize", dest="auto_categorize", action="store_true",
+                        default=argparse.SUPPRESS,
+                        help="sort downloads into category subfolders (default: off)")
+        sp.add_argument("--no-categorize", dest="auto_categorize", action="store_false",
+                        default=argparse.SUPPRESS,
+                        help="keep downloads in the selected download folder (default)")
+
     p.add_argument("--max-download-limit", default=argparse.SUPPRESS, help="global speed limit e.g. 500K, 2M, 0")
     p.add_argument("--backend", default=argparse.SUPPRESS, choices=BACKENDS)
-    p.add_argument("--no-categorize", action="store_true", default=argparse.SUPPRESS, help="disable auto file categorization")
+    add_categorize_flags(p)
     p.add_argument("--proxy-mode", default=argparse.SUPPRESS, choices=["system", "direct", "custom"],
                    help="proxy mode: system (default), direct, or custom")
     p.add_argument("--proxy", default=argparse.SUPPRESS, help="proxy URL (e.g. socks5://127.0.0.1:20315 or http://host:port) or 'direct'/'system'")
@@ -228,7 +237,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--connections", type=int, default=argparse.SUPPRESS)
         sp.add_argument("--max-download-limit", default=argparse.SUPPRESS)
         sp.add_argument("--backend", default=argparse.SUPPRESS, choices=BACKENDS)
-        sp.add_argument("--no-categorize", action="store_true", default=argparse.SUPPRESS)
+        add_categorize_flags(sp)
         sp.add_argument("--proxy-mode", default=argparse.SUPPRESS, choices=["system", "direct", "custom"])
         sp.add_argument("--proxy", default=argparse.SUPPRESS)
         sp.add_argument("--domain-limit", dest="sub_domain_limit", action="append", default=argparse.SUPPRESS)
@@ -327,6 +336,8 @@ def build_parser() -> argparse.ArgumentParser:
                         default=os.environ.get("OPENDL_ALLOW_EXEC_HOOKS", "").strip().lower() in ("1", "true", "yes", "on"),
                         help="allow setting queue shell hooks and raw aria2_args via daemon API (off by default)")
         add_mgr_overrides(_p)
+    web.add_argument("--no-open", action="store_true",
+                     help="do not open the dashboard in the default browser (also OPENDL_NO_BROWSER=1)")
     srv.add_argument("action", nargs="?", default="start", choices=["start", "status", "stop"])
     srv.add_argument("urls", nargs="*")
     common(srv)
@@ -458,9 +469,6 @@ def _resolved_db_path(args) -> str:
     explicit_db = getattr(args, "db", None) or None
     if explicit_db:
         return os.path.abspath(os.path.expanduser(explicit_db))
-    explicit_dir = _explicit_dir(args)
-    if explicit_dir:
-        return os.path.join(os.path.abspath(os.path.expanduser(explicit_dir)), "opendl.db")
     return default_db_path()
 
 
@@ -555,14 +563,24 @@ def main(argv: Optional[list] = None) -> int:
         return 0
 
     if cmd == "token":
-        tok_path = os.path.join(_token_lookup_dir(args), "opendl.token")
-        if not getattr(args, "new", False) and os.path.exists(tok_path):
-            with open(tok_path, encoding="utf-8") as f:
-                val = f.read().strip()
-            if val:
-                print(val)
-                return 0
-        print(secrets.token_hex(18))
+        from .web import daemon as web_daemon
+        db_path = _resolved_db_path(args)
+        tok_path = web_daemon.token_path_for_db(db_path)
+        if getattr(args, "new", False):
+            live = web_daemon.discover_running_daemon(db_path)
+            if live and live.get("token"):
+                from .web.remote import RemoteMgr
+                try:
+                    res = RemoteMgr(live["url"], token=live["token"])._post("/api/token_rotate", {})
+                    if res.get("token"):
+                        print(res["token"])
+                        return 0
+                except Exception as exc:
+                    print(f"error: could not rotate running daemon token: {exc}", file=sys.stderr)
+                    return 1
+            print(web_daemon.ensure_token_at(tok_path, secrets.token_hex(18)))
+            return 0
+        print(web_daemon.read_token_at(tok_path) or web_daemon.ensure_token_at(tok_path))
         return 0
 
     if cmd == "native-host":
@@ -869,22 +887,50 @@ def main(argv: Optional[list] = None) -> int:
             except ValueError as exc:
                 print(f"ERROR: {exc}", file=sys.stderr)
                 return 2
+            want_port = 1700 if args.port is None else args.port
+            open_browser = (
+                not getattr(args, "no_open", False)
+                and os.environ.get("OPENDL_NO_BROWSER", "").strip().lower() not in ("1", "true", "yes", "on")
+            )
+            live = daemon.discover_running_daemon(mgr.db_path)
+            if live and int(live.get("port") or 0) == int(want_port):
+                live_url = str(live.get("url") or "").rstrip("/") + "/"
+                print(f"OpenDL is already running at {live_url} (PID {live.get('pid')}).")
+                if open_browser:
+                    import webbrowser
+                    opened = False
+                    try:
+                        opened = bool(webbrowser.open(live_url))
+                    except Exception:
+                        opened = False
+                    if opened:
+                        print("Opened the running dashboard in your browser. If prompted for a token, run `opendl token`.")
+                    else:
+                        print(f"Open {live_url} in your browser. If prompted for a token, run `opendl token`.")
+                else:
+                    print("Use `opendl server status` to inspect it, or `opendl web --port <PORT>` for another instance.")
+                return 0
             active = mgr.start(allow_passive=True)
             if not active:
                 print(
                     f"Note: another dispatcher holds {mgr.db_path}; web UI running in passive standby mode.",
                     file=sys.stderr,
                 )
-            daemon.serve(
-                mgr,
-                host=args.host,
-                port=1700 if args.port is None else args.port,
-                token=args.token or os.environ.get("OPENDL_TOKEN") or None,
-                certfile=args.cert,
-                keyfile=args.key,
-                allow_remote=bool(args.allow_remote),
-                allow_exec_hooks=bool(args.allow_exec_hooks),
-            )
+            try:
+                daemon.serve(
+                    mgr,
+                    host=args.host,
+                    port=want_port,
+                    token=args.token or os.environ.get("OPENDL_TOKEN") or None,
+                    certfile=args.cert,
+                    keyfile=args.key,
+                    allow_remote=bool(args.allow_remote),
+                    allow_exec_hooks=bool(args.allow_exec_hooks),
+                    open_browser=open_browser,
+                )
+            except daemon.DaemonBindError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 1
             return 0
 
         if cmd == "server":
@@ -905,16 +951,21 @@ def main(argv: Optional[list] = None) -> int:
                     )
                 for u in args.urls:
                     mgr.add(u, on_duplicate="policy")
-                daemon.serve(
-                    mgr,
-                    host=args.host,
-                    port=1700 if args.port is None else args.port,
-                    token=args.token or os.environ.get("OPENDL_TOKEN") or None,
-                    certfile=args.cert,
-                    keyfile=args.key,
-                    allow_remote=bool(args.allow_remote),
-                    allow_exec_hooks=bool(args.allow_exec_hooks),
-                )
+                try:
+                    daemon.serve(
+                        mgr,
+                        host=args.host,
+                        port=1700 if args.port is None else args.port,
+                        token=args.token or os.environ.get("OPENDL_TOKEN") or None,
+                        certfile=args.cert,
+                        keyfile=args.key,
+                        allow_remote=bool(args.allow_remote),
+                        allow_exec_hooks=bool(args.allow_exec_hooks),
+                        open_browser=False,
+                    )
+                except daemon.DaemonBindError as exc:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                    return 1
             elif args.action == "status":
                 from .web.remote import RemoteMgr
                 live = daemon.discover_running_daemon(mgr.db_path)

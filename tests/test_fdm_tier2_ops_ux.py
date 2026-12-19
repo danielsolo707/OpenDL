@@ -33,7 +33,11 @@ class _Temp(unittest.TestCase):
 
 class TestTrafficProfilesAndSnailMode(_Temp):
     def test_snail_mode_toggle_remembers_and_restores_previous_mode_and_limit(self):
-        mgr = DownloadManager(download_dir=self.tmp, auto_categorize=False)
+        mgr = DownloadManager(
+            download_dir=self.tmp,
+            db_path=os.path.join(self.tmp, "opendl-t2-snail.db"),
+            auto_categorize=False,
+        )
         try:
             # Start in custom/high mode with explicit 1 MiB/s limit
             mgr.update_config(speed_limit=1048576, max_connections_per_host=8)
@@ -262,6 +266,7 @@ class TestDiskSpaceGuardAndLateDuplicate(_Temp):
 
             mgr = DownloadManager(
                 download_dir=self.tmp,
+                db_path=os.path.join(self.tmp, "opendl-t2-dup.db"),
                 auto_categorize=False,
                 duplicate_policy="skip",
             )
@@ -313,7 +318,11 @@ class TestDiskSpaceGuardAndLateDuplicate(_Temp):
         self.assertFalse(out_off["snail_mode"])
 
         # Daemon /api/snail endpoint
-        mgr = DownloadManager(download_dir=self.tmp, auto_categorize=False)
+        mgr = DownloadManager(
+            download_dir=self.tmp,
+            db_path=os.path.join(self.tmp, "opendl-t2-api.db"),
+            auto_categorize=False,
+        )
         mgr.start()
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(mgr, "snail-tok"))
         st = threading.Thread(target=srv.serve_forever, daemon=True)

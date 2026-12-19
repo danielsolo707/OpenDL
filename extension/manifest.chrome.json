@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "OpenDL",
+  "version": "0.1.0",
+  "description": "Send links to your local OpenDL daemon.",
+  "permissions": ["contextMenus", "storage", "activeTab"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*", "http://[::1]/*"],
+  "background": {"service_worker": "background.js"},
+  "action": {"default_title": "OpenDL", "default_popup": "popup.html"},
+  "options_page": "options.html"
+}

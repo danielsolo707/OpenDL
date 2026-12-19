@@ -278,7 +278,7 @@ def build_mcp(
     min_free_disk_bytes: int = DEFAULT_MCP_MIN_FREE_DISK_BYTES,
 ):
     if not _HAS_MCP:
-        raise RuntimeError("fastmcp not installed; pip install 'opendl[mcp]' or pip install fastmcp")
+        raise RuntimeError('fastmcp not installed; pip install "opendl-cli[mcp]" or pip install fastmcp')
 
     try:
         mcp = FastMCP("opendl", version=__version__, auth=_make_verifier(token))
@@ -911,7 +911,7 @@ def main(argv: Optional[list] = None) -> int:
     args = p.parse_args(argv)
 
     if not _HAS_MCP:
-        print("fastmcp not installed. pip install fastmcp  (or: pip install 'opendl[mcp]')", flush=True)
+        print('fastmcp not installed. pip install fastmcp  (or: pip install "opendl-cli[mcp]")', flush=True)
         return 1
 
     root_dir = os.path.abspath(os.path.expanduser(args.root))

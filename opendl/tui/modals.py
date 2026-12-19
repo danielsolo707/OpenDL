@@ -562,7 +562,7 @@ def render_modal_rich(
 ):
     if not _HAS_RICH:
         raise ImportError(
-            "The Rich TUI requires the optional 'tui' extra: pip install 'opendl[tui]'"
+            'The Rich TUI requires the optional \'tui\' extra: pip install "opendl-cli[tui]"'
         )
     if modal.kind == "menu_overlay":
         return _render_unified_menu(modal, theme=theme, accent2=accent2, width=width, max_height=max_height)

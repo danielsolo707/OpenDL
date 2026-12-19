@@ -66,11 +66,165 @@ class TestB2DaemonTrustBoundary(unittest.TestCase):
         self.assertNotIn("searchParams.get('token')", html)
         self.assertNotIn("new URLSearchParams(location.search).get('token')", html)
         self.assertIn("/api/auth/login", html)
+        self.assertIn("/api/auth/pair", html)
+        self.assertIn("/^#pair=([^&]+)/", html)
+        self.assertNotIn("?token=", html)
         self.assertIn("shell-level control", html.lower())
 
+    def test_one_time_pairing_sets_httponly_cookie_and_is_single_use(self):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(self.mgr, "tok-b2-secret", pair_code="pair-code-123"))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        def post(path, payload, *, csrf=True, origin=None):
+            hdrs = {"Content-Type": "application/json"}
+            if csrf:
+                hdrs["X-OpenDL-CSRF"] = "1"
+            if origin is not None:
+                hdrs["Origin"] = origin
+            req = urllib.request.Request(
+                f"{base}{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers=hdrs,
+                method="POST",
+            )
+            try:
+                with urlopen_safe(req, timeout=5) as r:
+                    return r.status, dict(r.headers.items()), json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                return e.code, dict(e.headers.items()), json.loads(e.read().decode("utf-8"))
+
+        st_nocsrf, _h, _r = post("/api/auth/pair", {"code": "pair-code-123"}, csrf=False)
+        self.assertEqual(st_nocsrf, 403)
+        st_xorigin, _h, _r = post("/api/auth/pair", {"code": "pair-code-123"}, origin="http://evil.example")
+        self.assertEqual(st_xorigin, 403)
+
+        st_bad, hdrs_bad, res_bad = post("/api/auth/pair", {"code": "wrong-code"})
+        self.assertEqual(st_bad, 401)
+        self.assertFalse(res_bad["ok"])
+        self.assertNotIn("Set-Cookie", hdrs_bad)
+
+        st_ok, hdrs_ok, res_ok = post("/api/auth/pair", {"code": "pair-code-123"})
+        self.assertEqual(st_ok, 200)
+        self.assertTrue(res_ok["ok"])
+        sc = hdrs_ok.get("Set-Cookie") or hdrs_ok.get("set-cookie") or ""
+        self.assertIn("opendl_session=", sc)
+        self.assertIn("HttpOnly", sc)
+        self.assertIn("SameSite=Strict", sc)
+        cookie_pair = sc.split(";", 1)[0]
+
+        req = urllib.request.Request(f"{base}/api/version", headers={"Cookie": cookie_pair})
+        with urlopen_safe(req, timeout=5) as r:
+            self.assertEqual(r.status, 200)
+
+        # The pairing code is single-use.
+        st_reuse, _h, _r = post("/api/auth/pair", {"code": "pair-code-123"})
+        self.assertEqual(st_reuse, 401)
+
+        # A token login also invalidates any unused pairing code.
+        srv2 = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(self.mgr, "tok-b2-secret", pair_code="pair-code-456"))
+        threading.Thread(target=srv2.serve_forever, daemon=True).start()
+        self.addCleanup(srv2.server_close)
+        self.addCleanup(srv2.shutdown)
+        base2 = f"http://127.0.0.1:{srv2.server_address[1]}"
+
+        def post2(path, payload, *, csrf=True):
+            hdrs = {"Content-Type": "application/json"}
+            if csrf:
+                hdrs["X-OpenDL-CSRF"] = "1"
+            req = urllib.request.Request(
+                f"{base2}{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers=hdrs,
+                method="POST",
+            )
+            try:
+                with urlopen_safe(req, timeout=5) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read().decode("utf-8"))
+
+        self.assertEqual(post2("/api/auth/login", {"token": "tok-b2-secret"}, csrf=False)[0], 403)
+        self.assertEqual(post2("/api/auth/login", {"token": "tok-b2-secret"})[0], 200)
+        self.assertEqual(post2("/api/auth/pair", {"code": "pair-code-456"})[0], 401)
+
+    def test_open_folder_is_loopback_only_and_uses_job_dest(self):
+        from unittest import mock
+        from opendl.core.model import Job
+        job = Job(url="https://example.com/a.zip", filename="a.zip", dest=os.path.join(self.dl, "a.zip"))
+        self.mgr.store.upsert_job(job)
+
+        with mock.patch("opendl.web.daemon._open_path_in_file_manager", return_value=self.dl) as m_open:
+            st, _h, res = self._req(
+                "/api/open_folder",
+                {"id": job.id},
+                headers={"Authorization": "Bearer tok-b2-secret"},
+            )
+        self.assertEqual(st, 200)
+        self.assertTrue(res["ok"])
+        m_open.assert_called_once_with(self.dl)
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx_nf:
+            self._req("/api/open_folder", {"id": "missing-id"}, headers={"Authorization": "Bearer tok-b2-secret"})
+        self.assertEqual(ctx_nf.exception.code, 404)
+
+        remote_srv = ThreadingHTTPServer(
+            ("127.0.0.1", 0), _make_handler(self.mgr, "tok-b2-secret", allow_remote=True)
+        )
+        threading.Thread(target=remote_srv.serve_forever, daemon=True).start()
+        self.addCleanup(remote_srv.server_close)
+        self.addCleanup(remote_srv.shutdown)
+        rreq = urllib.request.Request(
+            f"http://127.0.0.1:{remote_srv.server_address[1]}/api/open_folder",
+            data=json.dumps({"id": job.id}).encode("utf-8"),
+            headers={"Authorization": "Bearer tok-b2-secret", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx_rem:
+            urlopen_safe(rreq, timeout=5)
+        self.assertEqual(ctx_rem.exception.code, 403)
+
+    def test_windows_server_uses_exclusive_bind(self):
+        import socket
+        from opendl.web.daemon import _ReuseThreadingHTTPServer
+        if os.name != "nt":
+            self.skipTest("SO_EXCLUSIVEADDRUSE check is Windows-specific")
+        srv = _ReuseThreadingHTTPServer(("127.0.0.1", 0), _make_handler(self.mgr, "tok-b2-secret"))
+        port = srv.server_address[1]
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            with self.assertRaises(OSError):
+                probe.bind(("127.0.0.1", port))
+        finally:
+            probe.close()
+            srv.server_close()
+
+    def test_bind_conflict_raises_actionable_daemon_bind_error(self):
+        import socket
+        from opendl.web.daemon import DaemonBindError
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        port = sock.getsockname()[1]
+        try:
+            with self.assertRaises(DaemonBindError) as ctx:
+                serve(self.mgr, host="127.0.0.1", port=port, token="tok-b2-secret")
+            msg = str(ctx.exception)
+            self.assertIn(f"127.0.0.1:{port}", msg)
+            self.assertIn("already in use", msg)
+        finally:
+            sock.close()
+
     def test_httponly_samesite_cookie_login_csrf_and_logout_flow(self):
-        # Login sets HttpOnly; SameSite=Strict cookie
-        st, hdrs, res = self._req("/api/auth/login", {"token": "tok-b2-secret"})
+        # Login sets HttpOnly; SameSite=Strict cookie (requires CSRF header)
+        st, hdrs, res = self._req(
+            "/api/auth/login",
+            {"token": "tok-b2-secret"},
+            headers={"X-OpenDL-CSRF": "1"},
+        )
         self.assertEqual(st, 200)
         self.assertTrue(res["ok"])
         sc = hdrs.get("Set-Cookie") or hdrs.get("set-cookie") or ""

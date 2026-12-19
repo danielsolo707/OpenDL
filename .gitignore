@@ -4,7 +4,15 @@ __pycache__/
 .eggs/
 build/
 dist/
+dist_ci/
+dist_portable/
+dist_ext/
+.ci_build_venv/
+.ci_clean_venv/
+.release_venv/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .venv/
 venv/
 # local data

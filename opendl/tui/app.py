@@ -118,7 +118,7 @@ def _mgr_config(mgr) -> dict:
         "default_connections": getattr(mgr, "default_connections", 4),
         "backend": getattr(mgr, "backend", "auto"),
         "speed_limit": getattr(mgr, "speed_limit", 0),
-        "auto_categorize": getattr(mgr, "auto_categorize", True),
+        "auto_categorize": getattr(mgr, "auto_categorize", False),
         "tui_theme": getattr(mgr, "tui_theme", os.environ.get("OPENDL_THEME", "magenta")),
         "domain_limits": {},
         "domain_auth": {},
@@ -226,7 +226,7 @@ def _settings_rows(mgr, state: _TuiState, cfg: dict) -> list[dict]:
         {"key": "proxy_mode", "label": "Proxy Mode", "val": str(cfg.get("proxy_mode", "system")) + (f" ({cfg.get('proxy_url')})" if cfg.get("proxy_mode") == "custom" and cfg.get("proxy_url") else ""), "kind": "cycle"},
         {"key": "duplicate_policy", "label": "Duplicate URL Policy", "val": str(cfg.get("duplicate_policy", "smart")), "kind": "cycle"},
         {"key": "download_dir", "label": "Download Directory", "val": str(cfg.get("download_dir", ".")), "kind": "form"},
-        {"key": "auto_categorize", "label": "Auto Categorize", "val": "ON" if cfg.get("auto_categorize", True) else "OFF", "kind": "toggle"},
+        {"key": "auto_categorize", "label": "Auto Categorize", "val": "ON" if cfg.get("auto_categorize", False) else "OFF", "kind": "toggle"},
         {"key": "tui_theme", "label": "TUI Theme", "val": str(state.theme_override or cfg.get("tui_theme", "magenta")), "kind": "cycle"},
         {"key": "table_options", "label": "Table Columns & Density", "val": f"{state.density} · " + ",".join(sorted(state.columns)), "kind": "action"},
         {"key": "interval", "label": "Refresh Interval", "val": f"{state.interval:.2f}s", "kind": "cycle"},
@@ -500,7 +500,7 @@ def _open_folder_picker_modal(mgr, browse_dir: Optional[str] = None) -> ModalSta
         subtitle="Click a Quick Preset to apply right away, browse folders, or edit path.",
         fields=[
             FormField("value", "Save Downloads To", "text", cur_dl, placeholder="e.g. ~/Downloads"),
-            FormField("auto_categorize", "Auto-Sort Subfolders", "toggle", bool(cfg.get("auto_categorize", True))),
+            FormField("auto_categorize", "Auto-Sort Subfolders", "toggle", bool(cfg.get("auto_categorize", False))),
         ],
         items=dir_items,
         payload={"presets": _preset_download_dirs(), "browse_dir": bdir, "browse_idx": 0},
@@ -1148,7 +1148,7 @@ def _handle_settings_key(mgr, state: _TuiState, key: str) -> bool:
                 mgr.update_config(duplicate_policy=nxt)
             state.notify(f"duplicate_policy = {nxt}")
         elif sk == "auto_categorize":
-            nxt = not bool(cfg.get("auto_categorize", True))
+            nxt = not bool(cfg.get("auto_categorize", False))
             if hasattr(mgr, "update_config"):
                 mgr.update_config(auto_categorize=nxt)
             state.notify(f"auto_categorize = {'ON' if nxt else 'OFF'}")

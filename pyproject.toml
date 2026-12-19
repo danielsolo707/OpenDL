@@ -3,7 +3,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "opendl"
+name = "opendl-cli"
 version = "0.1.0"
 description = "OpenDL — unified terminal download manager (pure-stdlib core; optional aria2c/yt-dlp/qBittorrent backends)"
 readme = "README.md"
@@ -36,6 +36,12 @@ ytdlp = ["yt-dlp>=2024.0.0"]
 mcp = ["fastmcp>=2"]
 all = ["rich>=13", "yt-dlp>=2024.0.0", "fastmcp>=2", "tzdata; sys_platform == 'win32'"]
 dev = ["rich>=13", "yt-dlp>=2024.0.0", "fastmcp>=2", "pytest>=7", "mypy>=1.10", "ruff>=0.6", "tzdata; sys_platform == 'win32'"]
+
+[project.urls]
+Homepage = "https://github.com/danielsolo707/OpenDL"
+Repository = "https://github.com/danielsolo707/OpenDL"
+Issues = "https://github.com/danielsolo707/OpenDL/issues"
+Changelog = "https://github.com/danielsolo707/OpenDL/blob/main/CHANGELOG.md"
 
 [project.scripts]
 opendl = "opendl.cli:main"

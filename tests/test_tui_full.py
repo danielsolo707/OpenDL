@@ -909,12 +909,16 @@ class TestTuiControlCenter(_TempMixin, unittest.TestCase):
         self.assertIsNotNone(state.modal)
         self.assertEqual(os.path.abspath(state.modal.fields[0].value), os.path.abspath(sub))
 
-        # Toggle Auto-Sort Subfolders OFF and submit browsed/custom path
+        # Default auto-sort is OFF; toggle ON then OFF and submit browsed/custom path
+        self.assertFalse(state.modal.fields[1].value)
         handle_key(mgr, "\x15", state)  # clear path field
         for ch in picked:
             handle_key(mgr, ch, state)
         hit_tog = next(h for h in state.hitboxes if h[3] == ("modal_field", 1))
         handle_key(mgr, ("MOUSE", 0, (hit_tog[1] + hit_tog[2]) // 2, hit_tog[0]), state)
+        self.assertTrue(state.modal.fields[1].value)
+        handle_key(mgr, ("MOUSE", 0, (hit_tog[1] + hit_tog[2]) // 2, hit_tog[0]), state)
+        self.assertFalse(state.modal.fields[1].value)
         hit_save = next(h for h in state.hitboxes if h[3] == ("modal_submit", True))
         handle_key(mgr, ("MOUSE", 0, (hit_save[1] + hit_save[2]) // 2, hit_save[0]), state)
         self.assertIsNone(state.modal)

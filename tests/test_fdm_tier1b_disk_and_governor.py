@@ -210,6 +210,7 @@ class TestConnectionGovernor(_Temp):
             host, port = srv.server_address
             mgr = DownloadManager(
                 download_dir=self.tmp,
+                db_path=os.path.join(self.tmp, "tier1b.db"),
                 max_concurrent=2,
                 default_connections=4,
                 auto_categorize=False,

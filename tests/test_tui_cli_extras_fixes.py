@@ -116,7 +116,8 @@ class TestCliTuiExtrasBugFixes(unittest.TestCase):
         state.view = "queues"
         state.selected_idx = next(i for i, q in enumerate(mgr.list_queues()) if q.name == "q[/bold]name")
         from rich.console import Console
-        con = Console(width=120, height=30, record=True)
+        import io as _io
+        con = Console(file=_io.StringIO(), width=120, height=30, record=True)
         view = build_rich_renderable(mgr, state, term_width=120, term_height=30)
         con.print(view)
 

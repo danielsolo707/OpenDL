@@ -485,7 +485,10 @@ class TestCliRegressions(_Temp):
         out = os.path.join(self.tmp, "out")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = main(["-o", out, "fetch", f"http://127.0.0.1:{port}/f.bin", "-o", out])
+            rc = main([
+                "--db", os.path.join(self.tmp, "fetch-cli.db"),
+                "-o", out, "fetch", f"http://127.0.0.1:{port}/f.bin", "-o", out,
+            ])
         self.assertEqual(rc, 0)
         self.assertTrue(os.path.exists(os.path.join(out, "f.bin")))
 
@@ -840,17 +843,31 @@ class TestAuditFixes(_Temp):
         self.assertEqual(st, 200)
 
     def test_cli_utility_no_db_token_and_log_format(self):
+        from unittest import mock
         from opendl.cli import main
+        state_dir = os.path.join(self.tmp, "state")
+        os.makedirs(state_dir)
+        with open(os.path.join(state_dir, "opendl.token"), "w", encoding="utf-8") as f:
+            f.write("state-tok")
         util_dir = os.path.join(self.tmp, "util")
         os.makedirs(util_dir)
+        # A stray token inside the download folder must never be read as state.
         with open(os.path.join(util_dir, "opendl.token"), "w", encoding="utf-8") as f:
-            f.write("my-daemon-tok")
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            rc = main(["-o", util_dir, "token"])
-        self.assertEqual(rc, 0)
-        self.assertEqual(buf.getvalue().strip(), "my-daemon-tok")
+            f.write("download-dir-token-must-be-ignored")
+        with mock.patch.dict(os.environ, {"OPENDL_STATE_DIR": state_dir}, clear=False):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = main(["-o", util_dir, "token"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(buf.getvalue().strip(), "state-tok")
+
+            # -o selects the download folder only; state stays in OPENDL_STATE_DIR.
+            buf_ls = io.StringIO()
+            with contextlib.redirect_stdout(buf_ls):
+                rc_ls = main(["-o", util_dir, "ls"])
+            self.assertEqual(rc_ls, 0)
         self.assertFalse(os.path.exists(os.path.join(util_dir, "opendl.db")))
+        self.assertTrue(os.path.exists(os.path.join(state_dir, "opendl.db")))
 
         db_tok_dir = os.path.join(self.tmp, "db_tok")
         os.makedirs(db_tok_dir)

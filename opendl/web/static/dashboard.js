@@ -103,8 +103,30 @@ const SFX = (()=>{
 /* ═════════════ Session Auth & Core Utilities ═════════════ */
 // Browser auth uses an HttpOnly; SameSite=Strict session cookie issued by POST /api/auth/login.
 // Never read tokens from URL query parameters and never persist tokens in localStorage.
+// `opendl web` may open the dashboard with a one-time #pair=... fragment; it is
+// exchanged immediately and stripped from the address bar (fragments never reach the server).
 try { localStorage.removeItem('opendl_token'); } catch (_) {}
 let lastRotatedToken = '';
+let pairBootstrapCode = '';
+
+function capturePairCodeFromFragment(){
+  try{
+    const m = /^#pair=([^&]+)/.exec(location.hash || '');
+    if(!m) return;
+    pairBootstrapCode = decodeURIComponent(m[1]);
+    history.replaceState(null, '', location.pathname + location.search);
+  }catch(_){ pairBootstrapCode = ''; }
+}
+async function tryPairBootstrap(){
+  const code = pairBootstrapCode;
+  pairBootstrapCode = '';
+  if(!code) return false;
+  try{
+    const r = await api('/api/auth/pair', {code});
+    if(r && r.ok) return true;
+  }catch(_){}
+  return false;
+}
 
 const root = document.documentElement, $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
 const reduce = matchMedia('(prefers-reduced-motion:reduce)').matches;
@@ -167,6 +189,7 @@ const state = {
   polling: true,
   connected: false,
   authError: false,
+  authModalShown: false,
   activeView: 'downloads',
   statusFilter: 'all',
   queueFilter: '',
@@ -191,7 +214,7 @@ const state = {
   events: [],
   config: {
     download_dir: '', db: '', max_concurrent: 4, default_connections: 4,
-    backend: 'auto', speed_limit: 0, auto_categorize: true,
+    backend: 'auto', speed_limit: 0, auto_categorize: false,
     proxy_mode: 'system', proxy_url: '', duplicate_policy: 'smart',
     domain_limits: {}, domain_auth: {}, aria2c_available: false, ytdlp_available: false, version: '-'
   },
@@ -227,7 +250,7 @@ function setConnState(mode, text){
   const dot = $('#connDot'), txt = $('#connTxt'), banner = $('#errBanner');
   dot.classList.remove('offline', 'warn');
   if(mode === 'ok'){
-    state.connected = true; state.authError = false;
+    state.connected = true; state.authError = false; state.authModalShown = false;
     txt.textContent = text || 'Connected';
     banner.classList.remove('show');
   } else if(mode === 'auth'){
@@ -1658,6 +1681,15 @@ function copyText(text, lbl){
   else { const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select(); try{document.execCommand('copy');}catch(e){} ta.remove(); }
   SFX.tap(720); toast(`${lbl} copied`);
 }
+$('#drOpenFolderBtn').addEventListener('click', async () => {
+  const j = state.selectedDetail || state.jobs.find(x => x.id === state.selectedId);
+  if(!j) return;
+  try{
+    const r = await api('/api/open_folder', {id: j.id});
+    if(r && r.ok) toast('Opened folder');
+    else toast((r && r.error) || 'Could not open folder');
+  }catch(e){ toast(e.message || 'Could not open folder'); }
+});
 $('#drCopyBtn').addEventListener('click', () => {
   const j = state.selectedDetail || state.jobs.find(x => x.id === state.selectedId);
   if(j) copyText(j.url, 'URL');
@@ -2023,6 +2055,12 @@ $('#domainRulesList').addEventListener('click', async e => {
 });
 
 /* Session Auth, Auth Modal, Rotate & Daemon Stop */
+function openAuthModal(){
+  if(!$('#authModal')) return;
+  $('#authTokenInput').value = '';
+  $('#authModal').classList.add('open');
+  setTimeout(()=>$('#authTokenInput').focus(), 100);
+}
 async function saveAndConnectToken(raw){
   const tok = (raw || '').trim();
   if(!tok){ toast('Enter daemon token'); return false; }
@@ -2044,7 +2082,7 @@ async function saveAndConnectToken(raw){
     return false;
   }
 }
-$('#openAuthBtn').addEventListener('click', () => { $('#authTokenInput').value = ''; $('#authModal').classList.add('open'); setTimeout(()=>$('#authTokenInput').focus(), 100); });
+$('#openAuthBtn').addEventListener('click', openAuthModal);
 $('#retryConnBtn').addEventListener('click', () => { SFX.tap(600); pollAll(); });
 $('#tokenForm').addEventListener('submit', async e => {
   e.preventDefault();
@@ -2251,7 +2289,12 @@ async function pollNow(){
       closeInspector();
     }
   }catch(e){
-    setConnState(e.code === 401 ? 'auth' : 'offline', e.message);
+    const needAuth = e.code === 401;
+    setConnState(needAuth ? 'auth' : 'offline', e.message);
+    if(needAuth && !state.authModalShown){
+      state.authModalShown = true;
+      openAuthModal();
+    }
     updateHeaderMeta();
   }finally{
     pollingInFlight = false;
@@ -2347,4 +2390,8 @@ applySpotlight(state.spotlight);
 $('#swAudio').classList.toggle('on', SFX.isEnabled());
 renderSnailBtn();
 renderSpark();
-pollAll().finally(schedulePoll);
+capturePairCodeFromFragment();
+(async () => {
+  await tryPairBootstrap();
+  await pollAll();
+})().finally(schedulePoll);

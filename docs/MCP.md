@@ -3,9 +3,11 @@
 Install the MCP extra and start the server:
 
 ```bash
-python -m pip install "opendl[mcp]"
+python -m pip install "opendl-cli[mcp]"
 opendl-mcp --help
 ```
+
+If you use `pipx`: `pipx install "opendl-cli[mcp]"`.
 
 Example agent task: "Find the official Hugging Face download URLs for these three models, queue them in OpenDL, and report progress until all finish or fail."
 

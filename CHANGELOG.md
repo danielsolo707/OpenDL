@@ -2,11 +2,22 @@
 
 ## Unreleased
 
-- Added `opendl doctor` first-run diagnostics.
-- Added explicit `opendl update` release checking without silent self-update.
-- Added opt-in, local-only telemetry foundation (off by default, no upload).
-- Added a Manifest V3 browser extension for sending links to the local daemon.
-- Added privacy, security, quickstart, MCP, extension, FAQ, and support documentation.
+- Renamed the PyPI distribution to **`opendl-cli`** (the `opendl` name on PyPI belongs to an unrelated project); the console commands remain `opendl` and `opendl-mcp`.
+- Separated download folders from state: `-o` / `--download-dir` now only selects where files are saved, while the SQLite DB, daemon token, and encryption key always live in the per-user state directory unless `--db` is given explicitly.
+- `opendl web` now opens the dashboard in the default browser and signs in automatically via a single-use, 2-minute `#pair=` fragment (use `--no-open` or `OPENDL_NO_BROWSER=1` to disable). The dashboard also opens the sign-in dialog automatically on `401`.
+- `opendl token` now reads/persists the daemon token in the state directory; `opendl token --new` rotates the token of a running daemon via `/api/token_rotate`.
+- Auto-categorization is now off by default across Manager, CLI (`--categorize` / `--no-categorize`), TUI, and Web Dashboard.
+- Windows daemon binds are exclusive (`allow_reuse_address = False` + `SO_EXCLUSIVEADDRUSE`), and bind failures raise an actionable `DaemonBindError` / exit message instead of a traceback.
+- `POST /api/auth/pair` and `POST /api/auth/login` now enforce the same `X-OpenDL-CSRF: 1` + same-origin `Origin` check documented for session-mutating requests.
+- `opendl web` now opens an already-running daemon dashboard for the same DB/port instead of failing with a port conflict error.
+- Added a loopback-only `POST /api/open_folder` endpoint (never executes downloaded files) and an **Open Folder** button in the Web Dashboard Inspector.
+- `opendl doctor` reports optional backends/extras (`aria2c`, `yt-dlp`, `qBittorrent`, `rich_tui`, `mcp`) and uninitialized DB/token as `info` instead of noisy warnings, checks `yt_dlp` as a Python module as well as `PATH`, verifies whether `opendl` is on `PATH` (`cli_path`), uses `importlib.util.find_spec`, and points to `opendl-cli[tui]` / `opendl-cli[mcp]` / `opendl-cli[ytdlp]`.
+- Updated remaining `opendl[...]` install hints in `opendl/mcp/server.py`, `opendl/tui/modals.py`, and `opendl/tui/views.py` to `opendl-cli[...]`.
+- Browser extension: split `manifest.chrome.json` / `manifest.firefox.json` (Chrome service worker vs Firefox background scripts), added `http://[::1]/*` host permission, persistent token storage in `storage.local` with migration from session storage, and Options **Test connection** now tests the values currently in the form.
+- Added `scripts/build_extension.py` (validates manifests, stages and zips Chrome/Firefox packages) and `scripts/build_binaries.py` (PyInstaller one-file `opendl`/`opendl-mcp` portable zips with launchers/readme).
+- Upgraded `scripts/install.ps1` (Python 3.10+ check, `pipx` preference, `-Full` / `-NoPathUpdate` switches, automatic User-scope `Scripts` PATH addition, post-install `doctor` check) and `scripts/install.sh` (fallback to `$BIN_DIR/opendl doctor`).
+- Added `.github/workflows/release.yml` (with release-tag vs package-version verification, tests, wheel/sdist build and clean-venv check, portable binaries collecting `tzdata`, extension zips, PyPI Trusted Publishing, and a GitHub Release with `SHA256SUMS`). Added `macos-latest` to `.github/workflows/ci.yml`, set UTF-8 environment variables, fixed the Rich console test for legacy Windows code pages, deduplicated `MANIFEST.in`, updated `.gitignore`, and refreshed `uv.lock` for `opendl-cli`.
+- Added `opendl doctor` first-run diagnostics, explicit `opendl update` release checking without silent self-update, opt-in local-only telemetry foundation (off by default, no upload), and privacy/security/quickstart/MCP/extension/FAQ/support documentation.
 
 All notable changes to OpenDL are documented in this file.
 

@@ -54,21 +54,116 @@ class ProductizationTests(unittest.TestCase):
             self.assertNotIn("secret.example", payload)
             self.assertIn("download_failed", payload)
 
-    def test_extension_manifest_is_mv3_loopback_only(self):
+    def test_extension_manifests_are_mv3_loopback_only_and_buildable(self):
+        import importlib.util
+        import tempfile
+        import zipfile
         root = Path(__file__).resolve().parents[1]
-        manifest = json.loads((root / "extension" / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["manifest_version"], 3)
-        self.assertIn("contextMenus", manifest["permissions"])
-        self.assertTrue(all("127.0.0.1" in p or "localhost" in p for p in manifest["host_permissions"]))
+        chrome = json.loads((root / "extension" / "manifest.chrome.json").read_text(encoding="utf-8"))
+        firefox = json.loads((root / "extension" / "manifest.firefox.json").read_text(encoding="utf-8"))
+        expected_hosts = {"http://127.0.0.1/*", "http://localhost/*", "http://[::1]/*"}
+        for browser, manifest in (("chrome", chrome), ("firefox", firefox)):
+            self.assertEqual(manifest["manifest_version"], 3, browser)
+            for perm in ("contextMenus", "storage", "activeTab"):
+                self.assertIn(perm, manifest["permissions"], browser)
+            self.assertEqual(set(manifest["host_permissions"]), expected_hosts, browser)
+            self.assertEqual(manifest["action"]["default_popup"], "popup.html", browser)
+            self.assertEqual(manifest["options_page"], "options.html", browser)
+        # Chrome MV3 uses a service worker; Firefox MV3 does not support it.
+        self.assertEqual(chrome["background"], {"service_worker": "background.js"})
+        self.assertNotIn("browser_specific_settings", chrome)
+        self.assertEqual(firefox["background"], {"scripts": ["shared.js", "background.js"]})
+        self.assertIn("browser_specific_settings", firefox)
         shared = (root / "extension" / "shared.js").read_text(encoding="utf-8")
         self.assertIn("only connects to a loopback", shared)
         self.assertIn("Authorization", shared)
-        # Firefox MV3 has no service workers: it needs background.scripts, and
-        # background.js must not call importScripts unconditionally there.
-        self.assertEqual(manifest["background"]["service_worker"], "background.js")
-        self.assertEqual(manifest["background"]["scripts"], ["shared.js", "background.js"])
+        self.assertIn("storage.local.set", shared)
         background = (root / "extension" / "background.js").read_text(encoding="utf-8")
         self.assertIn('typeof importScripts === "function"', background)
+        options = (root / "extension" / "options.js").read_text(encoding="utf-8")
+        self.assertIn("readFormSettings", options)
+        self.assertIn('api("/api/version", {}, candidate)', options)
+
+        spec = importlib.util.spec_from_file_location("build_extension", root / "scripts" / "build_extension.py")
+        assert spec and spec.loader
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        with tempfile.TemporaryDirectory() as td:
+            built = builder.build_extension(td)
+            for browser, manifest in (("chrome", chrome), ("firefox", firefox)):
+                zpath = Path(built[browser]["zip"])
+                self.assertTrue(zpath.is_file())
+                with zipfile.ZipFile(zpath) as zf:
+                    names = set(zf.namelist())
+                    for asset in ("manifest.json", "shared.js", "background.js", "popup.html", "popup.js", "options.html", "options.js"):
+                        self.assertIn(asset, names)
+                    self.assertEqual(json.loads(zf.read("manifest.json")), manifest)
+
+    def test_doctor_optional_dependency_hints_use_correct_distribution(self):
+        from opendl.core import doctor as doctor_mod
+
+        def fake_find_spec(name):
+            return object() if name == "yt_dlp" else None
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, mock.patch.dict(
+            os.environ,
+            {"OPENDL_STATE_DIR": td, "OPENDL_QBITTORRENT_URL": "http://127.0.0.1:9"},
+            clear=False,
+        ), mock.patch.object(
+            doctor_mod.importlib.util, "find_spec", side_effect=fake_find_spec
+        ), mock.patch.object(
+            doctor_mod.shutil, "which", return_value=None
+        ):
+            report = run_doctor(download_dir=td)
+            text = format_doctor(report)
+        checks = {c["name"]: c for c in report["checks"]}
+        self.assertEqual(checks["cli_path"]["status"], "warn")
+        self.assertEqual(checks["database"]["status"], "info")
+        self.assertEqual(checks["daemon_token"]["status"], "info")
+        self.assertEqual(checks["aria2c"]["status"], "info")
+        self.assertEqual(checks["yt-dlp"]["status"], "info")
+        self.assertIn("yt_dlp", checks["yt-dlp"]["detail"])
+        self.assertEqual(checks["qbittorrent"]["status"], "info")
+        self.assertEqual(checks["rich_tui"]["status"], "info")
+        self.assertIn("opendl-cli[tui]", checks["rich_tui"]["action"])
+        self.assertEqual(checks["mcp"]["status"], "info")
+        self.assertIn("opendl-cli[mcp]", checks["mcp"]["action"])
+        self.assertIn("optional/info", text)
+        self.assertEqual(report["summary"]["fail"], 0)
+
+    def test_web_command_reopens_already_running_daemon(self):
+        import contextlib
+        import io
+        from opendl.web import daemon as daemon_mod
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, mock.patch.dict(
+            os.environ, {"OPENDL_STATE_DIR": td, "OPENDL_NO_BROWSER": "0"}, clear=False
+        ), mock.patch.object(
+            daemon_mod,
+            "discover_running_daemon",
+            return_value={"pid": 4242, "port": 1700, "url": "http://127.0.0.1:1700"},
+        ), mock.patch.object(
+            daemon_mod, "serve", side_effect=AssertionError("serve should not be called")
+        ), mock.patch(
+            "webbrowser.open", return_value=True
+        ) as m_open, contextlib.redirect_stdout(buf):
+            rc = main(["web", "--port", "1700"])
+        self.assertEqual(rc, 0)
+        self.assertIn("already running", buf.getvalue().lower())
+        m_open.assert_called_once_with("http://127.0.0.1:1700/")
+
+    def test_doctor_ready_status_message_when_clean(self):
+        from opendl.core import doctor as doctor_mod
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, mock.patch.dict(
+            os.environ,
+            {"OPENDL_STATE_DIR": td, "OPENDL_QBITTORRENT_URL": "http://127.0.0.1:9"},
+            clear=False,
+        ), mock.patch.object(doctor_mod.shutil, "which", return_value="/usr/local/bin/opendl"):
+            report = run_doctor(download_dir=td)
+            text = format_doctor(report)
+        self.assertEqual(report["summary"]["fail"], 0)
+        self.assertEqual(report["summary"]["warn"], 0)
+        self.assertIn("Ready to use!", text)
 
     def test_cli_doctor_json_exit_code(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, mock.patch.dict(

@@ -4,6 +4,18 @@
 
 Not yet for every desktop workflow. OpenDL focuses on reliable downloads for humans and AI agents: CLI, TUI, web dashboard, MCP, queues, resume, and server monitoring. The browser extension is new and should be treated as alpha.
 
+## Why is the PyPI package called `opendl-cli`?
+
+The `opendl` name on PyPI belongs to an unrelated SDK. OpenDL is published as **`opendl-cli`**, but the installed commands are still **`opendl`** and **`opendl-mcp`**. Install with `pipx install "opendl-cli[all]"` or `python -m pip install --user "opendl-cli[all]"`.
+
+## How do I sign in to the web dashboard?
+
+Run `opendl web`: it opens the dashboard in your browser and signs in automatically with a single-use pairing link. If you open the dashboard manually, paste the token printed by `opendl token` into the sign-in dialog. Use `opendl web --no-open` on headless machines. Sessions live in memory, so restarting the daemon asks you to sign in again.
+
+## Why are my downloads not sorted into Movies/Music folders?
+
+Auto-categorization is off by default so files land directly in your selected download folder. Enable it with `--categorize` on a command or the Auto Categorize toggle in TUI/Web settings.
+
 ## Why does the daemon token matter so much?
 
 Because it can control downloads and, when exec hooks or external backends are enabled, can lead to command execution as your user. Keep it secret and keep the daemon on loopback unless you understand the risk.

@@ -48,6 +48,7 @@
   <symbol id="i-fullscreen-exit" viewBox="0 0 24 24"><path d="M8 19v-3H5v-2h5v5H8zm6 0v-5h5v2h-3v3h-2zM5 10V8h3V5h2v5H5zm9 0V5h2v3h3v2h-5z"/></symbol>
   <symbol id="i-prio-up" viewBox="0 0 24 24"><path d="M11 20V7.825l-5.6 5.6L4 12l8-8 8 8-1.4 1.425-5.6-5.6V20h-2z"/></symbol>
   <symbol id="i-sort" viewBox="0 0 24 24"><path d="M3 18v-2h6v2H3zm0-5v-2h12v2H3zm0-5V6h18v2H3z"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M4 20q-.825 0-1.413-.588T2 18V6q0-.825.588-1.413T4 4h6l2 2h8q.825 0 1.413.588T22 8v10q0 .825-.588 1.413T20 20H4zm0-2h16V8h-8.825l-2-2H4v12z"/></symbol>
   <symbol id="i-speed" viewBox="0 0 24 24"><path d="M12 4q3.35 0 6.013 1.988T21.75 11.2q.175.65-.163 1.225T20.6 13H19q-.5 0-.863-.313T17.7 11.9q-.525-2.25-2.162-3.575T12 7q-2.9 0-4.95 2.05T5 14q0 1.4.55 2.65t1.5 2.15H4.4q-.7-1.1-1.05-2.325T3 14q0-4.175 2.913-7.088T12 4zm0 13q-.825 0-1.413-.588T10 15q0-.65.363-1.15t.937-.7L16.5 9.5l-3.65 5.2q-.2.575-.7.938T12 17z"/></symbol>
 </svg>
 
@@ -747,7 +748,7 @@
       <button class="ico-btn" data-close="authModal" aria-label="Close"><svg class="i"><use href="#i-close"/></svg></button>
     </div>
     <p style="font-size:13px;opacity:.75;margin-bottom:10px;line-height:1.5">
-      Paste the bearer token from your <code class="mono">opendl.token</code> file or <code class="mono">opendl token</code> CLI output. Authentication uses an <code class="mono">HttpOnly</code> session cookie (never stored in <code class="mono">localStorage</code> or URL query parameters).
+      Paste the bearer token from <code class="mono">opendl token</code> (or the <code class="mono">opendl.token</code> file in your OpenDL state folder). When you start with <code class="mono">opendl web</code>, the dashboard normally signs in automatically with a one-time link. Authentication uses an <code class="mono">HttpOnly</code> session cookie (never stored in <code class="mono">localStorage</code> or URL query parameters).
     </p>
     <p style="font-size:12px;color:var(--amb-acc);margin-bottom:14px;line-height:1.45">
       Warning: A daemon token grants effectively shell-level control over OpenDL downloads, local file writes, and (if <code class="mono">--allow-exec-hooks</code> is enabled) hook execution. Never share it.
@@ -860,6 +861,7 @@
       <button class="glass c-amber tb-btn" id="drPrioNowBtn" type="button" style="display:none"><svg class="i"><use href="#i-prio-up"/></svg>Download First</button>
       <button class="glass c-cyan tb-btn" id="drRetryBtn" type="button" style="display:none"><svg class="i"><use href="#i-retry"/></svg>Retry</button>
       <button class="glass c-emerald tb-btn" id="drVerifyBtn" type="button" style="display:none"><svg class="i"><use href="#i-shield"/></svg>Verify Hash</button>
+      <button class="glass c-surface tb-btn" id="drOpenFolderBtn" type="button"><svg class="i"><use href="#i-folder"/></svg>Open Folder</button>
       <button class="glass c-surface tb-btn" id="drCopyBtn" type="button"><svg class="i"><use href="#i-copy"/></svg>Copy URL</button>
       <button class="glass c-coral tb-btn" id="drCancelBtn" type="button" style="display:none"><svg class="i"><use href="#i-stop"/></svg>Cancel</button>
       <button class="glass c-coral tb-btn" id="drDelBtn" type="button"><svg class="i"><use href="#i-trash"/></svg>Remove</button>
