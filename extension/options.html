@@ -12,68 +12,48 @@
         <img src="icons/icon-48.png" alt="OpenDL">
         <div>
           <div class="brand-name"><span class="wm-open">Open</span>DL Extension Options</div>
-          <p class="muted">Loopback-only connection to your local OpenDL daemon.</p>
+          <p class="muted">Zero-config automatic connection to your local OpenDL app.</p>
         </div>
       </div>
-      <div id="connPill" class="pill"><span class="dot"></span><span id="connText">Not tested</span></div>
+      <div id="connPill" class="pill"><span class="dot"></span><span id="connText">Checking…</span></div>
     </div>
 
-    <div class="card">
-      <h2 class="section-title">Connection</h2>
-      <p class="muted" style="margin-bottom:10px">Start the daemon with <code>opendl web</code>, then copy the token from <code>opendl token</code>. Stored only in this extension's local browser storage.</p>
-      <div class="field">
-        <label for="daemonUrl">Daemon URL (loopback only)</label>
-        <input id="daemonUrl" type="url" value="http://127.0.0.1:1700" placeholder="http://127.0.0.1:1700">
-      </div>
-      <div class="field">
-        <label for="token">Daemon token</label>
-        <div class="input-group">
-          <input id="token" type="password" autocomplete="off" placeholder="Paste token from `opendl token`">
-          <button id="toggleToken" class="btn btn-ghost" type="button">Show</button>
-        </div>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2 class="section-title">Download defaults</h2>
-      <div class="row">
-        <div class="field">
-          <label for="queue">Default queue</label>
-          <input id="queue" type="text" value="default" placeholder="default">
-        </div>
-        <div class="field">
-          <label for="destDir">Default destination folder</label>
-          <input id="destDir" type="text" placeholder="Leave empty for OpenDL default">
-        </div>
-      </div>
-      <div class="toggle-row">
-        <div class="toggle-copy">
-          <span class="toggle-label">Send Referer &amp; browser headers</span>
-          <span class="toggle-hint">Helps downloads that require a matching Referer or browser-like headers.</span>
-        </div>
-        <label class="switch">
-          <input id="sendBrowserHeaders" type="checkbox" checked>
-          <span class="slider"></span>
-        </label>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2 class="section-title">Auto-intercept</h2>
+    <div class="glass c-surface card">
+      <h2 class="section-title">Auto-intercept &amp; New Download dialog</h2>
       <div class="toggle-row">
         <div class="toggle-copy">
           <span class="toggle-label">Catch downloads from all sites</span>
-          <span class="toggle-hint">Enabled by default (FDM-style). Pauses &amp; hands new http(s) downloads to OpenDL; resumes in browser if the daemon is offline.</span>
+          <span class="toggle-hint">Automatically starts OpenDL in the background when you click any download link; resumes in the browser if unavailable.</span>
         </div>
         <label class="switch">
           <input id="autoIntercept" type="checkbox" checked>
           <span class="slider"></span>
         </label>
       </div>
-      <div class="row" style="margin-top:8px">
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <span class="toggle-label">Show New Download window before downloading</span>
+          <span class="toggle-hint">Enabled by default (FDM-style). Turn off to start downloads instantly without asking.</span>
+        </div>
+        <label class="switch">
+          <input id="confirmBeforeDownload" type="checkbox" checked>
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <span class="toggle-label">Show desktop notifications</span>
+          <span class="toggle-hint">Notify when a download starts in OpenDL or falls back to the browser.</span>
+        </div>
+        <label class="switch">
+          <input id="showNotifications" type="checkbox" checked>
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="row" style="margin-top:10px">
         <div class="field">
           <label for="minInterceptMB">Minimum size (MB, 0 = all)</label>
-          <input id="minInterceptMB" type="number" min="0" step="1" value="0">
+          <input id="minInterceptMB" class="mono" type="number" min="0" step="1" value="0">
         </div>
         <div class="field">
           <label for="ignoredDomains">Ignored domains (comma-separated)</label>
@@ -82,14 +62,71 @@
       </div>
     </div>
 
-    <div class="card">
+    <div class="glass c-surface card">
+      <h2 class="section-title">Download defaults &amp; site login</h2>
+      <div class="row" style="margin-bottom:8px">
+        <div class="field">
+          <label for="queue">Default queue</label>
+          <input id="queue" type="text" value="default" placeholder="default">
+        </div>
+        <div class="field">
+          <label for="destDir">Default destination folder</label>
+          <input id="destDir" class="mono" type="text" placeholder="Leave empty for OpenDL default">
+        </div>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <span class="toggle-label">Send Referer &amp; browser headers</span>
+          <span class="toggle-hint">Forwards matching Referer, User-Agent, and Sec-Fetch headers to your local OpenDL app.</span>
+        </div>
+        <label class="switch">
+          <input id="sendBrowserHeaders" type="checkbox" checked>
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <span class="toggle-label">Forward site cookies (for logged-in downloads)</span>
+          <span class="toggle-hint">Optional permission (off by default). Needed for downloads behind a login or Cloudflare challenge; encrypted at rest in OpenDL and stripped on cross-origin redirects.</span>
+        </div>
+        <label class="switch">
+          <input id="sendCookies" type="checkbox">
+          <span class="slider"></span>
+        </label>
+      </div>
+    </div>
+
+    <div class="glass c-surface card">
+      <details>
+        <summary>
+          <span>Advanced: Manual connection (optional)</span>
+          <svg class="i" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+        </summary>
+        <p class="muted" style="margin:10px 0 12px">Normally OpenDL connects and starts automatically in the background via Native Messaging — you do not need to enter a token. Use these fields only for custom ports or manual setups.</p>
+        <div class="field">
+          <label for="daemonUrl">Daemon URL (loopback only)</label>
+          <input id="daemonUrl" class="mono" type="url" value="http://127.0.0.1:1700" placeholder="http://127.0.0.1:1700">
+        </div>
+        <div class="field">
+          <label for="token">Daemon token (managed automatically)</label>
+          <div class="input-group">
+            <input id="token" class="mono" type="password" autocomplete="off" placeholder="Managed automatically">
+            <button id="toggleToken" class="glass c-surface btn btn-ghost" type="button">Show</button>
+          </div>
+        </div>
+        <div class="actions" style="margin-top:10px">
+          <button id="test" class="glass c-surface btn" type="button">Test connection</button>
+        </div>
+      </details>
+    </div>
+
+    <div class="glass c-surface card">
       <div class="actions">
-        <button id="save" class="btn btn-primary" type="button">Save settings</button>
-        <button id="test" class="btn" type="button">Test connection</button>
-        <button id="openDashboard" class="btn" type="button">Open Dashboard</button>
+        <button id="save" class="glass c-indigo btn btn-primary" type="button" style="flex:1">Save settings</button>
+        <button id="openDashboard" class="glass c-surface btn" type="button">Open Dashboard</button>
       </div>
       <div id="status" class="status" role="status"></div>
-      <p class="muted" style="margin-top:8px">Privacy note: OpenDL intentionally does not request <code>&lt;all_urls&gt;</code> cookie access, keeping host permissions restricted strictly to loopback addresses.</p>
+      <p class="muted" style="margin-top:10px">Privacy note: Required host permissions remain strictly loopback-only (<code>127.0.0.1</code>, <code>localhost</code>, <code>[::1]</code>). Site cookie forwarding is strictly opt-in and never leaves your machine.</p>
     </div>
   </div>
   <script src="shared.js"></script>

@@ -169,6 +169,18 @@
       </div>
     </div>
 
+    <!-- One-Click Browser Extension Pairing Banner (shown only when extension is detected & unpaired/mismatched) -->
+    <div class="glass c-cyan err-banner" id="extPairBanner">
+      <div style="display:flex;align-items:center;gap:10px;min-width:0">
+        <svg class="i"><use href="#i-key"/></svg>
+        <span id="extPairBannerText" style="font-size:13px;font-weight:600">OpenDL browser extension detected — connect in 1 click (syncs URL &amp; token)</span>
+      </div>
+      <div style="display:flex;gap:8px">
+        <button class="glass c-indigo tb-btn" id="bannerPairExtBtn" type="button" style="height:30px;padding:0 12px">Connect Extension</button>
+        <button class="glass c-surface tb-btn" id="dismissExtBannerBtn" type="button" style="height:30px;padding:0 10px">Dismiss</button>
+      </div>
+    </div>
+
     <!-- Context-Aware Top Toolbar -->
     <header class="glass c-surface top-toolbar boot-inflate">
       <div class="tb-left">
@@ -403,8 +415,10 @@
                   <button class="glass c-indigo tb-btn" id="applyTokenBtn" type="button" style="height:31px;font-size:12px">Sign In</button>
                   <button class="glass c-surface tb-btn" id="logoutBtn" type="button" style="height:31px;font-size:12px">Sign Out</button>
                   <button class="glass c-cyan tb-btn" id="copyTokenBtn" type="button" style="height:31px;font-size:12px"><svg class="i"><use href="#i-copy"/></svg>Copy</button>
+                  <button class="glass c-emerald tb-btn" id="pairExtBtn" type="button" style="height:31px;font-size:12px" title="Sync this daemon URL and token to the OpenDL browser extension in 1 click">Connect Extension</button>
                   <button class="glass c-coral tb-btn" id="rotateTokenBtn" type="button" style="height:31px;font-size:12px" title="Generate and save a new daemon token">Rotate</button>
                 </div>
+                <div id="extPairHint" style="font-size:11.5px;opacity:.7;margin-top:5px"></div>
               </div>
               <div class="set-row">
                 <div><div class="set-row-lbl">Live Telemetry Polling</div><div class="set-row-sub">Pause or resume live browser updates</div></div>

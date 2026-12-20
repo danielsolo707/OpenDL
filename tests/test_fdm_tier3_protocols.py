@@ -303,6 +303,50 @@ class TestNativeMessagingHost(_Temp):
             self.assertTrue(resp2["ok"])
             self.assertTrue(resp2["data"]["snail_mode"])
 
+            # Add a download via native host (verifies origin allowlist + referer/cookie forwarding)
+            import json as _json
+            inp_add = io.BytesIO()
+            outp_add = io.BytesIO()
+            write_native_message(
+                inp_add,
+                {
+                    "cmd": "add",
+                    "url": "https://example.com/native-file.zip",
+                    "referer": "https://example.com/downloads",
+                    "cookie": "sid=NativeTestCookie",
+                    "user_agent": "NativeUA/1.0",
+                },
+            )
+            inp_add.seek(0)
+            self.assertTrue(run_native_host_once(inp_add, outp_add, daemon_url=daemon_url, token="native-secret-tok"))
+            outp_add.seek(0)
+            resp_add = read_native_message(outp_add)
+            self.assertTrue(resp_add["ok"], resp_add)
+            self.assertEqual(len(resp_add["data"]), 1)
+            self.assertNotIn("NativeTestCookie", _json.dumps(resp_add))
+
+            # ensure_daemon and dashboard_url commands via native host
+            inp_ens = io.BytesIO()
+            outp_ens = io.BytesIO()
+            write_native_message(inp_ens, {"cmd": "ensure_daemon"})
+            inp_ens.seek(0)
+            self.assertTrue(run_native_host_once(inp_ens, outp_ens, daemon_url=daemon_url, token="native-secret-tok"))
+            outp_ens.seek(0)
+            resp_ens = read_native_message(outp_ens)
+            self.assertTrue(resp_ens["ok"], resp_ens)
+            self.assertEqual(resp_ens["daemon_url"], daemon_url)
+            self.assertEqual(resp_ens["token"], "native-secret-tok")
+
+            inp_dash = io.BytesIO()
+            outp_dash = io.BytesIO()
+            write_native_message(inp_dash, {"cmd": "dashboard_url"})
+            inp_dash.seek(0)
+            self.assertTrue(run_native_host_once(inp_dash, outp_dash, daemon_url=daemon_url, token="native-secret-tok"))
+            outp_dash.seek(0)
+            resp_dash = read_native_message(outp_dash)
+            self.assertTrue(resp_dash["ok"], resp_dash)
+            self.assertIn("#pair=", resp_dash["url"])
+
             # Unknown command is safely rejected
             inp3 = io.BytesIO()
             outp3 = io.BytesIO()

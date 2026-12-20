@@ -411,14 +411,23 @@ def build_parser() -> argparse.ArgumentParser:
     modep = sub.add_parser("mode", help="set traffic usage profile (high, medium, low, snail)")
     modep.add_argument("profile", choices=["high", "medium", "low", "snail"])
     add_mgr_overrides(modep)
-    nhp = sub.add_parser("native-host", help="run browser extension Native Messaging stdio host or print manifest")
-    nhp.add_argument("--manifest", choices=["chrome", "chromium", "edge", "firefox"], default=None,
+    nhp = sub.add_parser("native-host", help="run browser extension Native Messaging stdio host, print manifest, or install")
+    nhp.add_argument("--manifest", choices=["chrome", "chromium", "edge", "brave", "firefox"], default=None,
                      help="print native messaging host manifest JSON instead of running stdio loop")
+    nhp.add_argument("--install", choices=["all", "chrome", "chromium", "edge", "brave", "firefox"], default=None,
+                     help="install native messaging host manifest and launcher for the current user")
     nhp.add_argument("--extension-id", action="append", default=[],
-                     help="allowed browser extension ID (repeatable, required with --manifest)")
+                     help="allowed browser extension ID (optional; defaults to OpenDL's pinned extension ID)")
     nhp.add_argument("--daemon-url", default=None, help="explicit loopback daemon URL (default: auto-discover)")
     nhp.add_argument("--token", default=None, help="explicit daemon bearer token (default: auto-discover)")
+    nhp.add_argument("--no-auto-start", action="store_true",
+                     help="do not auto-launch the daemon if offline")
     add_mgr_overrides(nhp)
+    setupp = sub.add_parser("setup", help="configure zero-config browser extension auto-wake for Chrome, Edge, Brave, and Firefox")
+    setupp.add_argument("--json", action="store_true")
+    setupp.add_argument("--extension-id", action="append", default=[],
+                        help="optional extra Chrome/Chromium extension ID(s) to allow")
+    add_mgr_overrides(setupp)
     tokp = sub.add_parser("token", help="show active daemon token file or generate a new token")
     tokp.add_argument("--new", action="store_true", help="always print a newly generated token")
     add_mgr_overrides(tokp)
@@ -583,19 +592,53 @@ def main(argv: Optional[list] = None) -> int:
         print(web_daemon.read_token_at(tok_path) or web_daemon.ensure_token_at(tok_path))
         return 0
 
+    if cmd == "setup":
+        from .web.native_host import DEFAULT_CHROME_EXTENSION_ID, install_all_browsers
+        extra_chrome = [DEFAULT_CHROME_EXTENSION_ID] + [
+            e for e in (args.extension_id or []) if e and e != DEFAULT_CHROME_EXTENSION_ID
+        ]
+        res = install_all_browsers(chrome_extension_ids=extra_chrome)
+        if getattr(args, "json", False):
+            _json(res)
+        else:
+            browsers = ", ".join(sorted(res.get("installed", {}).keys()))
+            print(f"OpenDL browser integration configured for: {browsers}")
+            print("Downloads clicked in Chrome/Edge/Brave/Firefox will now auto-start OpenDL with zero token setup.")
+            if res.get("errors"):
+                for b, err in res["errors"].items():
+                    print(f"  warning ({b}): {err}", file=sys.stderr)
+        return 0 if res.get("installed") else 1
+
     if cmd == "native-host":
-        from .web.native_host import generate_native_messaging_manifest, serve_native_host
+        from .web.native_host import (
+            generate_native_messaging_manifest,
+            install_all_browsers,
+            install_native_messaging_host,
+            serve_native_host,
+        )
+        eids = args.extension_id if args.extension_id else None
         if args.manifest:
             try:
-                _json(generate_native_messaging_manifest(args.manifest, extension_ids=args.extension_id))
+                _json(generate_native_messaging_manifest(args.manifest, extension_ids=eids))
                 return 0
             except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+        if getattr(args, "install", None):
+            try:
+                if args.install == "all":
+                    _json(install_all_browsers(chrome_extension_ids=eids))
+                else:
+                    _json(install_native_messaging_host(args.install, extension_ids=eids))
+                return 0
+            except Exception as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 return 2
         return serve_native_host(
             db_path=_resolved_db_path(args),
             daemon_url=args.daemon_url,
             token=args.token,
+            auto_start=not getattr(args, "no_auto_start", False),
         )
 
     if cmd == "service":
@@ -880,6 +923,8 @@ def main(argv: Optional[list] = None) -> int:
 
         if cmd == "web":
             from .web import daemon
+            from .web.native_host import ensure_native_host_registered
+            ensure_native_host_registered()
             try:
                 daemon.validate_bind_policy(
                     args.host, certfile=args.cert, keyfile=args.key, allow_remote=bool(args.allow_remote)
@@ -1093,7 +1138,9 @@ def main(argv: Optional[list] = None) -> int:
         if cmd == "tui":
             from .tui import run_tui
             from .web.daemon import discover_running_daemon
+            from .web.native_host import ensure_native_host_registered
             from .web.remote import RemoteMgr
+            ensure_native_host_registered()
             live = discover_running_daemon(mgr.db_path)
             if live:
                 run_tui(RemoteMgr(live["url"], token=live.get("token")), interval=args.interval)

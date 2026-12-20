@@ -19,23 +19,50 @@ async function readFormSettings() {
     queue: $("queue").value.trim() || "default",
     destDir: $("destDir").value.trim(),
     sendBrowserHeaders: Boolean($("sendBrowserHeaders").checked),
+    sendCookies: Boolean($("sendCookies").checked),
     autoIntercept: Boolean($("autoIntercept").checked),
+    confirmBeforeDownload: Boolean($("confirmBeforeDownload").checked),
+    showNotifications: Boolean($("showNotifications").checked),
     minInterceptMB: Number.isFinite(minMB) && minMB > 0 ? minMB : 0,
     ignoredDomains: $("ignoredDomains").value.trim(),
   };
 }
 
 async function init() {
-  const s = await getSettings();
+  const [s, cookiePerm] = await Promise.all([getSettings(), hasCookiePermission()]);
   $("daemonUrl").value = s.daemonUrl;
   $("token").value = s.token;
   $("queue").value = s.queue;
   $("destDir").value = s.destDir;
   $("sendBrowserHeaders").checked = s.sendBrowserHeaders;
+  $("sendCookies").checked = Boolean(s.sendCookies && cookiePerm);
   $("autoIntercept").checked = s.autoIntercept;
+  $("confirmBeforeDownload").checked = s.confirmBeforeDownload;
+  $("showNotifications").checked = s.showNotifications;
   $("minInterceptMB").value = String(s.minInterceptMB || 0);
   $("ignoredDomains").value = s.ignoredDomains;
+
+  const ready = await ensureDaemonReady({ forceWake: true });
+  if (ready && ready.ok) {
+    $("daemonUrl").value = ready.daemonUrl;
+    $("token").value = ready.token;
+    setConnPill(ready.version ? `Connected · v${ready.version}` : "Connected", "ok");
+  } else {
+    setConnPill("Run `opendl setup`", "err");
+  }
 }
+
+$("sendCookies").addEventListener("change", async () => {
+  const cb = $("sendCookies");
+  if (!cb.checked) return;
+  const granted = await requestCookiePermission();
+  if (!granted) {
+    cb.checked = false;
+    setStatus("Cookie permission was not granted; site cookies remain disabled.", "err");
+  } else {
+    setStatus("Cookie permission granted. Click Save settings to keep it enabled.", "ok");
+  }
+});
 
 $("toggleToken").addEventListener("click", () => {
   const input = $("token");
@@ -47,25 +74,33 @@ $("toggleToken").addEventListener("click", () => {
 $("save").addEventListener("click", async () => {
   try {
     const s = await readFormSettings();
+    if (s.sendCookies) {
+      const okPerm = await hasCookiePermission();
+      if (!okPerm) {
+        const granted = await requestCookiePermission();
+        if (!granted) {
+          s.sendCookies = false;
+          $("sendCookies").checked = false;
+        }
+      }
+    }
     await EXT.storage.local.set({
       daemonUrl: s.daemonUrl,
       queue: s.queue,
       destDir: s.destDir,
       token: s.token,
       sendBrowserHeaders: s.sendBrowserHeaders,
+      sendCookies: s.sendCookies,
       autoIntercept: s.autoIntercept,
+      confirmBeforeDownload: s.confirmBeforeDownload,
+      showNotifications: s.showNotifications,
       minInterceptMB: s.minInterceptMB,
       ignoredDomains: s.ignoredDomains,
     });
     try {
       if (EXT.storage.session) await EXT.storage.session.remove("token");
     } catch (_) {}
-    setStatus(
-      s.token
-        ? "Saved. Token stored in this extension's local browser storage."
-        : "Saved without a token.",
-      "ok"
-    );
+    setStatus("Settings saved.", "ok");
   } catch (e) {
     setStatus(e.message, "err");
   }
@@ -84,10 +119,9 @@ $("test").addEventListener("click", async () => {
   }
 });
 
-$("openDashboard").addEventListener("click", () => {
+$("openDashboard").addEventListener("click", async () => {
   try {
-    const url = normalizeDaemon($("daemonUrl").value);
-    EXT.tabs.create({ url: url + "/" });
+    await openSignedInDashboard();
   } catch (e) {
     setStatus(e.message, "err");
   }

@@ -85,6 +85,7 @@ class _TuiState:
         self.theme_override: Optional[str] = None
         self.web_server = None
         self.web_url: Optional[str] = None
+        self.web_pair_code: Optional[str] = None
         self.toast: str = ""
         self.toast_until: float = 0.0
         self.hitboxes: list = []  # (row_1based, x0_1based, x1_1based, hit_tuple)
@@ -238,9 +239,23 @@ def _settings_rows(mgr, state: _TuiState, cfg: dict) -> list[dict]:
         rows.append({
             "key": "web_server",
             "label": "Local Web Dashboard",
-            "val": f"RUNNING at {state.web_url}" if state.web_server else "STOPPED (Enter to start)",
+            "val": f"RUNNING at {state.web_url}" if state.web_server else "STOPPED (Enter to start on :1700)",
             "kind": "action",
         })
+    else:
+        remote_url = getattr(mgr, "base", None) or "http://127.0.0.1:1700"
+        rows.append({
+            "key": "web_server",
+            "label": "Connected Daemon",
+            "val": str(remote_url),
+            "kind": "action",
+        })
+    rows.append({
+        "key": "daemon_token",
+        "label": "Daemon Token & Extension",
+        "val": "View / Copy token & browser URL",
+        "kind": "action",
+    })
     return rows
 
 
@@ -713,7 +728,52 @@ def _toggle_seq_mode(mgr, state: _TuiState) -> None:
         state.notify(f"Parallel mode ON (up to {mgr.max_concurrent} at once)")
 
 
+def _open_daemon_token_modal(mgr, state: _TuiState) -> ModalState:
+    """Show the active daemon URL and bearer token with one-key copy and dashboard launch."""
+    from ..web.daemon import DEFAULT_DAEMON_PORT, _token_path, ensure_token
+
+    tok = ""
+    tok_path = ""
+    if hasattr(mgr, "worker_id"):
+        tok = ensure_token(mgr)
+        tok_path = _token_path(mgr)
+        url = state.web_url or f"http://127.0.0.1:{DEFAULT_DAEMON_PORT}/"
+        status_txt = f"RUNNING ({url})" if state.web_server else f"STOPPED (press [o] or start Local Web Dashboard on :{DEFAULT_DAEMON_PORT})"
+    else:
+        tok = str(getattr(mgr, "token", None) or "")
+        base = str(getattr(mgr, "base", None) or f"http://127.0.0.1:{DEFAULT_DAEMON_PORT}").rstrip("/") + "/"
+        url = base
+        status_txt = f"CONNECTED ({url})"
+
+    rows = [
+        ("Daemon URL", url),
+        ("Status", status_txt),
+        ("Bearer Token", tok or "(not set)"),
+    ]
+    if tok_path:
+        rows.append(("Token File", tok_path))
+    rows.append((
+        "Extension Setup",
+        "Open Dashboard ([o]) & click 'Connect Extension', or copy Token ([y]) into Extension Options.",
+    ))
+    btns = [
+        {"label": "Copy Token", "hotkey": "y", "cmd": "copy_daemon_token"},
+        {"label": "Copy URL", "hotkey": "u", "cmd": "copy_daemon_url"},
+        {"label": "Open Dashboard", "hotkey": "o", "cmd": "open_dashboard_browser"},
+    ]
+    return ModalState(
+        kind="detail",
+        action_id="daemon_token",
+        title="Daemon Token & Browser Extension",
+        payload={"rows": rows, "token": tok, "url": url},
+        items=btns,
+    )
+
+
 def _start_stop_local_web(mgr, state: _TuiState) -> None:
+    if not hasattr(mgr, "worker_id"):
+        state.modal = _open_daemon_token_modal(mgr, state)
+        return
     if state.web_server is not None:
         try:
             state.web_server.shutdown()
@@ -728,19 +788,44 @@ def _start_stop_local_web(mgr, state: _TuiState) -> None:
             pass
         state.web_server = None
         state.web_url = None
+        state.web_pair_code = None
         state.notify("Web Dashboard stopped")
         return
     try:
-        from ..web.daemon import _ReuseThreadingHTTPServer, _make_handler, ensure_token, write_daemon_info
+        import secrets as _secrets
+        from ..web.daemon import (
+            DEFAULT_DAEMON_PORT,
+            _ReuseThreadingHTTPServer,
+            _make_handler,
+            ensure_token,
+            write_daemon_info,
+        )
         tok = ensure_token(mgr)
-        httpd = _ReuseThreadingHTTPServer(("127.0.0.1", 0), _make_handler(mgr, tok))
+        pair_code = _secrets.token_urlsafe(24)
+        handler_cls = _make_handler(mgr, tok, pair_code=pair_code)
+        used_fallback = False
+        try:
+            httpd = _ReuseThreadingHTTPServer(("127.0.0.1", DEFAULT_DAEMON_PORT), handler_cls)
+        except OSError:
+            httpd = _ReuseThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+            used_fallback = True
         port = httpd.server_address[1]
         if getattr(mgr, "db_path", None):
             write_daemon_info(mgr, "127.0.0.1", port, "http")
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         state.web_server = httpd
         state.web_url = f"http://127.0.0.1:{port}/"
-        state.notify(f"Web Dashboard running: http://127.0.0.1:{port}/ (token in opendl.token)", ttl=8.0)
+        state.web_pair_code = pair_code
+        if used_fallback:
+            state.notify(
+                f"Web Dashboard: http://127.0.0.1:{port}/ (:{DEFAULT_DAEMON_PORT} busy · open 'Daemon Token & Extension' to pair)",
+                ttl=8.0,
+            )
+        else:
+            state.notify(
+                f"Web Dashboard running at http://127.0.0.1:{port}/ · open 'Daemon Token & Extension' to view/copy token",
+                ttl=8.0,
+            )
     except Exception as e:
         state.notify(f"Could not start Web Dashboard: {e}")
 
@@ -855,6 +940,39 @@ def _execute_command(mgr, state: _TuiState, cmd: str, data: dict) -> None:
         if job is not None and job.url:
             ok = _write_clipboard(job.url)
             state.notify("URL copied to clipboard" if ok else "clipboard unavailable on this system")
+    elif cmd == "copy_daemon_token":
+        tok = str(data.get("token") or "")
+        if not tok and hasattr(mgr, "worker_id"):
+            from ..web.daemon import ensure_token
+            tok = ensure_token(mgr)
+        if tok:
+            ok = _write_clipboard(tok)
+            state.notify("Daemon token copied to clipboard" if ok else f"Token: {tok}")
+        else:
+            state.notify("No daemon token available")
+    elif cmd == "copy_daemon_url":
+        url = str(data.get("url") or state.web_url or getattr(mgr, "base", "") or "")
+        if url:
+            ok = _write_clipboard(url)
+            state.notify(f"URL copied: {url}" if ok else f"URL: {url}")
+    elif cmd == "open_dashboard_browser":
+        import webbrowser as _wb
+        from urllib.parse import quote as _quote
+        if hasattr(mgr, "worker_id") and state.web_server is None:
+            _start_stop_local_web(mgr, state)
+        target = state.web_url or str(data.get("url") or getattr(mgr, "base", "") or "")
+        if target:
+            open_url = target
+            if state.web_pair_code:
+                open_url = f"{target.rstrip('/')}/#pair={_quote(state.web_pair_code, safe='')}"
+                state.web_pair_code = None
+            try:
+                opened = bool(_wb.open(open_url))
+            except Exception:
+                opened = False
+            state.notify(f"Opened {target}" if opened else f"Open {target} in your browser")
+            if state.modal is not None and state.modal.action_id == "daemon_token":
+                state.modal = _open_daemon_token_modal(mgr, state)
     elif cmd == "open_delete":
         ids = sorted(state.marked) if state.marked else ([data.get("job_id") or (sel_job.id if sel_job else "")] if (data.get("job_id") or sel_job) else [])
         ids = [i for i in ids if i]
@@ -1201,6 +1319,8 @@ def _handle_settings_key(mgr, state: _TuiState, key: str) -> bool:
             state.modal = _open_table_options(state)
         elif sk == "web_server" and key in ("\r", "\n", " "):
             _start_stop_local_web(mgr, state)
+        elif sk == "daemon_token" and key in ("\r", "\n", " "):
+            state.modal = _open_daemon_token_modal(mgr, state)
     return True
 
 

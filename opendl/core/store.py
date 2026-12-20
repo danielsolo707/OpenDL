@@ -246,6 +246,12 @@ class Store:
                     pol = parsed
             except Exception:
                 pol = None
+        raw_meta = json.loads(r["meta"] or "{}")
+        if isinstance(raw_meta, dict) and is_encrypted(raw_meta.get("cookie")):
+            try:
+                raw_meta["cookie"] = self._secrets.decrypt_str(raw_meta["cookie"], aad=f"job:{r['id']}:cookie")
+            except Exception:
+                raw_meta.pop("cookie", None)
         return Job(
             id=r["id"], url=r["url"], filename=r["filename"], dest=r["dest"],
             status=Status(r["status"]), priority=r["priority"], queue=r["queue"],
@@ -255,13 +261,17 @@ class Store:
             retries=r["retries"], checksum_type=r["checksum_type"], checksum=r["checksum"],
             category=r["category"], schedule_id=r["schedule_id"], created=r["created"],
             started=r["started"], finished=r["finished"], error=r["error"],
-            meta=json.loads(r["meta"] or "{}"),
+            meta=raw_meta,
             worker=r["worker"], heartbeat=r["heartbeat"] or 0.0,
             origin_policy=pol,
         )
 
     def upsert_job(self, job: Job) -> None:
         pol_json = json.dumps(job.origin_policy) if isinstance(job.origin_policy, dict) and job.origin_policy else None
+        meta_to_store = dict(job.meta) if isinstance(job.meta, dict) else {}
+        raw_ck = meta_to_store.get("cookie")
+        if isinstance(raw_ck, str) and raw_ck and not is_encrypted(raw_ck):
+            meta_to_store["cookie"] = self._secrets.encrypt_str(raw_ck, aad=f"job:{job.id}:cookie")
         with self.lock:
             self.db.execute(
                 """INSERT INTO jobs (id,url,filename,dest,status,priority,queue,protocol,backend,
@@ -283,7 +293,7 @@ class Store:
                  job.protocol, job.backend, job.total, job.downloaded, job.speed, job.connections,
                  job.speed_limit, job.retries, job.checksum_type, job.checksum, job.category,
                  job.schedule_id, job.created, job.started, job.finished, job.error,
-                 json.dumps(job.meta), job.worker, job.heartbeat, pol_json),
+                 json.dumps(meta_to_store), job.worker, job.heartbeat, pol_json),
             )
             self.db.commit()
 

@@ -13,11 +13,15 @@ SOURCE = ROOT / "extension"
 ASSETS = (
     "shared.js",
     "background.js",
+    "content_pair.js",
+    "overlay_dialog.js",
     "style.css",
     "popup.html",
     "popup.js",
     "options.html",
     "options.js",
+    "confirm.html",
+    "confirm.js",
     "icons/icon-16.png",
     "icons/icon-48.png",
     "icons/icon-128.png",
@@ -30,6 +34,8 @@ REQUIRED_HOST_PERMISSIONS = {
     "http://127.0.0.1/*",
     "http://localhost/*",
     "http://[::1]/*",
+    "http://*/*",
+    "https://*/*",
 }
 
 
@@ -37,17 +43,34 @@ def validate_manifest(browser: str, manifest: dict) -> None:
     if manifest.get("manifest_version") != 3:
         raise ValueError(f"{browser}: manifest_version must be 3")
     perms = set(manifest.get("permissions") or [])
-    for needed in ("contextMenus", "storage", "activeTab", "downloads", "alarms"):
+    for needed in ("contextMenus", "storage", "activeTab", "downloads", "alarms", "notifications", "nativeMessaging", "scripting"):
         if needed not in perms:
             raise ValueError(f"{browser}: missing permission {needed!r}")
     hosts = set(manifest.get("host_permissions") or [])
     missing = REQUIRED_HOST_PERMISSIONS - hosts
     if missing:
-        raise ValueError(f"{browser}: missing loopback host_permissions: {sorted(missing)}")
-    if any(not p.startswith(("http://127.0.0.1/", "http://localhost/", "http://[::1]/")) for p in hosts):
-        raise ValueError(f"{browser}: host_permissions must be loopback-only")
+        raise ValueError(f"{browser}: missing required host_permissions: {sorted(missing)}")
+    extra = hosts - REQUIRED_HOST_PERMISSIONS
+    if extra:
+        raise ValueError(f"{browser}: unexpected host_permissions: {sorted(extra)}")
+    for cs in manifest.get("content_scripts") or []:
+        matches = set(cs.get("matches") or [])
+        scripts = list(cs.get("js") or [])
+        if scripts == ["content_pair.js"]:
+            if not matches or any(
+                not m.startswith(("http://127.0.0.1/", "http://localhost/", "http://[::1]/"))
+                for m in matches
+            ):
+                raise ValueError(f"{browser}: content_pair.js matches must be loopback-only")
+        elif scripts == ["overlay_dialog.js"]:
+            if matches != {"http://*/*", "https://*/*"} or cs.get("all_frames") is not False:
+                raise ValueError(f"{browser}: overlay_dialog.js must match http(s) top frames only")
+        else:
+            raise ValueError(f"{browser}: unexpected content_scripts entry: {scripts!r}")
     bg = manifest.get("background") or {}
     if browser == "chrome":
+        if not manifest.get("key"):
+            raise ValueError("chrome: manifest must include a fixed public 'key' for deterministic Extension ID")
         if bg.get("service_worker") != "background.js":
             raise ValueError("chrome: background.service_worker must be background.js")
         if "scripts" in bg:

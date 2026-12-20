@@ -44,8 +44,9 @@ opendl web
 
 - On a headless machine or if the browser should not open: `opendl web --no-open` (or set `OPENDL_NO_BROWSER=1`).
 - If OpenDL is already running on the same port, `opendl web` prints its URL and opens the running dashboard instead of crashing with a port conflict.
-- If the dashboard asks for the token again later: run `opendl token` and paste it into the sign-in dialog. Browser sessions are held in memory and reset when the daemon restarts.
-- To replace a token: `opendl token --new` (rotates the token of a running daemon automatically).
+- If the dashboard asks for the token again later: run `opendl token` (or check **Settings → Daemon Token & Extension** in the TUI) and paste it into the sign-in dialog. Browser sessions are held in memory and reset when the daemon restarts.
+- **Zero-config browser extension (auto-wake, no token setup):** run `opendl setup` once (or let `install.ps1` / `install.sh` / `opendl web` do it automatically) and load the browser extension ([extension/README.md](../extension/README.md)). Clicking any download link in Chrome/Edge/Brave/Firefox will automatically wake OpenDL in the background and pop up the **Start Download** window immediately — no server to start manually and no token to copy-paste! Clicking **Dashboard** in the extension popup opens the Web Dashboard already signed in.
+- To replace a token: `opendl token --new` (rotates the token of a running daemon automatically) or click **Rotate** in Dashboard Settings (auto-syncs an open paired extension).
 - Open a downloaded file's location directly from the dashboard Inspector with **Open Folder** (local loopback daemon only).
 
 ## First download

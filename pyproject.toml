@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opendl-cli"
-version = "0.1.0"
+version = "0.1.1"
 description = "OpenDL — unified terminal download manager (pure-stdlib core; optional aria2c/yt-dlp/qBittorrent backends)"
 readme = "README.md"
 license = "LicenseRef-MITNC-1.0"
@@ -46,6 +46,9 @@ Changelog = "https://github.com/danielsolo707/OpenDL/blob/main/CHANGELOG.md"
 [project.scripts]
 opendl = "opendl.cli:main"
 opendl-mcp = "opendl.mcp.server:main"
+
+[project.gui-scripts]
+opendl-native-host = "opendl.web.native_host:main"
 
 [tool.setuptools]
 packages = [

@@ -8,7 +8,8 @@ Please report suspected vulnerabilities privately to the maintainer through GitH
 
 - A daemon token is effectively shell-level control over the user account running OpenDL. Protect it like an SSH key.
 - The daemon binds to loopback by default. Non-loopback binds require TLS and explicit opt-in.
-- Dashboard browser sessions use HttpOnly SameSite cookies; API clients use bearer tokens. Query-string tokens are rejected.
+- Dashboard browser sessions use HttpOnly SameSite cookies; API clients use bearer tokens. Query-string tokens are rejected. `POST /api/token_reveal` (used for 1-click extension pairing and clipboard copy) is loopback-only (`403` when `--allow-remote` or non-loopback) and requires session authentication plus `X-OpenDL-CSRF: 1` and same-origin checks.
+- Per-job cookies forwarded from the browser extension (when the user opts into the optional `cookies` permission) are encrypted at rest in SQLite (`enc:v1:`), redacted from `Job.to_dict()` and API/MCP responses, and stripped across cross-origin redirects.
 - MCP defaults to the internal HTTP backend, redacted DTOs, resource caps, path confinement, and persisted origin policy. External backends are explicit opt-in and expand the attack surface.
 - Stored domain credentials are encrypted at rest, but OpenDL cannot defend against hostile code already running as the same OS user.
 - DNS rebinding remains a documented residual risk for URL fetching because the standard library resolver does not pin validated IPs into the connection.

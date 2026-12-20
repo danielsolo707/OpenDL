@@ -31,6 +31,7 @@ _TOKEN_FILE = "opendl.token"
 _SESSION_COOKIE = "opendl_session"
 _MAX_SESSIONS = 64
 _PAIR_TTL = 120.0
+DEFAULT_DAEMON_PORT = 1700
 _ALLOWED_DAEMON_META_KEYS = {
     "origin",
     "actor",
@@ -41,6 +42,8 @@ _ALLOWED_DAEMON_META_KEYS = {
     "aria2_args",
     "browser_headers",
     "referer",
+    "cookie",
+    "user_agent",
 }
 _ALLOWED_DAEMON_ORIGINS = {"human", "web", "cli", "api"}
 MAX_BODY = 1024 * 1024  # 1 MiB is plenty for JSON commands
@@ -160,6 +163,20 @@ def _sanitize_daemon_meta(raw_meta, body: dict, *, allow_exec_hooks: bool) -> di
             if urlparse(ref_s).scheme.lower() not in ("http", "https"):
                 raise _BadRequest("meta.referer must use http or https")
             out["referer"] = ref_s
+
+    if "cookie" in meta_in and meta_in["cookie"] is not None:
+        ck_s = str(meta_in["cookie"]).strip()
+        if ck_s:
+            if "\r" in ck_s or "\n" in ck_s or "\x00" in ck_s or len(ck_s) > 16384:
+                raise _BadRequest("meta.cookie is invalid")
+            out["cookie"] = ck_s
+
+    if "user_agent" in meta_in and meta_in["user_agent"] is not None:
+        ua_s = str(meta_in["user_agent"]).strip()
+        if ua_s:
+            if "\r" in ua_s or "\n" in ua_s or "\x00" in ua_s or len(ua_s) > 512:
+                raise _BadRequest("meta.user_agent is invalid")
+            out["user_agent"] = ua_s
 
     return out
 
@@ -411,6 +428,312 @@ def _job_with_segments(job) -> dict:
     return d
 
 
+def _free_disk_bytes(target: str) -> int:
+    """Return free bytes on the filesystem containing `target` (walking up to nearest existing parent)."""
+    try:
+        cur = os.path.abspath(os.path.expanduser(target))
+        while cur and not os.path.exists(cur):
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        if cur and os.path.exists(cur):
+            return int(shutil.disk_usage(cur).free)
+    except OSError:
+        pass
+    return 0
+
+
+def _preset_folders(default_dir: str) -> list[str]:
+    """Return existing common save folders (default download dir first)."""
+    home = os.path.abspath(os.path.expanduser("~"))
+    cands = [
+        os.path.abspath(os.path.expanduser(default_dir)),
+        os.path.join(home, "Downloads"),
+        os.path.join(home, "Desktop"),
+        os.path.join(home, "Documents"),
+        os.path.join(home, "Videos"),
+    ]
+    out: list[str] = []
+    seen: set[str] = set()
+    for p in cands:
+        key = os.path.normcase(p)
+        if key in seen:
+            continue
+        if os.path.isdir(p) or p == cands[0]:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def _pick_folder_win32(initial_dir: str) -> str:
+    """Open the modern Windows 10/11 Explorer 'Select Folder' dialog (IFileOpenDialog + AllowDark)."""
+    if sys.platform != "win32":
+        return ""
+    import ctypes
+    import uuid as _uuid
+    from ctypes import wintypes
+
+    result_box: list[str] = [""]
+
+    def _run_sta() -> None:
+        try:
+            ux = ctypes.WinDLL("uxtheme", use_last_error=True)
+            set_pref = ux[135]  # SetPreferredAppMode(AllowDark=1)
+            set_pref.argtypes = [ctypes.c_int]
+            set_pref.restype = ctypes.c_int
+            set_pref(1)
+        except Exception:
+            pass
+
+        ole32 = ctypes.OleDLL("ole32")
+        shell32 = ctypes.OleDLL("shell32")
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ole32.CoTaskMemFree.restype = None
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", wintypes.DWORD),
+                ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        def _guid(s: str) -> _GUID:
+            return _GUID.from_buffer_copy(_uuid.UUID(s).bytes_le)
+
+        clsid_open = _guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")
+        iid_open = _guid("d57c7288-d4ad-4768-be02-9d969532d960")
+        iid_shell_item = _guid("43826d1e-e718-42ee-bc55-a1e261c37bfe")
+
+        # Initialize STA COM apartment on this dedicated worker thread.
+        hr_init = ole32.CoInitializeEx(None, 0x2)
+        did_init = hr_init in (0, 1)
+        p_dlg = ctypes.c_void_p()
+        try:
+            hr = ole32.CoCreateInstance(
+                ctypes.byref(clsid_open),
+                None,
+                0x17,  # CLSCTX_ALL
+                ctypes.byref(iid_open),
+                ctypes.byref(p_dlg),
+            )
+            if hr != 0 or not p_dlg.value:
+                return
+            vtbl = ctypes.cast(
+                ctypes.cast(p_dlg, ctypes.POINTER(ctypes.c_void_p))[0],
+                ctypes.POINTER(ctypes.c_void_p),
+            )
+            fn_release = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)(vtbl[2])
+            fn_show = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.HWND)(vtbl[3])
+            fn_set_opts = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.DWORD)(vtbl[9])
+            fn_get_opts = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD))(vtbl[10])
+            fn_set_folder = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)(vtbl[12])
+            fn_set_title = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.LPCWSTR)(vtbl[17])
+            fn_get_result = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(vtbl[20])
+            try:
+                opts = wintypes.DWORD(0)
+                fn_get_opts(p_dlg, ctypes.byref(opts))
+                # FOS_PICKFOLDERS (0x20) | FOS_FORCEFILESYSTEM (0x40) | FOS_PATHMUSTEXIST (0x800)
+                fn_set_opts(p_dlg, opts.value | 0x20 | 0x40 | 0x800)
+                fn_set_title(p_dlg, "Select Folder")
+
+                if initial_dir and os.path.isdir(initial_dir):
+                    p_init = ctypes.c_void_p()
+                    try:
+                        shell32.SHCreateItemFromParsingName(
+                            ctypes.c_wchar_p(initial_dir),
+                            None,
+                            ctypes.byref(iid_shell_item),
+                            ctypes.byref(p_init),
+                        )
+                    except OSError:
+                        p_init = ctypes.c_void_p()
+                    if p_init.value:
+                        try:
+                            fn_set_folder(p_dlg, p_init)
+                        finally:
+                            iv = ctypes.cast(
+                                ctypes.cast(p_init, ctypes.POINTER(ctypes.c_void_p))[0],
+                                ctypes.POINTER(ctypes.c_void_p),
+                            )
+                            ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)(iv[2])(p_init)
+
+                owner = user32.GetForegroundWindow()
+                hr_show = fn_show(p_dlg, owner)
+                if hr_show != 0:
+                    return
+                p_res = ctypes.c_void_p()
+                if fn_get_result(p_dlg, ctypes.byref(p_res)) == 0 and p_res.value:
+                    rv = ctypes.cast(
+                        ctypes.cast(p_res, ctypes.POINTER(ctypes.c_void_p))[0],
+                        ctypes.POINTER(ctypes.c_void_p),
+                    )
+                    fn_item_release = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)(rv[2])
+                    fn_get_name = ctypes.WINFUNCTYPE(
+                        ctypes.c_long, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)
+                    )(rv[5])
+                    try:
+                        p_str = ctypes.c_void_p()
+                        if fn_get_name(p_res, 0x80058000, ctypes.byref(p_str)) == 0 and p_str.value:
+                            try:
+                                result_box[0] = ctypes.wstring_at(p_str.value)
+                            finally:
+                                ole32.CoTaskMemFree(p_str)
+                    finally:
+                        fn_item_release(p_res)
+            finally:
+                fn_release(p_dlg)
+        except Exception:
+            pass
+        finally:
+            if did_init:
+                ole32.CoUninitialize()
+
+    t = threading.Thread(target=_run_sta, daemon=True)
+    t.start()
+    t.join(timeout=180.0)
+    return result_box[0].strip()
+
+
+def _pick_folder_native(initial_dir: Optional[str] = None) -> str:
+    """Open the OS native folder selection dialog on the local machine."""
+    init = os.path.abspath(os.path.expanduser(initial_dir)) if initial_dir else os.path.expanduser("~")
+    if not os.path.isdir(init):
+        init = os.path.expanduser("~")
+    if sys.platform == "win32":
+        return _pick_folder_win32(init)
+    if sys.platform == "darwin":
+        res = subprocess.run(
+            ["osascript", "-e", 'POSIX path of (choose folder with prompt "Select Folder")'],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        return (res.stdout or "").strip().rstrip("/")
+    for cmd in (
+        ["zenity", "--file-selection", "--directory", f"--filename={init}/"],
+        ["kdialog", "--getexistingdirectory", init],
+    ):
+        if shutil.which(cmd[0]):
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            return (res.stdout or "").strip()
+    return ""
+
+
+def _inspect_duplicate(
+    mgr: DownloadManager,
+    url: str,
+    dest_dir: Optional[str] = None,
+    filename: Optional[str] = None,
+) -> dict:
+    """Inspect whether `url` or `(dest_dir, filename)` already exists in OpenDL or on disk."""
+    from ..core.probe import sanitize_filename as _sanitize_fn
+
+    out_dir = os.path.abspath(os.path.expanduser(dest_dir or mgr.download_dir or "."))
+    clean_fn = _sanitize_fn(filename) if (filename and str(filename).strip()) else ""
+
+    dir_job = mgr._pick_duplicate_match(url, out_dir) if url else None
+    any_job = mgr._pick_duplicate_match(url, None) if url else None
+
+    disk_path = os.path.join(out_dir, clean_fn) if clean_fn else ""
+    disk_exists = bool(disk_path and os.path.isfile(disk_path))
+    disk_size = 0
+    if disk_exists:
+        try:
+            disk_size = os.path.getsize(disk_path)
+        except OSError:
+            disk_size = 0
+
+    # 1) Same URL already active or queued anywhere
+    active_job = dir_job if (dir_job and dir_job.status in (Status.ACTIVE, Status.QUEUED)) else (
+        any_job if (any_job and any_job.status in (Status.ACTIVE, Status.QUEUED)) else None
+    )
+    if active_job is not None:
+        job_fn = clean_fn or active_job.filename or "download"
+        suggested = os.path.basename(mgr._unique_dest(out_dir, job_fn))
+        return {
+            "exists": True,
+            "kind": "active",
+            "job_id": active_job.id,
+            "status": active_job.status.value,
+            "progress": active_job.progress,
+            "existing_path": active_job.dest or "",
+            "existing_size": active_job.total or active_job.downloaded,
+            "filename": job_fn,
+            "suggested_name": suggested,
+        }
+
+    # 2) Same URL incomplete (paused / failed / canceled) in target folder
+    if dir_job is not None and dir_job.status in (Status.PAUSED, Status.FAILED, Status.CANCELED):
+        job_dest = dir_job.dest or ""
+        same_target = (
+            not disk_path
+            or not job_dest
+            or os.path.normcase(os.path.abspath(job_dest)) == os.path.normcase(os.path.abspath(disk_path))
+        )
+        if same_target:
+            job_fn = clean_fn or dir_job.filename or "download"
+            suggested = os.path.basename(mgr._unique_dest(out_dir, job_fn))
+            return {
+                "exists": True,
+                "kind": "incomplete",
+                "job_id": dir_job.id,
+                "status": dir_job.status.value,
+                "progress": dir_job.progress,
+                "existing_path": job_dest,
+                "existing_size": dir_job.downloaded,
+                "filename": job_fn,
+                "suggested_name": suggested,
+            }
+
+    # 3) Same URL already completed in target folder (matching target file)
+    if dir_job is not None and dir_job.status == Status.COMPLETED:
+        job_dest = dir_job.dest or ""
+        job_file_exists = bool(job_dest and os.path.isfile(job_dest))
+        same_target = (
+            not disk_path
+            or (job_dest and os.path.normcase(os.path.abspath(job_dest)) == os.path.normcase(os.path.abspath(disk_path)))
+        )
+        if job_file_exists and same_target:
+            job_fn = clean_fn or dir_job.filename or os.path.basename(job_dest) or "download"
+            suggested = os.path.basename(mgr._unique_dest(out_dir, job_fn))
+            ex_size = dir_job.total or dir_job.downloaded
+            try:
+                ex_size = os.path.getsize(job_dest)
+            except OSError:
+                pass
+            return {
+                "exists": True,
+                "kind": "completed",
+                "job_id": dir_job.id,
+                "status": dir_job.status.value,
+                "progress": 100.0,
+                "existing_path": job_dest,
+                "existing_size": ex_size,
+                "filename": job_fn,
+                "suggested_name": suggested,
+            }
+
+    # 4) Existing file with the same name on disk (any origin)
+    if disk_exists and clean_fn:
+        suggested = os.path.basename(mgr._unique_dest(out_dir, clean_fn))
+        return {
+            "exists": True,
+            "kind": "file_exists",
+            "job_id": None,
+            "status": "completed",
+            "progress": 100.0,
+            "existing_path": disk_path,
+            "existing_size": disk_size,
+            "filename": clean_fn,
+            "suggested_name": suggested,
+        }
+
+    return {"exists": False}
+
+
 def _open_path_in_file_manager(target: str) -> str:
     """Reveal a downloaded file or open a folder without executing the file."""
     path = os.path.abspath(target)
@@ -462,7 +785,7 @@ def _bind_error_message(host: str, port: int, exc: OSError) -> str:
 def serve(
     mgr: DownloadManager,
     host: str = "127.0.0.1",
-    port: int = 1700,
+    port: int = DEFAULT_DAEMON_PORT,
     token: str | None = None,
     certfile: str | None = None,
     keyfile: str | None = None,
@@ -866,6 +1189,96 @@ def _make_handler(
                         extra_headers=[("Set-Cookie", _session_cookie_header("", clear=True))],
                     )
                     return
+                if path == "/api/auth/mint_pair":
+                    if auth_kind != "bearer" or allow_remote or not is_loopback_host(str(self.client_address[0])):
+                        raise _Forbidden("mint_pair requires bearer auth on a local loopback daemon")
+                    new_code = secrets.token_urlsafe(24)
+                    with token_lock:
+                        pair_state["code"] = new_code
+                        pair_state["expires_at"] = time.monotonic() + _PAIR_TTL
+                        pair_state["used"] = False
+                    scheme_lbl = "https" if secure_cookie else "http"
+                    host_hdr = (self.headers.get("Host") or "").strip()
+                    if host_hdr:
+                        daemon_origin = f"{scheme_lbl}://{host_hdr}"
+                    else:
+                        srv_port = int(getattr(self.server, "server_port", DEFAULT_DAEMON_PORT))
+                        daemon_origin = f"{scheme_lbl}://127.0.0.1:{srv_port}"
+                    pair_url = f"{daemon_origin}/#pair={quote(new_code, safe='')}"
+                    self._send({"ok": True, "code": new_code, "url": pair_url, "daemon_url": daemon_origin})
+                    return
+                if path == "/api/probe":
+                    raw_url = str(body.get("url") or "").strip()
+                    if not raw_url or urlparse(raw_url).scheme.lower() not in ("http", "https"):
+                        raise _BadRequest("valid http(s) url is required")
+                    meta = _sanitize_daemon_meta(body.get("meta"), body, allow_exec_hooks=False)
+                    hdrs: dict[str, str] = {}
+                    if meta.get("referer"):
+                        hdrs["Referer"] = meta["referer"]
+                    if meta.get("user_agent"):
+                        hdrs["User-Agent"] = meta["user_agent"]
+                    if meta.get("cookie"):
+                        hdrs["Cookie"] = meta["cookie"]
+                    from ..core.probe import probe as _probe_url
+                    pinfo = _probe_url(
+                        raw_url,
+                        headers=hdrs or None,
+                        timeout=8,
+                        auth=mgr.auth,
+                        proxy_mode=getattr(mgr, "proxy_mode", "system"),
+                        proxy_url=getattr(mgr, "proxy_url", "") or None,
+                        retries=0,
+                    )
+                    target_dir = str(body.get("dest_dir") or mgr.download_dir or ".")
+                    probe_fn = pinfo.filename or (str(body.get("filename") or "").strip() or None)
+                    dup_info = _inspect_duplicate(mgr, raw_url, target_dir, probe_fn)
+                    self._send({
+                        "ok": True,
+                        "data": {
+                            "url": raw_url,
+                            "final_url": pinfo.final_url,
+                            "filename": pinfo.filename,
+                            "size": pinfo.size,
+                            "content_type": pinfo.content_type,
+                            "supports_ranges": bool(pinfo.supports_ranges),
+                            "download_dir": mgr.download_dir,
+                            "free_disk_bytes": _free_disk_bytes(target_dir),
+                            "presets": _preset_folders(mgr.download_dir),
+                            "duplicate": dup_info,
+                        },
+                    })
+                    return
+                if path == "/api/check_duplicate":
+                    if allow_remote or not is_loopback_host(str(self.client_address[0])):
+                        raise _Forbidden("check_duplicate is only available on a local loopback daemon")
+                    chk_url = str(body.get("url") or "").strip()
+                    chk_dir = str(body.get("dest_dir") or mgr.download_dir or ".")
+                    chk_fn = str(body.get("filename") or "").strip() or None
+                    dup_info = _inspect_duplicate(mgr, chk_url, chk_dir, chk_fn)
+                    self._send({"ok": True, "data": dup_info})
+                    return
+                if path == "/api/disk_free":
+                    if allow_remote or not is_loopback_host(str(self.client_address[0])):
+                        raise _Forbidden("disk_free is only available on a local loopback daemon")
+                    target_dir = str(body.get("path") or mgr.download_dir or ".")
+                    self._send({
+                        "ok": True,
+                        "path": os.path.abspath(os.path.expanduser(target_dir)),
+                        "free_disk_bytes": _free_disk_bytes(target_dir),
+                        "presets": _preset_folders(mgr.download_dir),
+                    })
+                    return
+                if path == "/api/pick_folder":
+                    if allow_remote or not is_loopback_host(str(self.client_address[0])):
+                        raise _Forbidden("pick_folder is only available on a local loopback daemon")
+                    init_dir = str(body.get("initial_dir") or mgr.download_dir or "")
+                    chosen = _pick_folder_native(init_dir)
+                    self._send({
+                        "ok": True,
+                        "path": chosen,
+                        "free_disk_bytes": _free_disk_bytes(chosen or mgr.download_dir),
+                    })
+                    return
                 if path == "/api/add":
                     raw_urls = body.get("urls")
                     if isinstance(raw_urls, str):
@@ -905,8 +1318,12 @@ def _make_handler(
                         )
                         for u in urls
                     ]
+                    start_paused = bool(body.get("paused"))
                     out_jobs = []
                     for j in jobs:
+                        if start_paused and not getattr(j, "_duplicate", False) and j.status in (Status.QUEUED, Status.ACTIVE):
+                            mgr.pause(j.id)
+                            j = mgr.get(j.id) or j
                         jd = j.to_dict()
                         jd["duplicate"] = bool(getattr(j, "_duplicate", False))
                         jd["duplicate_action"] = getattr(j, "_duplicate_action", "queued")
@@ -1100,6 +1517,7 @@ def _make_handler(
                     if allow_remote or not is_loopback_host(str(self.client_address[0])):
                         raise _Forbidden("open_folder is only available on a local loopback daemon")
                     jid = str(body.get("id") or "").strip()
+                    raw_path = str(body.get("path") or "").strip()
                     if jid:
                         job = mgr.get(jid)
                         if not job:
@@ -1109,6 +1527,11 @@ def _make_handler(
                         if not os.path.exists(cand):
                             parent = os.path.dirname(os.path.abspath(cand))
                             cand = parent if os.path.isdir(parent) else mgr.download_dir
+                    elif raw_path:
+                        cand = os.path.abspath(os.path.expanduser(raw_path))
+                        if not os.path.exists(cand):
+                            parent = os.path.dirname(cand)
+                            cand = parent if os.path.isdir(parent) else mgr.download_dir
                     else:
                         cand = mgr.download_dir
                     try:
@@ -1117,6 +1540,19 @@ def _make_handler(
                         self._send({"ok": False, "error": str(exc)}, 404)
                         return
                     self._send({"ok": True, "path": opened})
+                elif path == "/api/token_reveal":
+                    if allow_remote or not is_loopback_host(str(self.client_address[0])):
+                        raise _Forbidden("token_reveal is only available on a local loopback daemon")
+                    with token_lock:
+                        cur_tok = token_box[0]
+                    scheme_lbl = "https" if secure_cookie else "http"
+                    host_hdr = (self.headers.get("Host") or "").strip()
+                    if host_hdr:
+                        daemon_origin = f"{scheme_lbl}://{host_hdr}"
+                    else:
+                        srv_port = int(getattr(self.server, "server_port", DEFAULT_DAEMON_PORT))
+                        daemon_origin = f"{scheme_lbl}://127.0.0.1:{srv_port}"
+                    self._send({"ok": True, "token": cur_tok, "daemon_url": daemon_origin})
                 elif path == "/api/token_rotate":
                     new_tok = ensure_token(mgr, secrets.token_hex(18))
                     new_sid = None

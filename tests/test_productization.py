@@ -61,10 +61,11 @@ class ProductizationTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         chrome = json.loads((root / "extension" / "manifest.chrome.json").read_text(encoding="utf-8"))
         firefox = json.loads((root / "extension" / "manifest.firefox.json").read_text(encoding="utf-8"))
-        expected_hosts = {"http://127.0.0.1/*", "http://localhost/*", "http://[::1]/*"}
+        expected_loopback_hosts = {"http://127.0.0.1/*", "http://localhost/*", "http://[::1]/*"}
+        expected_hosts = expected_loopback_hosts | {"http://*/*", "https://*/*"}
         for browser, manifest in (("chrome", chrome), ("firefox", firefox)):
             self.assertEqual(manifest["manifest_version"], 3, browser)
-            for perm in ("contextMenus", "storage", "activeTab", "downloads", "alarms"):
+            for perm in ("contextMenus", "storage", "activeTab", "downloads", "alarms", "notifications", "nativeMessaging", "scripting"):
                 self.assertIn(perm, manifest["permissions"], browser)
             self.assertEqual(set(manifest["host_permissions"]), expected_hosts, browser)
             self.assertEqual(manifest["action"]["default_popup"], "popup.html", browser)
@@ -108,17 +109,63 @@ class ProductizationTests(unittest.TestCase):
                         "manifest.json",
                         "shared.js",
                         "background.js",
+                        "content_pair.js",
+                        "overlay_dialog.js",
                         "style.css",
                         "popup.html",
                         "popup.js",
                         "options.html",
                         "options.js",
+                        "confirm.html",
+                        "confirm.js",
                         "icons/icon-16.png",
                         "icons/icon-48.png",
                         "icons/icon-128.png",
                     ):
                         self.assertIn(asset, names)
                     self.assertEqual(json.loads(zf.read("manifest.json")), manifest)
+        # Verify optional cookies permission, nativeMessaging, deterministic Chrome key, & clean popup
+        import base64
+        import hashlib
+        from opendl.web.native_host import DEFAULT_CHROME_EXTENSION_ID, DEFAULT_FIREFOX_EXTENSION_ID
+
+        self.assertIn("cookies", chrome.get("optional_permissions", []))
+        self.assertIn("cookies", firefox.get("optional_permissions", []))
+        self.assertEqual(firefox["browser_specific_settings"]["gecko"]["id"], DEFAULT_FIREFOX_EXTENSION_ID)
+        pub_der = base64.b64decode(chrome["key"])
+        derived_id = "".join(chr(ord("a") + int(ch, 16)) for ch in hashlib.sha256(pub_der).digest()[:16].hex())
+        self.assertEqual(derived_id, DEFAULT_CHROME_EXTENSION_ID)
+        for browser, manifest in (("chrome", chrome), ("firefox", firefox)):
+            self.assertIn("notifications", manifest["permissions"], browser)
+            self.assertIn("nativeMessaging", manifest["permissions"], browser)
+            cs = manifest.get("content_scripts") or []
+            self.assertEqual(len(cs), 2, browser)
+            self.assertEqual(set(cs[0]["matches"]), expected_loopback_hosts, browser)
+            self.assertEqual(cs[0]["js"], ["content_pair.js"], browser)
+            self.assertEqual(set(cs[1]["matches"]), {"http://*/*", "https://*/*"}, browser)
+            self.assertEqual(cs[1]["js"], ["overlay_dialog.js"], browser)
+            self.assertIs(cs[1]["all_frames"], False, browser)
+        popup_html = (root / "extension" / "popup.html").read_text(encoding="utf-8")
+        self.assertNotIn("Send link manually", popup_html)
+        self.assertNotIn("Send to OpenDL", popup_html)
+        self.assertNotIn("Recent transfers", popup_html)
+        self.assertNotIn("recentCard", popup_html)
+        confirm_html = (root / "extension" / "confirm.html").read_text(encoding="utf-8")
+        self.assertIn("New download", confirm_html)
+        self.assertIn("Save to", confirm_html)
+        self.assertIn("File name", confirm_html)
+        self.assertIn("browseBtn", confirm_html)
+        self.assertIn("sizeInfo", confirm_html)
+        self.assertIn("dupBanner", confirm_html)
+        self.assertIn("File already exists", confirm_html)
+        self.assertIn("Download", confirm_html)
+        self.assertNotIn("Use Browser", confirm_html)
+        self.assertNotIn("Source URL", confirm_html)
+        overlay_js = (root / "extension" / "overlay_dialog.js").read_text(encoding="utf-8")
+        self.assertIn("width: 580px", overlay_js)
+        self.assertIn("dupBanner", overlay_js)
+        self.assertIn("OPENDL_CHECK_DUPLICATE", overlay_js)
+        self.assertIn("confirmBeforeDownload: stored.confirmBeforeDownload !== false", shared)
 
     def test_daemon_meta_sanitizer_allows_safe_browser_headers_and_referer(self):
         from opendl.web.daemon import _BadRequest, _sanitize_daemon_meta
@@ -366,3 +413,393 @@ class ReliabilityProductizationTests(unittest.TestCase):
         self.assertIsNone(result["error"])
         self.assertFalse(result["update_available"])
         self.assertIn("No published", result["message"])
+
+    def test_token_reveal_is_loopback_and_csrf_protected(self):
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        from opendl.core import DownloadManager
+        from opendl.core.net import urlopen_safe
+        from opendl.web.daemon import _make_handler
+        from opendl.web.dashboard import DASHBOARD_HTML
+
+        self.assertIn("pairExtBtn", DASHBOARD_HTML)
+        self.assertIn("extPairBanner", DASHBOARD_HTML)
+        self.assertIn("/api/token_reveal", DASHBOARD_HTML)
+        self.assertIn("OPENDL_PAIR_EXTENSION", DASHBOARD_HTML)
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            mgr = DownloadManager(download_dir=td, db_path=os.path.join(td, "tok.db"))
+            self.addCleanup(mgr.store.close)
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(mgr, "reveal-secret-tok"))
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+            # Login to get HttpOnly cookie
+            login_req = urllib.request.Request(
+                f"{base}/api/auth/login",
+                data=json.dumps({"token": "reveal-secret-tok"}).encode(),
+                headers={"Content-Type": "application/json", "X-OpenDL-CSRF": "1"},
+                method="POST",
+            )
+            with urlopen_safe(login_req, timeout=5) as r:
+                sc = r.headers.get("Set-Cookie") or ""
+            cookie_pair = sc.split(";", 1)[0]
+
+            # Cookie without CSRF header is rejected (403)
+            bad_req = urllib.request.Request(
+                f"{base}/api/token_reveal",
+                data=b"{}",
+                headers={"Content-Type": "application/json", "Cookie": cookie_pair},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_csrf:
+                urlopen_safe(bad_req, timeout=5)
+            self.assertEqual(ctx_csrf.exception.code, 403)
+
+            # Cookie with CSRF header succeeds on loopback
+            ok_req = urllib.request.Request(
+                f"{base}/api/token_reveal",
+                data=b"{}",
+                headers={"Content-Type": "application/json", "Cookie": cookie_pair, "X-OpenDL-CSRF": "1"},
+                method="POST",
+            )
+            with urlopen_safe(ok_req, timeout=5) as r2:
+                body = json.loads(r2.read().decode("utf-8"))
+            self.assertTrue(body["ok"])
+            self.assertEqual(body["token"], "reveal-secret-tok")
+            self.assertTrue(body["daemon_url"].startswith("http://127.0.0.1:"))
+
+            # Mint one-time dashboard sign-in URL requires Bearer auth (cookie rejected)
+            mint_cookie_req = urllib.request.Request(
+                f"{base}/api/auth/mint_pair",
+                data=b"{}",
+                headers={"Content-Type": "application/json", "Cookie": cookie_pair, "X-OpenDL-CSRF": "1"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_mc:
+                urlopen_safe(mint_cookie_req, timeout=5)
+            self.assertEqual(ctx_mc.exception.code, 403)
+
+            mint_bearer_req = urllib.request.Request(
+                f"{base}/api/auth/mint_pair",
+                data=b"{}",
+                headers={"Content-Type": "application/json", "Authorization": "Bearer reveal-secret-tok"},
+                method="POST",
+            )
+            with urlopen_safe(mint_bearer_req, timeout=5) as r_mint:
+                minted = json.loads(r_mint.read().decode("utf-8"))
+            self.assertTrue(minted["ok"])
+            self.assertIn("#pair=", minted["url"])
+            pair_use = urllib.request.Request(
+                f"{base}/api/auth/pair",
+                data=json.dumps({"code": minted["code"]}).encode(),
+                headers={"Content-Type": "application/json", "X-OpenDL-CSRF": "1"},
+                method="POST",
+            )
+            with urlopen_safe(pair_use, timeout=5) as r_pair:
+                self.assertTrue(json.loads(r_pair.read().decode("utf-8"))["ok"])
+
+            # Probe endpoint resolves real Content-Disposition filename for extensionless URLs
+            import http.server
+
+            class _CdHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *a):
+                    pass
+
+                def do_HEAD(self):
+                    self.send_response(200)
+                    self.send_header("Content-Disposition", 'attachment; filename="OpenDL-main.zip"')
+                    self.send_header("Content-Length", "4096")
+                    self.end_headers()
+
+            cd_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CdHandler)
+            threading.Thread(target=cd_srv.serve_forever, daemon=True).start()
+            self.addCleanup(cd_srv.server_close)
+            self.addCleanup(cd_srv.shutdown)
+            probe_req = urllib.request.Request(
+                f"{base}/api/probe",
+                data=json.dumps({"url": f"http://127.0.0.1:{cd_srv.server_address[1]}/zip/refs/heads/main"}).encode(),
+                headers={"Content-Type": "application/json", "Authorization": "Bearer reveal-secret-tok"},
+                method="POST",
+            )
+            with urlopen_safe(probe_req, timeout=5) as r_probe:
+                probed = json.loads(r_probe.read().decode("utf-8"))
+            self.assertTrue(probed["ok"], probed)
+            self.assertEqual(probed["data"]["filename"], "OpenDL-main.zip")
+            self.assertEqual(probed["data"]["size"], 4096)
+            self.assertGreater(probed["data"]["free_disk_bytes"], 0)
+
+            # Disk free endpoint returns free space & folder presets on loopback
+            df_req = urllib.request.Request(
+                f"{base}/api/disk_free",
+                data=json.dumps({"path": td}).encode(),
+                headers={"Content-Type": "application/json", "Authorization": "Bearer reveal-secret-tok"},
+                method="POST",
+            )
+            with urlopen_safe(df_req, timeout=5) as r_df:
+                df_res = json.loads(r_df.read().decode("utf-8"))
+            self.assertTrue(df_res["ok"])
+            self.assertGreater(df_res["free_disk_bytes"], 0)
+            self.assertIsInstance(df_res["presets"], list)
+
+            # Adding with paused=True queues job in paused status
+            add_p_req = urllib.request.Request(
+                f"{base}/api/add",
+                data=json.dumps({"url": "https://example.com/paused.bin", "paused": True}).encode(),
+                headers={"Content-Type": "application/json", "Authorization": "Bearer reveal-secret-tok"},
+                method="POST",
+            )
+            with urlopen_safe(add_p_req, timeout=5) as r_ap:
+                ap_res = json.loads(r_ap.read().decode("utf-8"))
+            self.assertTrue(ap_res["ok"])
+            self.assertEqual(ap_res["data"][0]["status"], "paused")
+
+            # Refused when daemon allows remote access
+            remote_srv = ThreadingHTTPServer(
+                ("127.0.0.1", 0), _make_handler(mgr, "reveal-secret-tok", allow_remote=True)
+            )
+            threading.Thread(target=remote_srv.serve_forever, daemon=True).start()
+            self.addCleanup(remote_srv.server_close)
+            self.addCleanup(remote_srv.shutdown)
+            r_req = urllib.request.Request(
+                f"http://127.0.0.1:{remote_srv.server_address[1]}/api/token_reveal",
+                data=b"{}",
+                headers={"Content-Type": "application/json", "Authorization": "Bearer reveal-secret-tok"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_rem:
+                urlopen_safe(r_req, timeout=5)
+            self.assertEqual(ctx_rem.exception.code, 403)
+
+    def test_job_meta_cookie_encrypted_at_rest_redacted_in_api_and_sent_on_download(self):
+        import http.server
+        import threading
+        from opendl.core import DownloadManager
+        from opendl.core.model import Status
+        from opendl.web.daemon import _BadRequest, _sanitize_daemon_meta
+
+        clean = _sanitize_daemon_meta(
+            {"origin": "web", "cookie": "sid=BrowserSecretCookie99", "user_agent": "CustomBrowser/1.0"},
+            {},
+            allow_exec_hooks=False,
+        )
+        self.assertEqual(clean["cookie"], "sid=BrowserSecretCookie99")
+        self.assertEqual(clean["user_agent"], "CustomBrowser/1.0")
+        with self.assertRaises(_BadRequest):
+            _sanitize_daemon_meta({"cookie": "a=1\r\nX-Bad: 1"}, {}, allow_exec_hooks=False)
+        with self.assertRaises(_BadRequest):
+            _sanitize_daemon_meta({"user_agent": "UA\nEvil"}, {}, allow_exec_hooks=False)
+
+        seen_headers: list[dict[str, str]] = []
+
+        class _CookieCheckHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_HEAD(self):
+                seen_headers.append({k.lower(): v for k, v in self.headers.items()})
+                if self.headers.get("Cookie") != "sid=BrowserSecretCookie99":
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", "11")
+                self.end_headers()
+
+            def do_GET(self):
+                seen_headers.append({k.lower(): v for k, v in self.headers.items()})
+                if self.headers.get("Cookie") != "sid=BrowserSecretCookie99":
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", "11")
+                self.end_headers()
+                self.wfile.write(b"cookie-data")
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CookieCheckHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        port = srv.server_address[1]
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            db_path = os.path.join(td, "ck.db")
+            mgr = DownloadManager(download_dir=td, db_path=db_path, auto_categorize=False)
+            self.addCleanup(mgr.store.close)
+            job = mgr.add(
+                f"http://127.0.0.1:{port}/protected.bin",
+                meta={"origin": "web", "cookie": "sid=BrowserSecretCookie99", "user_agent": "CustomBrowser/1.0"},
+            )
+            # Raw SQLite file must NOT contain plaintext cookie
+            raw_db = Path(db_path).read_bytes()
+            wal_p = Path(db_path + "-wal")
+            if wal_p.exists():
+                raw_db += wal_p.read_bytes()
+            self.assertNotIn(b"BrowserSecretCookie99", raw_db)
+
+            # Public DTO must redact raw cookie while indicating has_cookie=True
+            dto = job.to_dict()
+            self.assertNotIn("BrowserSecretCookie99", json.dumps(dto))
+            self.assertTrue(dto["meta"].get("has_cookie"))
+
+            # Worker sends Cookie and User-Agent headers and succeeds
+            mgr.start()
+            try:
+                self.assertTrue(mgr.wait([job.id], timeout=15))
+                done = mgr.get(job.id)
+                self.assertEqual(done.status, Status.COMPLETED)
+            finally:
+                mgr.stop()
+            self.assertTrue(any(h.get("cookie") == "sid=BrowserSecretCookie99" for h in seen_headers))
+            self.assertTrue(any(h.get("user-agent") == "CustomBrowser/1.0" for h in seen_headers))
+
+    def test_tui_local_web_prefers_canonical_port_and_exposes_token_modal(self):
+        import socket
+        from opendl.core import DownloadManager
+        from opendl.tui.app import _TuiState, _settings_rows, _start_stop_local_web, handle_key
+        from opendl.web import daemon as daemon_mod
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            mgr = DownloadManager(download_dir=td, db_path=os.path.join(td, "tui_port.db"), auto_categorize=False)
+            self.addCleanup(mgr.store.close)
+            state = _TuiState()
+            # Use a free high port as mocked DEFAULT_DAEMON_PORT so test is deterministic even if 1700 is busy
+            probe_s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            probe_s.bind(("127.0.0.1", 0))
+            preferred_port = probe_s.getsockname()[1]
+            probe_s.close()
+
+            with mock.patch.object(daemon_mod, "DEFAULT_DAEMON_PORT", preferred_port):
+                _start_stop_local_web(mgr, state)
+                self.assertIsNotNone(state.web_server)
+                try:
+                    self.assertEqual(state.web_server.server_address[1], preferred_port)
+                    self.assertEqual(state.web_url, f"http://127.0.0.1:{preferred_port}/")
+
+                    # Starting a second TUI web server while preferred_port is busy falls back cleanly
+                    state2 = _TuiState()
+                    _start_stop_local_web(mgr, state2)
+                    self.assertIsNotNone(state2.web_server)
+                    try:
+                        self.assertNotEqual(state2.web_server.server_address[1], preferred_port)
+                    finally:
+                        _start_stop_local_web(mgr, state2)
+
+                    # Daemon Token & Extension row opens detail modal showing URL & token
+                    rows = _settings_rows(mgr, state, mgr.get_config())
+                    keys = {r["key"]: i for i, r in enumerate(rows)}
+                    self.assertIn("daemon_token", keys)
+                    state.view = "settings"
+                    state.selected_idx = keys["daemon_token"]
+                    handle_key(mgr, "\r", state)
+                    self.assertIsNotNone(state.modal)
+                    self.assertEqual(state.modal.action_id, "daemon_token")
+                    self.assertEqual(state.modal.payload["url"], f"http://127.0.0.1:{preferred_port}/")
+                    self.assertTrue(state.modal.payload["token"])
+                finally:
+                    _start_stop_local_web(mgr, state)
+
+    def test_check_duplicate_endpoint_and_open_folder_by_path(self):
+        import threading
+        import urllib.request
+        from opendl.core import DownloadManager
+        from opendl.core.model import Job, Status
+        from opendl.core.net import urlopen_safe
+        from opendl.web.daemon import _ReuseThreadingHTTPServer, _make_handler
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            mgr = DownloadManager(download_dir=td, db_path=os.path.join(td, "dup.db"), auto_categorize=False)
+            self.addCleanup(mgr.store.close)
+            tok = "dup-check-secret-tok"
+            srv = _ReuseThreadingHTTPServer(("127.0.0.1", 0), _make_handler(mgr, tok))
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            port = srv.server_address[1]
+
+            def post(path: str, payload: dict) -> dict:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
+                    method="POST",
+                )
+                with urlopen_safe(req, timeout=5) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            # 1) Clean file -> exists=False
+            r0 = post("/api/check_duplicate", {"url": "https://example.com/a.zip", "dest_dir": td, "filename": "a.zip"})
+            self.assertTrue(r0["ok"])
+            self.assertFalse(r0["data"]["exists"])
+
+            # 2) Existing file on disk (even without a job) -> kind=file_exists
+            disk_file = Path(td) / "manual.zip"
+            disk_file.write_bytes(b"hello-world")
+            r1 = post("/api/check_duplicate", {"url": "https://example.com/other.zip", "dest_dir": td, "filename": "manual.zip"})
+            self.assertTrue(r1["data"]["exists"])
+            self.assertEqual(r1["data"]["kind"], "file_exists")
+            self.assertEqual(r1["data"]["suggested_name"], "manual (1).zip")
+            self.assertEqual(r1["data"]["existing_size"], 11)
+
+            # 3) Completed job with file on disk -> kind=completed; changing filename clears warning
+            done_file = Path(td) / "OpenDL-main.zip"
+            done_file.write_bytes(b"zip-bytes-12345")
+            j_done = Job(
+                url="https://github.com/danielsolo707/OpenDL/archive/refs/heads/main.zip",
+                filename="OpenDL-main.zip",
+                dest=str(done_file),
+                status=Status.COMPLETED,
+                total=15,
+                downloaded=15,
+            )
+            mgr.store.upsert_job(j_done)
+            r2 = post("/api/check_duplicate", {"url": j_done.url, "dest_dir": td, "filename": "OpenDL-main.zip"})
+            self.assertTrue(r2["data"]["exists"])
+            self.assertEqual(r2["data"]["kind"], "completed")
+            self.assertEqual(r2["data"]["job_id"], j_done.id)
+            self.assertEqual(r2["data"]["suggested_name"], "OpenDL-main (1).zip")
+
+            r2_renamed = post("/api/check_duplicate", {"url": j_done.url, "dest_dir": td, "filename": "OpenDL-v2.zip"})
+            self.assertFalse(r2_renamed["data"]["exists"])
+
+            # 4) Incomplete (paused) job -> kind=incomplete
+            j_paused = Job(
+                url="https://example.com/paused.iso",
+                filename="paused.iso",
+                dest=os.path.join(td, "paused.iso"),
+                status=Status.PAUSED,
+                total=1000,
+                downloaded=400,
+            )
+            mgr.store.upsert_job(j_paused)
+            r3 = post("/api/check_duplicate", {"url": j_paused.url, "dest_dir": td, "filename": "paused.iso"})
+            self.assertTrue(r3["data"]["exists"])
+            self.assertEqual(r3["data"]["kind"], "incomplete")
+            self.assertEqual(r3["data"]["job_id"], j_paused.id)
+
+            # 5) Active job -> kind=active
+            j_active = Job(
+                url="https://example.com/active.iso",
+                filename="active.iso",
+                dest=os.path.join(td, "active.iso"),
+                status=Status.ACTIVE,
+                total=1000,
+                downloaded=250,
+            )
+            mgr.store.upsert_job(j_active)
+            r4 = post("/api/check_duplicate", {"url": j_active.url, "dest_dir": td, "filename": "active.iso"})
+            self.assertTrue(r4["data"]["exists"])
+            self.assertEqual(r4["data"]["kind"], "active")
+            self.assertEqual(r4["data"]["job_id"], j_active.id)
+
+            # 6) /api/open_folder accepts raw path for file_exists reveal
+            with mock.patch("opendl.web.daemon._open_path_in_file_manager", side_effect=lambda p: p) as mock_open:
+                r5 = post("/api/open_folder", {"path": str(disk_file)})
+                self.assertTrue(r5["ok"])
+                self.assertEqual(os.path.abspath(r5["path"]), os.path.abspath(str(disk_file)))
+                mock_open.assert_called_once()

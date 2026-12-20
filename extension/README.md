@@ -1,53 +1,35 @@
 # OpenDL browser extension
 
-Manifest V3 extension for Chrome/Chromium and Firefox (alpha — **not yet published on the Chrome Web Store, Edge Add-ons, or Firefox AMO**; install from the release zip or a local build below). Features:
+Manifest V3 extension for Chrome/Chromium/Edge/Brave and Firefox (alpha — **not yet published on the Chrome Web Store, Edge Add-ons, or Firefox AMO**; install from the release zip or a local build below). Features:
 
-- **Link & page context menus** (`Download with OpenDL` sends the originating page as `Referer`).
-- **Dark Sea Glass popup** with live daemon status, real queue dropdown from `/api/queues`, quick **Auto-intercept** toggle, recent/active transfers strip, and a shortcut to the Web Dashboard.
-- **FDM-style automatic download catching (ON by default)** — hands new `http(s)` downloads to OpenDL (`downloads` permission), pausing them during handoff so small files don't race to completion, and resuming automatically in the browser if OpenDL is offline or rejects the request (fail-open). Includes **Pause catching downloads from all sites** and **Don't catch downloads from this site** right in the popup.
-- **URL validation & MV3 reliability**: only `http://` and `https://` URLs are forwarded, context menus clear cleanly before re-registering, and badge clears use an `alarms` fallback so a sleeping service worker cannot leave a stale badge.
+- **Zero-config automatic background start (no token copy-paste, no manual server launch)** — uses WebExtensions Native Messaging (`com.opendl.native_host`) with a pinned Extension ID so clicking any download link in a freshly opened browser silently starts OpenDL in the background and authenticates automatically behind the scenes.
+- **Instant "Start Download" dialog (ON by default)** — catches new `http(s)` downloads (`downloads` permission), pauses the browser download immediately, opens a clean Sea Glass **Start Download** window (editable filename, size, queue, save folder, optional cookies, `Enter` to start), and automatically resumes in the browser if you click **Use Browser**, close the window, or OpenDL is unavailable (fail-open).
+- **One-click auto-signed-in Dashboard** — clicking **Dashboard** in the popup (or clicking any desktop notification) wakes OpenDL if sleeping and opens the Web Dashboard already signed in with a single-use `#pair=` link.
+- **Clean, minimal FDM-style popup** — live status pill, **Pause catching downloads from all sites**, **Don't catch downloads from this site**, **Dashboard / Options / Help**, and recent/active transfers.
+- **Optional site cookies & browser User-Agent forwarding** — strictly opt-in (`optional_permissions: ["cookies"]`, off by default) for downloads behind a browser login or Cloudflare challenge. Cookies are encrypted at rest in OpenDL's SQLite store, redacted from API/MCP responses, and stripped across cross-origin redirects.
 
-The extension talks **directly to the local OpenDL daemon over loopback HTTP** (`http://127.0.0.1:1700` by default). It does not require Native Messaging registration; the optional `opendl native-host` command remains available only for custom integrations.
+## Install (Zero-Config)
 
-## Install
+1. Install OpenDL (`scripts/install.ps1`, `scripts/install.sh`, or `pipx install "opendl-cli[all]"` followed by `opendl setup` once — `opendl web` and `opendl tui` also register it automatically on first run).
+2. Load the extension in your browser from the release zip (`opendl-extension-chrome.zip` or `opendl-extension-firefox.zip`) or build locally with `python scripts/build_extension.py`:
+   - **Chrome / Chromium / Edge / Brave:** unzip `opendl-extension-chrome.zip`, open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the folder containing `manifest.json`.
+   - **Firefox:** open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on**, and select `manifest.json` from the unzipped Firefox package.
+3. Done! Click any download link on any site — OpenDL wakes automatically in the background and pops up the **Start Download** dialog immediately.
 
-1. Start the daemon and dashboard: `opendl web` (dashboard opens and signs in automatically).
-2. Copy the daemon token: `opendl token`.
-3. Install the extension for your browser using one of the methods below.
-4. Open the extension **Options**, paste the token, click **Test connection** to confirm, then **Save**.
-
-### From release zips or a local build (recommended)
-
-Release zips contain a `manifest.json` ready to load:
-
-- `opendl-extension-chrome.zip`
-- `opendl-extension-firefox.zip`
-
-To build/stage them from this repository:
-
-```bash
-python scripts/build_extension.py
-```
-
-This creates `dist/extension/extension-chrome/`, `dist/extension/extension-firefox/`, and the two zips above.
-
-- **Chrome / Chromium / Edge:** unzip `opendl-extension-chrome.zip` (or use `dist/extension/extension-chrome/`), open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the folder containing `manifest.json`.
-- **Firefox:** open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on**, and select `manifest.json` from the unzipped Firefox package (or `dist/extension/extension-firefox/manifest.json`). For a permanent install, package/sign the zip through addons.mozilla.org or load it in Developer Edition with `xpinstall.signatures.required=false`.
-
-Chrome and Firefox need different manifest background declarations, so the source folder keeps them separate as `manifest.chrome.json` and `manifest.firefox.json`; the build script copies the right one to `manifest.json` in each staged package.
+*(No token copying, no port configuration, and no need to open a terminal first.)*
 
 ## Options
 
-- **Daemon URL** — loopback only (`127.0.0.1`, `localhost`, or `[::1]`).
-- **Daemon token** — stored persistently in this extension's local browser storage (`storage.local`), never sent anywhere except your loopback daemon. Tokens saved by older versions in session storage are migrated automatically on first use.
-- **Default queue** and **Default destination folder** — used by the popup and context-menu actions. The destination folder is optional; leave it blank to use OpenDL's default download folder.
-- **Send Referer & browser headers** — enabled by default; passes `meta.browser_headers` and validated `http(s)` `Referer` headers to the local daemon (no `<all_urls>` cookie permission is requested).
-- **Catch downloads from all sites** — enabled by default (FDM-style); hands new `http(s)` downloads to OpenDL (skipping the daemon's own origin, ignored domains/referrers, and files smaller than your minimum size threshold). If OpenDL is offline or rejects the request, the browser download resumes untouched.
-- **Test connection** — tests the values currently typed in the form, even before saving.
+- **Catch downloads from all sites** — enabled by default; hands new `http(s)` downloads to OpenDL (skipping the daemon's own origin, ignored domains/referrers, and files smaller than your minimum size threshold).
+- **Show Start Download window before downloading** — enabled by default (IDM/FDM-style). Turn off for instant silent catching without a prompt.
+- **Show desktop notifications** — enabled by default; click a notification to open the signed-in Dashboard.
+- **Default queue** and **Default destination folder** — leave blank to use OpenDL's default Downloads folder.
+- **Send Referer & browser headers** — enabled by default.
+- **Forward site cookies (for logged-in downloads)** — off by default; enabling requests the optional browser `cookies` permission for login-gated / Cloudflare downloads.
+- **Advanced: Manual connection** — collapsed section for custom ports or manual setups without Native Messaging.
 
 ## Security model
 
-- The extension only connects to loopback daemon URLs (`127.0.0.1`, `localhost`, `[::1]`).
-- The daemon token is sent only as an `Authorization: Bearer` header to that loopback daemon.
-- Web pages cannot call the extension or read the token. The daemon still requires bearer authentication for API calls and CSRF checks for cookie-authenticated dashboard requests.
-- Treat the daemon token as shell-level control. Do not paste it into websites or share it. Anyone with access to your browser profile's extension storage can read it, so keep your OS account secure.
+- Required `host_permissions` and `content_scripts` are strictly loopback-only (`127.0.0.1`, `localhost`, `[::1]`).
+- Native Messaging (`com.opendl.native_host`) only accepts messages from OpenDL's pinned Extension IDs (`ijofdlbojjpfamclmhflephombbminbh` on Chromium browsers, `opendl@danielsolo707.github.io` on Firefox) and talks strictly to the local loopback daemon.
+- Site cookie forwarding is strictly opt-in via browser `optional_permissions` (`cookies`), encrypted at rest in SQLite (`enc:v1:`), redacted from API/MCP responses, and stripped on cross-origin redirects.

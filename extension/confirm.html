@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>New download — OpenDL</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="dialog">
+  <div class="glass c-surface dl-dialog">
+    <div>
+      <div class="dl-head">
+        <div class="dl-title-wrap">
+          <img src="icons/icon-48.png" alt="OpenDL">
+          <div class="dl-title">New download</div>
+        </div>
+        <button id="closeBtn" class="dl-close" type="button" title="Close (Esc)" aria-label="Close">
+          <svg class="i" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <div class="dl-body">
+        <div class="field">
+          <label for="destDir">Save to</label>
+          <div class="path-row">
+            <div class="path-combo">
+              <input id="destDir" class="mono" type="text" placeholder="Loading default folder…">
+              <button id="dirDropBtn" class="path-caret" type="button" title="Recent &amp; preset folders" aria-label="Choose preset folder">
+                <svg class="i" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+              <div id="dirMenu" class="glass c-surface path-menu" role="listbox"></div>
+            </div>
+            <button id="browseBtn" class="glass c-surface icon-btn" type="button" title="Browse folder…">
+              <svg class="i" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="filename">File name</label>
+          <input id="filename" type="text" placeholder="Resolving file name…">
+        </div>
+
+        <div id="dupBanner" class="dup-banner" role="alert">
+          <div class="dup-top">
+            <svg class="i dup-ico" viewBox="0 0 24 24"><path d="M12 9v4m0 4h.01M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/></svg>
+            <span id="dupTitle">File already exists</span>
+          </div>
+          <div id="dupSub" class="dup-sub"></div>
+          <div id="dupActions" class="dup-actions"></div>
+        </div>
+
+        <div class="dl-meta-row">
+          <label class="chk-wrap">
+            <input id="startPaused" type="checkbox">
+            <span>Start paused</span>
+          </label>
+          <div id="sizeInfo" class="dl-size-info mono">Size: checking…</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="dl-foot">
+      <div id="status" class="dl-foot-status" role="status"></div>
+      <div class="dl-foot-btns">
+        <button id="cancelBtn" class="glass c-surface btn dl-btn-cancel" type="button">Cancel</button>
+        <button id="startBtn" class="glass c-indigo btn btn-primary dl-btn-go" type="button">
+          <svg class="i" viewBox="0 0 24 24"><path d="M12 4v12m0 0-4.5-4.5M12 16l4.5-4.5M5 20h14"/></svg>
+          <span id="startBtnLbl">Download</span>
+        </button>
+      </div>
+    </div>
+  </div>
+  <script src="shared.js"></script>
+  <script src="confirm.js"></script>
+</body>
+</html>

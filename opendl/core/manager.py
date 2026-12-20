@@ -1302,6 +1302,21 @@ class DownloadManager:
                         if base_headers is None:
                             base_headers = {}
                         base_headers["Referer"] = ref_s
+                req_ua = job.meta.get("user_agent")
+                if isinstance(req_ua, str):
+                    ua_s = req_ua.strip()
+                    if ua_s and "\r" not in ua_s and "\n" not in ua_s and "\x00" not in ua_s:
+                        if base_headers is None:
+                            base_headers = {}
+                        base_headers["User-Agent"] = ua_s
+                if job_policy is None:
+                    req_cookie = job.meta.get("cookie")
+                    if isinstance(req_cookie, str):
+                        ck_s = req_cookie.strip()
+                        if ck_s and "\r" not in ck_s and "\n" not in ck_s and "\x00" not in ck_s:
+                            if base_headers is None:
+                                base_headers = {}
+                            base_headers["Cookie"] = ck_s
             if req_method == "POST" and job_policy is not None and not job_policy.get("allow_post"):
                 raise DownloadError("POST downloads are disabled under this origin policy")
 

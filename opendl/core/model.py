@@ -167,6 +167,12 @@ class Job:
 
     def to_dict(self) -> dict:
         d = asdict(self)
+        if isinstance(d.get("meta"), dict) and "cookie" in d["meta"]:
+            safe_meta = dict(d["meta"])
+            has_ck = bool(safe_meta.pop("cookie", None))
+            if has_ck:
+                safe_meta["has_cookie"] = True
+            d["meta"] = safe_meta
         d["status"] = self.status.value
         d["progress"] = self.progress
         d["priority_label"] = self.priority_label

@@ -58,10 +58,12 @@ if (Get-Command pipx -ErrorAction SilentlyContinue) {
 
 $OpendlCmd = Get-Command opendl -ErrorAction SilentlyContinue
 if ($OpendlCmd) {
+    & $OpendlCmd.Source setup
     & $OpendlCmd.Source doctor
 } else {
     Write-Warning "'opendl' is not yet on PATH in this session. Running via 'python -m opendl':"
+    & $Python -m opendl setup
     & $Python -m opendl doctor
 }
 Write-Host ""
-Write-Host "OpenDL installed. Start it with: opendl web (or: $Python -m opendl web)"
+Write-Host "OpenDL installed & browser auto-wake configured! Click any download link in Chrome/Edge/Firefox or run: opendl web"

@@ -2,6 +2,33 @@
 
 All notable changes to OpenDL are documented in this file.
 
+## [0.1.1] - 2026-12-21 (Browser Integration, Pairing & TUI Port Fixes)
+
+### Fixed
+- **TUI ↔ Browser Extension port mismatch:** Starting **Local Web Dashboard** from inside the TUI (`opendl/tui/app.py`) previously bound a random ephemeral port (`0`), causing the browser extension (`http://127.0.0.1:1700`) to fail to connect. It now binds canonical port `1700` (`DEFAULT_DAEMON_PORT`) first and only falls back to an ephemeral port if `1700` is already in use.
+- **Token discoverability in Web Dashboard & TUI:**
+  - Dashboard Settings **Copy** / **Show** now fetch the active token safely via loopback-only, CSRF-protected `POST /api/token_reveal` instead of forcing users to rotate the token or hunt for `opendl token` in a terminal.
+  - Added a **Daemon Token & Extension** row and modal in TUI Settings showing the active daemon URL, full bearer token, clipboard copy actions (`[y]` token, `[u]` URL), and one-key Dashboard launch (`[o]`) with automatic `#pair=` sign-in.
+- **Native Messaging `add` origin bug (`opendl/web/native_host.py`):** Fixed `handle_native_request` sending `meta.origin="browser-extension"` (which `/api/add` rejected with `400`); it now sends `origin="web"` + `actor="browser-extension"` and properly forwards `referer`, `cookie`, `user_agent`, and `dest_dir`.
+- **Extension popup active-status sorting:** Fixed `extension/popup.js` checking `"downloading"` instead of OpenDL's `"active"` job status when prioritizing active transfers.
+
+### Added
+- **Zero-Config Browser Extension Auto-Wake & Instant Start Download (IDM/FDM-style):**
+  - Pinned a deterministic Chrome/Edge/Brave Extension ID (`ijofdlbojjpfamclmhflephombbminbh`) via a public manifest `"key"` alongside Firefox's fixed Gecko ID, and added `nativeMessaging` support so the browser extension silently starts the OpenDL daemon (`CREATE_NO_WINDOW`) and authenticates behind the scenes with **zero manual token setup**.
+  - Added `opendl setup` (also run automatically by `scripts/install.ps1`, `scripts/install.sh`, and on first launch of `opendl web`/`opendl tui`) plus dedicated `opendl-native-host` console script to register Chrome, Edge, Brave, Chromium, and Firefox in one step.
+  - Enabled the Sea Glass **Start Download** dialog (`extension/confirm.html` + `confirm.js`) by default with `Enter` shortcut, live background wake status, real default folder, queue selector, cookies toggle, and fail-open browser resume.
+  - Added `POST /api/auth/mint_pair` (loopback + Bearer only) and native host `ensure_daemon` / `dashboard_url` commands so clicking **Dashboard** from the extension opens the Web Dashboard **already signed in**.
+  - Removed the manual URL form ("Send link manually") and token-prompt friction from `extension/popup.html` for a minimal FDM-style popup; manual daemon URL/token fields remain tucked under Options → Advanced.
+- **1-Click Browser Extension Pairing (fallback for manual setups):**
+  - Loopback-only content script (`extension/content_pair.js`) detects the OpenDL Web Dashboard (`127.0.0.1`, `localhost`, `[::1]`) and pairs both the exact daemon URL/port and bearer token in one click from the Dashboard. Rotating the token in the Dashboard also auto-syncs an open paired extension.
+- **Optional site cookie & browser User-Agent forwarding:**
+  - Added opt-in `optional_permissions: ["cookies"]` in Chrome/Firefox MV3 manifests (off by default, keeping required `host_permissions` strictly loopback-only) so login-gated and Cloudflare-protected downloads succeed in OpenDL.
+  - Per-job `meta.cookie` values are encrypted at rest in SQLite (`enc:v1:` with per-job AAD), redacted from `Job.to_dict()` / API / MCP DTOs (`has_cookie: true`), and stripped across cross-origin redirects.
+- **Desktop Notifications:**
+  - Added native desktop notifications on download start/fallback (clicking opens the signed-in Dashboard).
+
+---
+
 ## [0.1.0] - 2026-12-20 (Public Alpha)
 
 > **Status:** Early public alpha (`0.1.0`). Core pure-stdlib HTTP(S)/HLS engine,

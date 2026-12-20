@@ -2102,17 +2102,131 @@ if($('#logoutBtn')) $('#logoutBtn').addEventListener('click', async () => {
     SFX.tap(460); toast('Signed out');
   }catch(e){ toast(e.message); }
 });
-$('#toggleTokVisBtn').addEventListener('click', () => {
+$('#toggleTokVisBtn').addEventListener('click', async () => {
   const inp = $('#tokenInput');
   const show = inp.type === 'password';
+  if(show && !inp.value && state.connected){
+    try{
+      const r = await api('/api/token_reveal', {});
+      if(r && r.ok && r.token) inp.value = r.token;
+    }catch(_){}
+  }
   inp.type = show ? 'text' : 'password';
   $('#toggleTokVisBtn').textContent = show ? 'Hide' : 'Show';
 });
-$('#copyTokenBtn').addEventListener('click', () => {
-  const val = ($('#tokenInput').value || lastRotatedToken || '').trim();
-  if(!val){ toast('Token is not stored in browser; paste or rotate to copy'); return; }
+$('#copyTokenBtn').addEventListener('click', async () => {
+  let val = ($('#tokenInput').value || lastRotatedToken || '').trim();
+  if(!val && state.connected){
+    try{
+      const r = await api('/api/token_reveal', {});
+      if(r && r.ok && r.token) val = String(r.token).trim();
+    }catch(_){}
+  }
+  if(!val){ toast('Sign in on localhost or run `opendl token` to copy the bearer token'); return; }
   copyText(val, 'Bearer token');
 });
+
+/* One-Click Browser Extension Pairing (loopback-only postMessage bridge) */
+let extDetected = false;
+let extPairPendingTimer = null;
+let extBannerDismissed = false;
+let extAutoConnectRequested = false;
+try{
+  const qsParams = new URLSearchParams(location.search || '');
+  if(qsParams.get('connect_ext') === '1'){
+    extAutoConnectRequested = true;
+    qsParams.delete('connect_ext');
+    const cleanSearch = qsParams.toString();
+    history.replaceState(null, '', location.pathname + (cleanSearch ? '?' + cleanSearch : '') + (location.hash || ''));
+  }
+}catch(_){}
+
+function setExtHint(text){
+  const el = $('#extPairHint');
+  if(el) el.textContent = text || '';
+}
+function hideExtBanner(){
+  const b = $('#extPairBanner');
+  if(b) b.classList.remove('show');
+}
+function showExtBanner(msg){
+  if(extBannerDismissed) return;
+  const b = $('#extPairBanner');
+  if(!b) return;
+  const txt = $('#extPairBannerText');
+  if(txt && msg) txt.textContent = msg;
+  b.classList.add('show');
+}
+function pingBrowserExtension(){
+  try{
+    window.postMessage({type:'OPENDL_EXT_PING', daemonUrl: location.origin}, location.origin);
+  }catch(_){}
+}
+async function pairBrowserExtension(opts){
+  const silent = Boolean(opts && opts.silent);
+  if(!state.connected){
+    if(!silent) toast('Sign in to the dashboard first');
+    return;
+  }
+  try{
+    const r = await api('/api/token_reveal', {});
+    if(!r || !r.ok || !r.token){
+      if(!silent) toast((r && r.error) || 'Could not reveal daemon token (loopback only)');
+      return;
+    }
+    const token = String(r.token).trim();
+    const daemonUrl = location.origin;
+    clearTimeout(extPairPendingTimer);
+    extPairPendingTimer = setTimeout(() => {
+      extPairPendingTimer = null;
+      if(!silent){
+        copyText(token, 'Bearer token');
+        toast('Extension not detected on this tab — token copied! Load/reload the extension or paste in Options.');
+        setExtHint(`Daemon URL: ${daemonUrl} · Token copied to clipboard.`);
+      }
+    }, 1200);
+    window.postMessage({type:'OPENDL_PAIR_EXTENSION', daemonUrl, token}, location.origin);
+  }catch(e){
+    if(!silent) toast(e.message || 'Extension pairing failed');
+  }
+}
+window.addEventListener('message', ev => {
+  if(ev.source !== window || ev.origin !== location.origin) return;
+  const d = ev.data;
+  if(!d || typeof d !== 'object') return;
+  if(d.type === 'OPENDL_EXT_STATUS'){
+    extDetected = true;
+    const urlMatches = String(d.daemonUrl || '').replace(/\/+$/, '') === location.origin;
+    if(d.paired && urlMatches){
+      hideExtBanner();
+      setExtHint(`Browser extension connected to ${location.origin}`);
+    } else if(extAutoConnectRequested && state.connected){
+      extAutoConnectRequested = false;
+      pairBrowserExtension({silent:false});
+    } else {
+      const msg = d.paired && !urlMatches
+        ? `OpenDL extension points to ${d.daemonUrl || 'another port'} — click Connect to sync with ${location.origin}`
+        : `OpenDL browser extension detected — click Connect Extension to pair ${location.origin} automatically`;
+      showExtBanner(msg);
+      setExtHint('Extension detected · click Connect Extension to sync URL & token.');
+    }
+  } else if(d.type === 'OPENDL_PAIR_EXTENSION_OK'){
+    clearTimeout(extPairPendingTimer);
+    extPairPendingTimer = null;
+    extDetected = true;
+    hideExtBanner();
+    setExtHint(`Browser extension connected to ${location.origin}`);
+    SFX.chime();
+    toast('Browser extension connected & synced!');
+  } else if(d.type === 'OPENDL_PAIR_EXTENSION_ERR'){
+    clearTimeout(extPairPendingTimer);
+    extPairPendingTimer = null;
+    toast(d.error || 'Extension pairing failed');
+  }
+});
+if($('#pairExtBtn')) $('#pairExtBtn').addEventListener('click', () => { SFX.tap(640); pairBrowserExtension(); });
+if($('#bannerPairExtBtn')) $('#bannerPairExtBtn').addEventListener('click', () => { SFX.tap(640); pairBrowserExtension(); });
+if($('#dismissExtBannerBtn')) $('#dismissExtBannerBtn').addEventListener('click', () => { extBannerDismissed = true; hideExtBanner(); });
 let tokenRotating = false;
 $('#rotateTokenBtn').addEventListener('click', async () => {
   if(tokenRotating) return;
@@ -2124,7 +2238,12 @@ $('#rotateTokenBtn').addEventListener('click', async () => {
       $('#tokenInput').value = r.token;
       if (typeof renderMcpSnippet === 'function') renderMcpSnippet();
       SFX.chime();
-      toast('Bearer token rotated (displayed once; copy now if needed)');
+      if (extDetected) {
+        window.postMessage({type:'OPENDL_PAIR_EXTENSION', daemonUrl: location.origin, token: r.token}, location.origin);
+        toast('Bearer token rotated & synced to browser extension');
+      } else {
+        toast('Bearer token rotated (displayed once; copy now if needed)');
+      }
     }
   } catch (e) { toast(e.message || 'Rotate failed'); }
   finally {
@@ -2304,6 +2423,11 @@ async function pollNow(){
 async function pollAll(){
   await pollNow();
   if(state.connected){
+    pingBrowserExtension();
+    if(extAutoConnectRequested && extDetected){
+      extAutoConnectRequested = false;
+      pairBrowserExtension({silent:false});
+    }
     await Promise.all([refreshConfig(), refreshQueues(), refreshSchedules(), refreshEvents()]);
   }
 }

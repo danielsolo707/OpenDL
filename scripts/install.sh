@@ -54,8 +54,10 @@ else
 fi
 
 if command -v opendl >/dev/null 2>&1; then
+  opendl setup || true
   opendl doctor || true
 elif [ -n "${BIN_DIR:-}" ] && [ -x "$BIN_DIR/opendl" ]; then
+  "$BIN_DIR/opendl" setup || true
   "$BIN_DIR/opendl" doctor || true
 fi
-echo "OpenDL installed. Try: opendl web"
+echo "OpenDL installed & browser auto-wake configured! Try: opendl web"
