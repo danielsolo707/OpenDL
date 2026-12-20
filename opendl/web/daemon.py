@@ -31,7 +31,17 @@ _TOKEN_FILE = "opendl.token"
 _SESSION_COOKIE = "opendl_session"
 _MAX_SESSIONS = 64
 _PAIR_TTL = 120.0
-_ALLOWED_DAEMON_META_KEYS = {"origin", "actor", "note", "tags", "post_process", "webhook", "aria2_args"}
+_ALLOWED_DAEMON_META_KEYS = {
+    "origin",
+    "actor",
+    "note",
+    "tags",
+    "post_process",
+    "webhook",
+    "aria2_args",
+    "browser_headers",
+    "referer",
+}
 _ALLOWED_DAEMON_ORIGINS = {"human", "web", "cli", "api"}
 MAX_BODY = 1024 * 1024  # 1 MiB is plenty for JSON commands
 _FAVICON_SVG = (
@@ -136,6 +146,20 @@ def _sanitize_daemon_meta(raw_meta, body: dict, *, allow_exec_hooks: bool) -> di
         if not isinstance(raw_args, list) or not all(isinstance(a, str) for a in raw_args):
             raise _BadRequest("aria2_args must be a list of strings")
         out["aria2_args"] = list(raw_args)
+
+    if "browser_headers" in meta_in and meta_in["browser_headers"] is not None:
+        if not isinstance(meta_in["browser_headers"], bool):
+            raise _BadRequest("meta.browser_headers must be a boolean")
+        out["browser_headers"] = meta_in["browser_headers"]
+
+    if "referer" in meta_in and meta_in["referer"] is not None:
+        ref_s = str(meta_in["referer"]).strip()
+        if ref_s:
+            if "\r" in ref_s or "\n" in ref_s or len(ref_s) > 2048:
+                raise _BadRequest("meta.referer is invalid")
+            if urlparse(ref_s).scheme.lower() not in ("http", "https"):
+                raise _BadRequest("meta.referer must use http or https")
+            out["referer"] = ref_s
 
     return out
 

@@ -1,9 +1,98 @@
-<!doctype html><html><head><meta charset="utf-8"><style>body{font:15px system-ui,sans-serif;max-width:640px;margin:32px auto;padding:0 16px}label{display:block;margin:14px 0 5px}input{width:100%;box-sizing:border-box;padding:9px}button{margin-top:16px;padding:9px 14px}</style></head><body>
-<h1>OpenDL extension options</h1>
-<p>Start the daemon with <code>opendl web</code>, then paste the token from <code>opendl token</code>. The token is stored persistently in this extension's local browser storage and is only sent to your loopback daemon.</p>
-<label>Daemon URL<input id="daemonUrl" value="http://127.0.0.1:1700"></label>
-<label>Daemon token<input id="token" type="password" autocomplete="off"></label>
-<label>Default queue<input id="queue" value="default"></label>
-<label>Default destination folder<input id="destDir"></label>
-<button id="save">Save</button> <button id="test">Test connection</button><p id="status" role="status"></p>
-<script src="shared.js"></script><script src="options.js"></script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>OpenDL extension options</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="options">
+  <div class="shell">
+    <div class="header">
+      <div class="brand">
+        <img src="icons/icon-48.png" alt="OpenDL">
+        <div>
+          <div class="brand-name"><span class="wm-open">Open</span>DL Extension Options</div>
+          <p class="muted">Loopback-only connection to your local OpenDL daemon.</p>
+        </div>
+      </div>
+      <div id="connPill" class="pill"><span class="dot"></span><span id="connText">Not tested</span></div>
+    </div>
+
+    <div class="card">
+      <h2 class="section-title">Connection</h2>
+      <p class="muted" style="margin-bottom:10px">Start the daemon with <code>opendl web</code>, then copy the token from <code>opendl token</code>. Stored only in this extension's local browser storage.</p>
+      <div class="field">
+        <label for="daemonUrl">Daemon URL (loopback only)</label>
+        <input id="daemonUrl" type="url" value="http://127.0.0.1:1700" placeholder="http://127.0.0.1:1700">
+      </div>
+      <div class="field">
+        <label for="token">Daemon token</label>
+        <div class="input-group">
+          <input id="token" type="password" autocomplete="off" placeholder="Paste token from `opendl token`">
+          <button id="toggleToken" class="btn btn-ghost" type="button">Show</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2 class="section-title">Download defaults</h2>
+      <div class="row">
+        <div class="field">
+          <label for="queue">Default queue</label>
+          <input id="queue" type="text" value="default" placeholder="default">
+        </div>
+        <div class="field">
+          <label for="destDir">Default destination folder</label>
+          <input id="destDir" type="text" placeholder="Leave empty for OpenDL default">
+        </div>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <span class="toggle-label">Send Referer &amp; browser headers</span>
+          <span class="toggle-hint">Helps downloads that require a matching Referer or browser-like headers.</span>
+        </div>
+        <label class="switch">
+          <input id="sendBrowserHeaders" type="checkbox" checked>
+          <span class="slider"></span>
+        </label>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2 class="section-title">Auto-intercept</h2>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <span class="toggle-label">Intercept browser downloads</span>
+          <span class="toggle-hint">Hands new http(s) downloads to OpenDL. Fails open if the daemon is offline.</span>
+        </div>
+        <label class="switch">
+          <input id="autoIntercept" type="checkbox">
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <div class="field">
+          <label for="minInterceptMB">Minimum size (MB, 0 = all)</label>
+          <input id="minInterceptMB" type="number" min="0" step="1" value="0">
+        </div>
+        <div class="field">
+          <label for="ignoredDomains">Ignored domains (comma-separated)</label>
+          <input id="ignoredDomains" type="text" placeholder="example.com, localhost">
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="actions">
+        <button id="save" class="btn btn-primary" type="button">Save settings</button>
+        <button id="test" class="btn" type="button">Test connection</button>
+        <button id="openDashboard" class="btn" type="button">Open Dashboard</button>
+      </div>
+      <div id="status" class="status" role="status"></div>
+      <p class="muted" style="margin-top:8px">Privacy note: OpenDL intentionally does not request <code>&lt;all_urls&gt;</code> cookie access, keeping host permissions restricted strictly to loopback addresses.</p>
+    </div>
+  </div>
+  <script src="shared.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>

@@ -1,10 +1,61 @@
-<!doctype html><html><head><meta charset="utf-8"><style>
-body{font:14px system-ui,sans-serif;width:320px;margin:16px;color:#17202a}label{display:block;margin:10px 0 4px}input{width:100%;box-sizing:border-box;padding:8px}button{margin-top:12px;padding:9px 12px;cursor:pointer}#status{margin-top:12px;white-space:pre-wrap}.muted{color:#5f6b7a}
-</style></head><body>
-<h2>OpenDL</h2><div id="connection" class="muted">Checking daemon…</div>
-<label>URL<input id="url" type="url" placeholder="https://example.com/file.zip"></label>
-<label>Queue<input id="queue" value="default"></label>
-<label>Destination folder (optional)<input id="destDir" placeholder="Leave empty for OpenDL default"></label>
-<button id="send">Send to OpenDL</button> <button id="options">Options</button>
-<div id="status" role="status"></div>
-<script src="shared.js"></script><script src="popup.js"></script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>OpenDL</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="popup">
+  <div class="shell">
+    <div class="header">
+      <div class="brand">
+        <img src="icons/icon-48.png" alt="OpenDL">
+        <div class="brand-name"><span class="wm-open">Open</span>DL</div>
+      </div>
+      <div id="connectionPill" class="pill"><span class="dot"></span><span id="connection">Checking…</span></div>
+    </div>
+
+    <div class="card">
+      <div class="field">
+        <label for="url">Download URL</label>
+        <input id="url" type="url" placeholder="https://example.com/file.zip">
+      </div>
+      <div class="row">
+        <div class="field">
+          <label for="queue">Queue</label>
+          <select id="queue">
+            <option value="default">default</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="destDir">Folder (optional)</label>
+          <input id="destDir" type="text" placeholder="Default folder">
+        </div>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <span class="toggle-label">Auto-intercept downloads</span>
+          <span class="toggle-hint">Route browser downloads to OpenDL</span>
+        </div>
+        <label class="switch">
+          <input id="autoIntercept" type="checkbox">
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="actions" style="margin-top:8px">
+        <button id="send" class="btn btn-primary" type="button">Send to OpenDL</button>
+        <button id="dashboard" class="btn btn-ghost" type="button" title="Open Web Dashboard">Dashboard</button>
+        <button id="options" class="btn btn-ghost" type="button" title="Extension Options">Options</button>
+      </div>
+      <div id="status" class="status" role="status"></div>
+    </div>
+
+    <div id="recentCard" class="card" hidden>
+      <div class="section-title">Recent transfers</div>
+      <div id="recentList" class="job-list"></div>
+    </div>
+  </div>
+  <script src="shared.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

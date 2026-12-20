@@ -64,7 +64,7 @@ class ProductizationTests(unittest.TestCase):
         expected_hosts = {"http://127.0.0.1/*", "http://localhost/*", "http://[::1]/*"}
         for browser, manifest in (("chrome", chrome), ("firefox", firefox)):
             self.assertEqual(manifest["manifest_version"], 3, browser)
-            for perm in ("contextMenus", "storage", "activeTab"):
+            for perm in ("contextMenus", "storage", "activeTab", "downloads", "alarms"):
                 self.assertIn(perm, manifest["permissions"], browser)
             self.assertEqual(set(manifest["host_permissions"]), expected_hosts, browser)
             self.assertEqual(manifest["action"]["default_popup"], "popup.html", browser)
@@ -78,8 +78,13 @@ class ProductizationTests(unittest.TestCase):
         self.assertIn("only connects to a loopback", shared)
         self.assertIn("Authorization", shared)
         self.assertIn("storage.local.set", shared)
+        self.assertIn("isSupportedDownloadUrl", shared)
+        self.assertIn("browser_headers", shared)
         background = (root / "extension" / "background.js").read_text(encoding="utf-8")
         self.assertIn('typeof importScripts === "function"', background)
+        self.assertIn("contextMenus.removeAll", background)
+        self.assertIn("EXT.alarms.create", background)
+        self.assertIn("downloads.onCreated", background)
         options = (root / "extension" / "options.js").read_text(encoding="utf-8")
         self.assertIn("readFormSettings", options)
         self.assertIn('api("/api/version", {}, candidate)', options)
@@ -99,6 +104,7 @@ class ProductizationTests(unittest.TestCase):
                         "manifest.json",
                         "shared.js",
                         "background.js",
+                        "style.css",
                         "popup.html",
                         "popup.js",
                         "options.html",
@@ -109,6 +115,24 @@ class ProductizationTests(unittest.TestCase):
                     ):
                         self.assertIn(asset, names)
                     self.assertEqual(json.loads(zf.read("manifest.json")), manifest)
+
+    def test_daemon_meta_sanitizer_allows_safe_browser_headers_and_referer(self):
+        from opendl.web.daemon import _BadRequest, _sanitize_daemon_meta
+
+        clean = _sanitize_daemon_meta(
+            {"origin": "web", "actor": "browser-extension", "browser_headers": True, "referer": "https://example.com/page"},
+            {},
+            allow_exec_hooks=False,
+        )
+        self.assertEqual(clean["browser_headers"], True)
+        self.assertEqual(clean["referer"], "https://example.com/page")
+
+        with self.assertRaises(_BadRequest):
+            _sanitize_daemon_meta({"browser_headers": "yes"}, {}, allow_exec_hooks=False)
+        with self.assertRaises(_BadRequest):
+            _sanitize_daemon_meta({"referer": "javascript:alert(1)"}, {}, allow_exec_hooks=False)
+        with self.assertRaises(_BadRequest):
+            _sanitize_daemon_meta({"referer": "https://example.com/\r\nX-Injected: 1"}, {}, allow_exec_hooks=False)
 
     def test_doctor_optional_dependency_hints_use_correct_distribution(self):
         from opendl.core import doctor as doctor_mod

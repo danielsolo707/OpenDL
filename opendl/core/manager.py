@@ -1295,6 +1295,13 @@ class DownloadManager:
                     if req_method == "GET":
                         req_method = "POST"
                 req_browser_headers = bool(job.meta.get("browser_headers"))
+                req_referer = job.meta.get("referer")
+                if isinstance(req_referer, str):
+                    ref_s = req_referer.strip()
+                    if ref_s and "\r" not in ref_s and "\n" not in ref_s and ref_s.lower().startswith(("http://", "https://")):
+                        if base_headers is None:
+                            base_headers = {}
+                        base_headers["Referer"] = ref_s
             if req_method == "POST" and job_policy is not None and not job_policy.get("allow_post"):
                 raise DownloadError("POST downloads are disabled under this origin policy")
 

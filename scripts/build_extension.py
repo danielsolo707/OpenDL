@@ -13,6 +13,7 @@ SOURCE = ROOT / "extension"
 ASSETS = (
     "shared.js",
     "background.js",
+    "style.css",
     "popup.html",
     "popup.js",
     "options.html",
@@ -36,7 +37,7 @@ def validate_manifest(browser: str, manifest: dict) -> None:
     if manifest.get("manifest_version") != 3:
         raise ValueError(f"{browser}: manifest_version must be 3")
     perms = set(manifest.get("permissions") or [])
-    for needed in ("contextMenus", "storage", "activeTab"):
+    for needed in ("contextMenus", "storage", "activeTab", "downloads", "alarms"):
         if needed not in perms:
             raise ValueError(f"{browser}: missing permission {needed!r}")
     hosts = set(manifest.get("host_permissions") or [])

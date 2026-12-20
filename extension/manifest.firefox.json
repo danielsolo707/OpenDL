@@ -3,7 +3,7 @@
   "name": "OpenDL",
   "version": "0.1.0",
   "description": "Send links to your local OpenDL daemon.",
-  "permissions": ["contextMenus", "storage", "activeTab"],
+  "permissions": ["contextMenus", "storage", "activeTab", "downloads", "alarms"],
   "host_permissions": ["http://127.0.0.1/*", "http://localhost/*", "http://[::1]/*"],
   "background": {"scripts": ["shared.js", "background.js"]},
   "action": {
