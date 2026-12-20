@@ -4,7 +4,7 @@ Manifest V3 extension for Chrome/Chromium and Firefox (alpha — **not yet publi
 
 - **Link & page context menus** (`Download with OpenDL` sends the originating page as `Referer`).
 - **Dark Sea Glass popup** with live daemon status, real queue dropdown from `/api/queues`, quick **Auto-intercept** toggle, recent/active transfers strip, and a shortcut to the Web Dashboard.
-- **Optional auto-intercept** for browser downloads (`downloads` permission, **off by default**, fail-open if the daemon is offline), with minimum file size and ignored-domain filters.
+- **FDM-style automatic download catching (ON by default)** — hands new `http(s)` downloads to OpenDL (`downloads` permission), pausing them during handoff so small files don't race to completion, and resuming automatically in the browser if OpenDL is offline or rejects the request (fail-open). Includes **Pause catching downloads from all sites** and **Don't catch downloads from this site** right in the popup.
 - **URL validation & MV3 reliability**: only `http://` and `https://` URLs are forwarded, context menus clear cleanly before re-registering, and badge clears use an `alarms` fallback so a sleeping service worker cannot leave a stale badge.
 
 The extension talks **directly to the local OpenDL daemon over loopback HTTP** (`http://127.0.0.1:1700` by default). It does not require Native Messaging registration; the optional `opendl native-host` command remains available only for custom integrations.
@@ -42,7 +42,7 @@ Chrome and Firefox need different manifest background declarations, so the sourc
 - **Daemon token** — stored persistently in this extension's local browser storage (`storage.local`), never sent anywhere except your loopback daemon. Tokens saved by older versions in session storage are migrated automatically on first use.
 - **Default queue** and **Default destination folder** — used by the popup and context-menu actions. The destination folder is optional; leave it blank to use OpenDL's default download folder.
 - **Send Referer & browser headers** — enabled by default; passes `meta.browser_headers` and validated `http(s)` `Referer` headers to the local daemon (no `<all_urls>` cookie permission is requested).
-- **Auto-intercept browser downloads** — off by default; hands new `http(s)` downloads to OpenDL (skipping loopback URLs, ignored domains, and files smaller than your minimum size threshold). If OpenDL is offline or rejects the request, the browser download continues untouched.
+- **Catch downloads from all sites** — enabled by default (FDM-style); hands new `http(s)` downloads to OpenDL (skipping the daemon's own origin, ignored domains/referrers, and files smaller than your minimum size threshold). If OpenDL is offline or rejects the request, the browser download resumes untouched.
 - **Test connection** — tests the values currently typed in the form, even before saving.
 
 ## Security model

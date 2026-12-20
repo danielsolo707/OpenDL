@@ -15,37 +15,46 @@
       <div id="connectionPill" class="pill"><span class="dot"></span><span id="connection">Checking…</span></div>
     </div>
 
+    <div class="card menu-card">
+      <button id="toggleCatch" class="menu-item" type="button">
+        <span class="menu-check" aria-hidden="true">✓</span>
+        <span class="menu-copy">
+          <span class="menu-label">Pause catching downloads from all sites</span>
+          <span id="catchSub" class="menu-sub">Active — catching new downloads</span>
+        </span>
+      </button>
+      <button id="toggleSite" class="menu-item" type="button" disabled>
+        <span class="menu-check" aria-hidden="true">✓</span>
+        <span class="menu-copy">
+          <span class="menu-label">Don't catch downloads from this site</span>
+          <span id="siteSub" class="menu-sub">No website active</span>
+        </span>
+      </button>
+      <div class="menu-sep"></div>
+      <div class="footer-links">
+        <button id="dashboard" class="btn btn-ghost" type="button">Dashboard</button>
+        <button id="options" class="btn btn-ghost" type="button">Options</button>
+        <button id="help" class="btn btn-ghost" type="button">Help</button>
+      </div>
+    </div>
+
     <div class="card">
+      <div class="section-title">Send link manually</div>
       <div class="field">
-        <label for="url">Download URL</label>
         <input id="url" type="url" placeholder="https://example.com/file.zip">
       </div>
       <div class="row">
         <div class="field">
-          <label for="queue">Queue</label>
-          <select id="queue">
+          <select id="queue" aria-label="Queue">
             <option value="default">default</option>
           </select>
         </div>
         <div class="field">
-          <label for="destDir">Folder (optional)</label>
-          <input id="destDir" type="text" placeholder="Default folder">
+          <input id="destDir" type="text" placeholder="Default folder" aria-label="Destination folder">
         </div>
-      </div>
-      <div class="toggle-row">
-        <div class="toggle-copy">
-          <span class="toggle-label">Auto-intercept downloads</span>
-          <span class="toggle-hint">Route browser downloads to OpenDL</span>
-        </div>
-        <label class="switch">
-          <input id="autoIntercept" type="checkbox">
-          <span class="slider"></span>
-        </label>
       </div>
       <div class="actions" style="margin-top:8px">
         <button id="send" class="btn btn-primary" type="button">Send to OpenDL</button>
-        <button id="dashboard" class="btn btn-ghost" type="button" title="Open Web Dashboard">Dashboard</button>
-        <button id="options" class="btn btn-ghost" type="button" title="Extension Options">Options</button>
       </div>
       <div id="status" class="status" role="status"></div>
     </div>

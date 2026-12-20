@@ -33,8 +33,8 @@ body {
 }
 
 body.popup {
-  width: 364px;
-  padding: 14px;
+  width: 360px;
+  padding: 12px;
 }
 
 body.options {
@@ -316,9 +316,12 @@ select option {
 .status {
   margin-top: 8px;
   font-size: 12px;
-  min-height: 16px;
   color: var(--muted);
   white-space: pre-wrap;
+}
+
+.status:empty {
+  display: none;
 }
 
 .status.ok {
@@ -401,4 +404,125 @@ code {
   border-radius: 5px;
   font-size: 11.5px;
   color: var(--accent);
+}
+
+/* FDM-style quick menu rows */
+.menu-card {
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.menu-item {
+  width: 100%;
+  appearance: none;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  color: var(--text);
+  padding: 9px 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+  transition: background 0.14s, border-color 0.14s;
+}
+
+.menu-item:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(148, 210, 224, 0.18);
+}
+
+.menu-item:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.menu-check {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  border: 1px solid rgba(148, 210, 224, 0.3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 800;
+  color: transparent;
+  background: rgba(6, 16, 27, 0.55);
+  flex: none;
+  transition: all 0.14s;
+}
+
+.menu-item.active .menu-check {
+  background: rgba(56, 232, 223, 0.22);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.menu-item.paused .menu-check {
+  background: rgba(251, 191, 36, 0.22);
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.menu-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.menu-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.menu-sub {
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.menu-sep {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 8px;
+}
+
+.manual-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  background: none;
+  border: none;
+  padding: 0;
+  width: 100%;
+  cursor: pointer;
+}
+
+.manual-toggle:hover {
+  color: var(--text);
+}
+
+.footer-links {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.footer-links .btn {
+  flex: 1;
+  padding: 7px 8px;
+  font-size: 11.5px;
 }

@@ -26,12 +26,21 @@ function isSupportedDownloadUrl(value) {
   }
 }
 
-function isLoopbackUrl(value) {
+function isSameOriginAsDaemon(rawUrl, daemonOrigin) {
   try {
-    const url = new URL(String(value || "").trim());
-    return isLoopbackHost(url.hostname);
+    return new URL(String(rawUrl || "").trim()).origin === new URL(daemonOrigin).origin;
   } catch (_) {
     return false;
+  }
+}
+
+function extractHostname(rawUrl) {
+  try {
+    const url = new URL(String(rawUrl || "").trim());
+    if (url.protocol !== "http:" && url.protocol !== "https:") return "";
+    return url.hostname.toLowerCase();
+  } catch (_) {
+    return "";
   }
 }
 
@@ -43,9 +52,13 @@ function sanitizeReferer(value) {
 
 function parseIgnoredDomains(raw) {
   const list = Array.isArray(raw) ? raw : String(raw || "").split(/[\s,;]+/);
-  return list
-    .map((entry) => String(entry || "").trim().toLowerCase().replace(/^\*?\./, ""))
-    .filter(Boolean);
+  return Array.from(
+    new Set(
+      list
+        .map((entry) => String(entry || "").trim().toLowerCase().replace(/^\*?\./, ""))
+        .filter(Boolean)
+    )
+  );
 }
 
 function isDomainIgnored(rawUrl, ignoredRaw) {
@@ -57,6 +70,26 @@ function isDomainIgnored(rawUrl, ignoredRaw) {
   } catch (_) {
     return false;
   }
+}
+
+function isSiteExcluded(rawHost, ignoredRaw) {
+  const host = String(rawHost || "").trim().toLowerCase().replace(/^\*?\./, "");
+  if (!host) return false;
+  const ignored = parseIgnoredDomains(ignoredRaw);
+  return ignored.some((domain) => host === domain || host.endsWith("." + domain));
+}
+
+function toggleIgnoredDomain(ignoredRaw, rawHost) {
+  const host = String(rawHost || "").trim().toLowerCase().replace(/^\*?\./, "");
+  const list = parseIgnoredDomains(ignoredRaw);
+  if (!host) return { list, excluded: false };
+  const exactIdx = list.indexOf(host);
+  if (exactIdx >= 0) {
+    list.splice(exactIdx, 1);
+    return { list, excluded: false };
+  }
+  list.push(host);
+  return { list, excluded: true };
 }
 
 function formatBytes(bytes) {
@@ -105,7 +138,8 @@ async function getSettings() {
     destDir: String(stored.destDir || "").trim(),
     token,
     sendBrowserHeaders: stored.sendBrowserHeaders !== false,
-    autoIntercept: Boolean(stored.autoIntercept),
+    // Catch downloads by default (FDM-style); only paused when explicitly set to false.
+    autoIntercept: stored.autoIntercept !== false,
     minInterceptMB: Number.isFinite(minMB) && minMB > 0 ? minMB : 0,
     ignoredDomains: String(stored.ignoredDomains || ""),
   };
@@ -141,7 +175,7 @@ async function sendToOpenDL(rawUrl, overrides = {}) {
   if (!isSupportedDownloadUrl(url)) {
     throw new Error("Only http:// and https:// URLs can be sent to OpenDL.");
   }
-  const settings = await getSettings();
+  const settings = overrides.settings || await getSettings();
   const meta = {
     origin: "web",
     actor: "browser-extension",
