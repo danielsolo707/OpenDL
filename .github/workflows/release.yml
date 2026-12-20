@@ -16,8 +16,8 @@ jobs:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Verify release tag matches package version
@@ -54,8 +54,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install full feature set and PyInstaller
@@ -72,8 +72,8 @@ jobs:
   build-extension:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Build Chrome and Firefox extension packages
@@ -109,8 +109,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - uses: actions/download-artifact@v4
@@ -125,7 +125,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          RELEASE_FLAGS=""
+          case "${GITHUB_REF_NAME}" in
+            v0.*|*-alpha*|*-beta*|*-rc*|*a[0-9]*|*b[0-9]*)
+              RELEASE_FLAGS="--prerelease"
+              ;;
+          esac
           gh release create "${GITHUB_REF_NAME}" \
             --title "OpenDL ${GITHUB_REF_NAME}" \
             --generate-notes \
+            ${RELEASE_FLAGS} \
             release_assets/*

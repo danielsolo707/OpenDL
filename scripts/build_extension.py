@@ -17,6 +17,9 @@ ASSETS = (
     "popup.js",
     "options.html",
     "options.js",
+    "icons/icon-16.png",
+    "icons/icon-48.png",
+    "icons/icon-128.png",
 )
 MANIFESTS = {
     "chrome": "manifest.chrome.json",
@@ -64,6 +67,11 @@ def validate_manifest(browser: str, manifest: dict) -> None:
         raise ValueError(f"{browser}: action.default_popup must be popup.html")
     if manifest.get("options_page") != "options.html":
         raise ValueError(f"{browser}: options_page must be options.html")
+    icons = manifest.get("icons") or {}
+    for size in ("16", "48", "128"):
+        icon_rel = icons.get(size)
+        if not icon_rel or not (SOURCE / icon_rel).is_file():
+            raise ValueError(f"{browser}: missing icon for size {size}: {icon_rel!r}")
 
 
 def build_extension(out_dir: str | Path | None = None) -> dict[str, dict[str, str]]:
@@ -86,11 +94,13 @@ def build_extension(out_dir: str | Path | None = None) -> dict[str, dict[str, st
             src = SOURCE / asset
             if not src.is_file():
                 raise FileNotFoundError(f"extension asset missing: {src}")
-            shutil.copy2(src, stage / asset)
+            dst = stage / asset
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
         zip_path = out / f"opendl-extension-{browser}.zip"
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for item in sorted(stage.iterdir()):
-                zf.write(item, arcname=item.name)
+            for item in sorted(p for p in stage.rglob("*") if p.is_file()):
+                zf.write(item, arcname=item.relative_to(stage).as_posix())
         results[browser] = {"dir": str(stage), "zip": str(zip_path)}
     return results
 

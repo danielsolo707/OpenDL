@@ -1,7 +1,26 @@
 # Changelog
 
-## Unreleased
+All notable changes to OpenDL are documented in this file.
 
+## [0.1.0] - 2026-12-20 (Public Alpha)
+
+> **Status:** Early public alpha (`0.1.0`). Core pure-stdlib HTTP(S)/HLS engine,
+> SQLite WAL persistence, CLI, Web Dashboard, TUI, and MCP server are tested
+> locally against embedded servers. External backends (`qBittorrent`, `aria2c`,
+> `yt-dlp`) are optional integrations and require manual verification against
+> real upstream services.
+
+### License & Release Preparation
+- **Adopted `MITNC-1.0` (`LicenseRef-MITNC-1.0`, [MIT + NO CLAUDE](LICENSE)):** OpenDL is free to use, modify, redistribute, and sell by everyone **except** Anthropic, PBC (its affiliates, personnel acting for it, crawlers, and models/training pipelines). This change protests Anthropic's contradictory policies — specifically its December 18, 2026 decision to restrict public users from LLM pretraining research starting with its next Opus model while keeping internal research unrestricted. Because of the entity exclusion, `MITNC-1.0` is source-available rather than OSI-approved open source.
+- Updated `README.md` badge and License section to match `LICENSE` and `pyproject.toml` and explain the rationale and non-OSI classification transparently.
+- Fixed a flaky timing assertion in `tests/test_regressions.py` (`test_capped_206_and_fast_sibling_abort_and_probe_retry`) that intermittently failed on busy `macos-latest` CI runners (using `time.monotonic()` with a 4.5s slow sibling and a 2.5s fast-abort bound).
+- Hardened `scripts/build_binaries.py` to bundle `fastmcp` only into `opendl-mcp` (and `rich` only into `opendl`), avoiding bloated CLI binaries, and to collect `yt_dlp` submodules/data when present.
+- Added generated PNG icons (`16`, `48`, `128`) and manifest entries for the Chrome/Firefox MV3 browser extension (`extension/`), and updated `scripts/build_extension.py` to package and validate them.
+- Updated `.github/workflows/release.yml` to mark alpha/pre-release tags (including `v0.*` and `-alpha`/`-beta`/`-rc`) with `--prerelease` on GitHub Releases, and upgraded both `ci.yml` and `release.yml` to Node.js 24-native `actions/checkout@v6` and `actions/setup-python@v6`.
+- Removed duplicate full test execution in `.github/workflows/ci.yml` (now runs `pytest -q` once with full extras and `unittest` in the core-only clean wheel venv).
+- Upgraded `scripts/install.sh` for parity with `scripts/install.ps1` (Python 3.10+ version check, `--full` flag for `opendl-cli[all]`, and `--help`).
+
+### Packaging, Productization & Fixes
 - Fixed the mypy type error in the daemon pairing state (`opendl/web/daemon.py`) that turned CI red on every platform before tests could run; the pairing state is now a typed record and the daemon module is back to zero mypy errors.
 - `opendl doctor` now reports the real console-script location for the running interpreter (e.g. `<venv>/bin/opendl`) when `opendl` is installed but its directory is not on `PATH`, instead of always suggesting `~/.local/bin`.
 - MCP tests no longer depend on the test runner's free disk space (the 256 MiB headroom is disabled in test servers and covered by a dedicated mocked policy test), so the suite passes on small tmpfs/CI volumes.
@@ -22,16 +41,6 @@
 - Upgraded `scripts/install.ps1` (Python 3.10+ check, `pipx` preference, `-Full` / `-NoPathUpdate` switches, automatic User-scope `Scripts` PATH addition, post-install `doctor` check) and `scripts/install.sh` (fallback to `$BIN_DIR/opendl doctor`).
 - Added `.github/workflows/release.yml` (with release-tag vs package-version verification, tests, wheel/sdist build and clean-venv check, portable binaries collecting `tzdata`, extension zips, PyPI Trusted Publishing, and a GitHub Release with `SHA256SUMS`). Added `macos-latest` to `.github/workflows/ci.yml`, set UTF-8 environment variables, fixed the Rich console test for legacy Windows code pages, deduplicated `MANIFEST.in`, updated `.gitignore`, and refreshed `uv.lock` for `opendl-cli`.
 - Added `opendl doctor` first-run diagnostics, explicit `opendl update` release checking without silent self-update, opt-in local-only telemetry foundation (off by default, no upload), and privacy/security/quickstart/MCP/extension/FAQ/support documentation.
-
-All notable changes to OpenDL are documented in this file.
-
-## [0.1.0] - 2026-12-19 (Public Alpha)
-
-> **Status:** Early public alpha (`0.1.0`). Core pure-stdlib HTTP(S)/HLS engine,
-> SQLite WAL persistence, CLI, Web Dashboard, TUI, and MCP server are tested
-> locally against embedded servers. External backends (`qBittorrent`, `aria2c`,
-> `yt-dlp`) are optional integrations and require manual verification against
-> real upstream services.
 
 ### Added
 - **Pure-stdlib HTTP(S) Core Engine (`opendl/engine/http.py`, `opendl/core/`)**

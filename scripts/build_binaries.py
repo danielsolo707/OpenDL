@@ -66,7 +66,13 @@ def _build_one(name: str, entry: Path, out_dir: Path) -> Path:
         "--hidden-import",
         "opendl.web.dashboard",
     ]
-    for module in ("fastmcp", "rich"):
+    # Bundle optional deps per binary so `opendl` doesn't bloat with `fastmcp`
+    # and `opendl-mcp` doesn't bloat with `rich`.
+    per_binary_collect = {
+        "opendl": ("rich", "yt_dlp"),
+        "opendl-mcp": ("fastmcp",),
+    }
+    for module in per_binary_collect.get(name, ()):
         if importlib.util.find_spec(module) is not None:
             cmd.extend(["--collect-all", module])
     if importlib.util.find_spec("tzdata") is not None:

@@ -95,7 +95,18 @@ class ProductizationTests(unittest.TestCase):
                 self.assertTrue(zpath.is_file())
                 with zipfile.ZipFile(zpath) as zf:
                     names = set(zf.namelist())
-                    for asset in ("manifest.json", "shared.js", "background.js", "popup.html", "popup.js", "options.html", "options.js"):
+                    for asset in (
+                        "manifest.json",
+                        "shared.js",
+                        "background.js",
+                        "popup.html",
+                        "popup.js",
+                        "options.html",
+                        "options.js",
+                        "icons/icon-16.png",
+                        "icons/icon-48.png",
+                        "icons/icon-128.png",
+                    ):
                         self.assertIn(asset, names)
                     self.assertEqual(json.loads(zf.read("manifest.json")), manifest)
 

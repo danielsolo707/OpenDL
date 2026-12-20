@@ -26,8 +26,8 @@ jobs:
           - os: windows-latest
             python-version: "3.12"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install
@@ -43,8 +43,6 @@ jobs:
         run: ruff check opendl tests scripts
       - name: Typecheck baseline (mypy)
         run: python scripts/check_mypy_baseline.py
-      - name: Test (unittest, full extras)
-        run: python -m unittest discover -s tests -t . -v
       - name: Test (pytest, full extras)
         run: python -m pytest -q
       - name: Secret scan

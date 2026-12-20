@@ -1706,7 +1706,7 @@ class TestEngineOverhaulAndNetworkRegressions(_Temp):
                         try:
                             self.wfile.write(b"a" * 8192)
                             self.wfile.flush()
-                            time.sleep(0.1)
+                            time.sleep(0.15)
                         except OSError:
                             break
                 else:
@@ -1716,11 +1716,12 @@ class TestEngineOverhaulAndNetworkRegressions(_Temp):
         srv2, port2 = _serve(OneBadSpanH)
         self.addCleanup(srv2.server_close)
         self.addCleanup(srv2.shutdown)
-        t_s = time.time()
+        t_s = time.monotonic()
         with self.assertRaises(DownloadError):
             HttpEngine().download(f"http://127.0.0.1:{port2}/bad.bin", os.path.join(self.tmp, "bad.bin"),
                                   connections=2, retries=0)
-        self.assertLess(time.time() - t_s, 1.5)
+        # Slow sibling would take ~4.5s (30 * 0.15s) if not aborted early; allow headroom for busy CI runners.
+        self.assertLess(time.monotonic() - t_s, 2.5)
 
         # Transient probe error retries once and succeeds
         calls = [0]

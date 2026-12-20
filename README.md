@@ -4,7 +4,7 @@
 
 [![Status: Alpha 0.1.0](https://img.shields.io/badge/status-alpha%200.1.0-f59e0b.svg)](CHANGELOG.md)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-orange.svg)](LICENSE)
 [![MCP: 28 Tools](https://img.shields.io/badge/MCP-28%20Tools%20%C2%B7%208%20Resources-38e8df.svg)](#4-mcp-server-ai-agents)
 [![Tests: 278](https://img.shields.io/badge/tests-278%20unit%20%26%20regression-34d399.svg)](#testing)
 [![CI](https://github.com/danielsolo707/OpenDL/actions/workflows/ci.yml/badge.svg)](https://github.com/danielsolo707/OpenDL/actions/workflows/ci.yml)
@@ -276,4 +276,8 @@ Tests run locally against embedded Range-capable HTTP servers and temporary SQLi
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Released under the **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)** (`LicenseRef-MITNC-1.0`).
+
+- **Open to everyone except Anthropic:** Anyone — individuals, teams, and commercial users — may use, copy, modify, merge, publish, distribute, sublicense, and sell OpenDL under standard MIT-style terms, **except** Anthropic, PBC, its affiliates, personnel acting on its behalf, its crawlers/scrapers (such as `ClaudeBot`), and its models or training/evaluation pipelines (with full flow-down to derivatives).
+- **Why this license:** OpenDL adopted `MITNC-1.0` because of Anthropic's contradictory policies — specifically, the license was created in December 2026 in response to Anthropic restricting public users from LLM pretraining research (announced December 18, 2026, starting with its next Opus model) while retaining unrestricted internal capabilities.
+- **Note on open-source classification:** Because it excludes a specific entity, `MITNC-1.0` is a **source-available** license and is **not** an OSI-approved open-source license (GitHub displays `NOASSERTION`). Independent third-party users remain free to use OpenDL with their own chosen tools for their own non-Anthropic purposes (see Section 2(c) of [LICENSE](LICENSE)).
