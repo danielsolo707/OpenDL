@@ -3,6 +3,7 @@
 **An early-alpha (`0.1.0`), zero-dependency core download manager for terminal users, local web control, and AI agents.**
 
 [![Status: Alpha 0.1.0](https://img.shields.io/badge/status-alpha%200.1.0-f59e0b.svg)](CHANGELOG.md)
+[![PyPI](https://img.shields.io/pypi/v/opendl-cli.svg)](https://pypi.org/project/opendl-cli/)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-orange.svg)](LICENSE)
 [![MCP: 28 Tools](https://img.shields.io/badge/MCP-28%20Tools%20%C2%B7%208%20Resources-38e8df.svg)](#4-mcp-server-ai-agents)
@@ -65,41 +66,47 @@
 
 OpenDL's core engine, CLI, and Web Daemon require **only Python 3.10+** (zero third-party dependencies).
 
-> **Status:** OpenDL is an early alpha and is **not published to PyPI yet**, and there is **no GitHub Release yet**. Install from source today (below); the PyPI package and portable release builds are coming with the first tagged release. When published, the distribution name will be **`opendl-cli`** (the `opendl` name on PyPI belongs to an unrelated project) and the installed commands will remain **`opendl`** and **`opendl-mcp`**.
+> **Distribution name:** OpenDL is published on PyPI as **[`opendl-cli`](https://pypi.org/project/opendl-cli/)** (the plain `opendl` name belongs to an unrelated project). The installed commands remain **`opendl`** and **`opendl-mcp`**.
 
-### Install from source (the way that works today)
+### Recommended: Install from PyPI
+
+```bash
+# Isolated CLI install with pipx (recommended):
+pipx install "opendl-cli[all]"
+opendl doctor
+
+# Or with pip (core only = zero third-party dependencies):
+python -m pip install --user opendl-cli
+# Full desktop setup (Rich TUI + MCP server + yt-dlp + Windows tzdata):
+python -m pip install --user "opendl-cli[all]"
+```
+
+| Extra | Purpose |
+| :--- | :--- |
+| `opendl-cli` | Core CLI + Web Dashboard + basic TUI (zero third-party dependencies) |
+| `opendl-cli[tui]` | Full-viewport Rich TUI Control Center (`rich>=13`) |
+| `opendl-cli[mcp]` | MCP server for AI agents (`fastmcp>=2`) |
+| `opendl-cli[ytdlp]` | Video/audio downloads via `yt-dlp` |
+| `opendl-cli[all]` | TUI + MCP + `yt-dlp` + Windows `tzdata` |
+
+Quote extras so your shell does not expand brackets.
+
+### Portable builds & browser extension (GitHub Releases)
+
+Download from **[OpenDL Releases (`v0.1.0` Pre-release)](https://github.com/danielsolo707/OpenDL/releases/tag/v0.1.0)** and verify against `SHA256SUMS`:
+
+- **Portable builds (no Python required):** `opendl-portable-windows-x64.zip`, `opendl-portable-linux-x64.zip`, `opendl-portable-macos-arm64.zip` (unzip and run `OpenDL-Web.bat` or `./opendl-web.sh`).
+- **Browser extension zips:** `opendl-extension-chrome.zip` and `opendl-extension-firefox.zip` — see [extension/README.md](extension/README.md) for load instructions.
+- **Helper install scripts:** [scripts/install.ps1](scripts/install.ps1) (Windows) and [scripts/install.sh](scripts/install.sh) (Linux/macOS, supports `--full`).
+
+### Install from source
 
 ```bash
 git clone https://github.com/danielsolo707/OpenDL.git
 cd OpenDL
-
-# Recommended full desktop setup (Rich interactive TUI + MCP server + yt-dlp)
-pip install -e ".[all]"
+python -m pip install -e ".[all]"
 opendl doctor
-
-# Or core only: CLI + Web Dashboard + basic TUI, zero third-party dependencies
-# pip install -e .
 ```
-
-| Extra (from a checkout) | Purpose |
-| :--- | :--- |
-| `pip install -e ".[tui]"` | Full-viewport Rich TUI Control Center (`rich>=13`) |
-| `pip install -e ".[mcp]"` | MCP server for AI agents (`fastmcp>=2`) |
-| `pip install -e ".[ytdlp]"` | Video/audio downloads via `yt-dlp` |
-| `pip install -e ".[all]"` | TUI + MCP + `yt-dlp` + Windows `tzdata` |
-| `pip install -e ".[dev]"` | All features + `pytest`, `mypy`, `ruff` |
-
-Quote extras so your shell does not expand brackets. A virtual environment (`python -m venv .venv`, then activate it) is recommended so the `opendl` command lands in an isolated environment.
-
-- **Browser extension:** build the ready-to-load Chrome/Firefox zips locally with `python scripts/build_extension.py`; see [extension/README.md](extension/README.md). The extension talks directly to `http://127.0.0.1:1700` over loopback HTTP and does not need native-messaging registration.
-
-### Coming soon (not available yet)
-
-These paths are prepared in the release pipeline but **do not work today** — there is nothing to download or install from them yet:
-
-- **PyPI:** `pipx install "opendl-cli[all]"` (or `python -m pip install --user "opendl-cli[all]"`) once `opendl-cli` is published. The `scripts/install.sh` / `scripts/install.ps1` helpers target that future PyPI install.
-- **Portable builds without Python:** one-file executables + `OpenDL-Web.bat` / `opendl-web.sh` launchers for Windows, Linux, and macOS (`scripts/build_binaries.py`), published as zips on GitHub Releases with `SHA256SUMS` to verify against.
-- **Extension zips** on GitHub Releases (until then, build them locally as above).
 
 Optional system binaries on `PATH`:
 - **`aria2c`** for BitTorrent (`.torrent` / `magnet:`), Metalink, and FTP.
@@ -109,7 +116,7 @@ Windows note: the `all` and `dev` extras include **`tzdata`** so named IANA time
 
 ### Releases & verification
 
-No release has been tagged yet. When the first release is tagged (`v*`), `.github/workflows/release.yml` will run: tests + wheel/sdist build, clean-venv install check, PyInstaller portable binaries, Chrome/Firefox extension zips, PyPI Trusted Publishing for `opendl-cli`, and a GitHub Release with `SHA256SUMS` generated by `scripts/release_checksums.py`. Verify checksums before installing; see [SECURITY.md](SECURITY.md).
+Tagged releases (`v*`) are built automatically by `.github/workflows/release.yml`: tests + wheel/sdist build, clean-venv install check, PyInstaller portable binaries (Linux/macOS/Windows), Chrome/Firefox extension zips, PyPI Trusted Publishing with digital attestations for `opendl-cli`, and a GitHub Release with `SHA256SUMS` generated by `scripts/release_checksums.py`. Verify checksums before installing; see [SECURITY.md](SECURITY.md).
 
 ---
 

@@ -6,7 +6,7 @@ Not yet for every desktop workflow. OpenDL focuses on reliable downloads for hum
 
 ## Why is the PyPI package called `opendl-cli`?
 
-The `opendl` name on PyPI belongs to an unrelated SDK, so when OpenDL is published it will be as **`opendl-cli`**; the installed commands will still be **`opendl`** and **`opendl-mcp`**. It is not on PyPI yet — install from source for now: `git clone https://github.com/danielsolo707/OpenDL.git`, then `pip install -e ".[all]"`.
+The `opendl` name on PyPI belongs to an unrelated SDK, so OpenDL is published on PyPI as **[`opendl-cli`](https://pypi.org/project/opendl-cli/)**; the installed commands remain **`opendl`** and **`opendl-mcp`**. Install with `pipx install "opendl-cli[all]"` (or `python -m pip install --user "opendl-cli[all]"`).
 
 ## How do I sign in to the web dashboard?
 

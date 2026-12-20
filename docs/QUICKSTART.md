@@ -1,34 +1,38 @@
 # OpenDL quickstart
 
-OpenDL is an early alpha: it is **not on PyPI yet** and there is **no GitHub Release yet**, so install from source today. When published, the distribution name will be **`opendl-cli`** (the plain `opendl` PyPI name belongs to an unrelated project); the commands you run are **`opendl`** and **`opendl-mcp`** either way.
+OpenDL is an early alpha published on PyPI as **[`opendl-cli`](https://pypi.org/project/opendl-cli/)** (the plain `opendl` PyPI name belongs to an unrelated project); the installed commands are **`opendl`** and **`opendl-mcp`**.
 
-## Install from source (all platforms)
+## Install from PyPI (all platforms)
 
 Requires Python 3.10 or newer. No third-party packages are needed for the core CLI/Web daemon.
 
 ```bash
-git clone https://github.com/danielsolo707/OpenDL.git
-cd OpenDL
-
-# Full desktop feature set (Rich TUI + MCP server + yt-dlp helper)
-python -m pip install -e ".[all]"
+# Recommended isolated desktop install (Rich TUI + MCP server + yt-dlp)
+pipx install "opendl-cli[all]"
 opendl doctor
 
-# Or core only, zero third-party dependencies:
-# python -m pip install -e .
+# Or with pip (core only = zero third-party dependencies):
+# python -m pip install --user opendl-cli
+# python -m pip install --user "opendl-cli[all]"
 ```
 
-Other extras: `.[tui]`, `.[mcp]`, `.[ytdlp]`, `.[dev]` (for example `python -m pip install -e ".[all,dev]"` to also run the test suite: `python -m unittest discover -s tests -t .`).
+Other extras: `.[tui]`, `.[mcp]`, `.[ytdlp]`. You can also use the helper scripts `scripts/install.ps1` (Windows) or `scripts/install.sh` (Linux/macOS, pass `--full` for `[all]`).
 
-### Browser extension (optional)
+### Portable builds & browser extension (GitHub Releases)
 
-Build the Chrome/Firefox zips locally with `python scripts/build_extension.py`. See [extension/README.md](../extension/README.md) for load instructions.
+Download from **[OpenDL Releases](https://github.com/danielsolo707/OpenDL/releases)** and verify against `SHA256SUMS`:
 
-### Coming soon (not available yet)
+- **Portable release zip (no Python needed):** unzip the archive for your OS (`windows-x64`, `linux-x64`, or `macos-arm64`) and run `OpenDL-Web.bat` (Windows) or `./opendl-web.sh` (Linux/macOS).
+- **Browser extension:** download `opendl-extension-chrome.zip` or `opendl-extension-firefox.zip` from the release (or build locally with `python scripts/build_extension.py`). See [extension/README.md](../extension/README.md) for load instructions.
 
-- **PyPI:** `pipx install "opendl-cli[all]"` once `opendl-cli` is published. The `scripts/install.sh` / `scripts/install.ps1` helpers target that future install.
-- **Portable release zip (no Python needed):** download the zip for your OS from GitHub Releases, verify it against the release `SHA256SUMS`, then unzip and run `OpenDL-Web.bat` (Windows) or `./opendl-web.sh` (Linux/macOS).
-- **Extension zips** on GitHub Releases.
+### Install from source (development)
+
+```bash
+git clone https://github.com/danielsolo707/OpenDL.git
+cd OpenDL
+python -m pip install -e ".[all,dev]"
+python -m unittest discover -s tests -t .
+```
 
 ## First run
 
