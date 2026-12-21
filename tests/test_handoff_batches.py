@@ -10,7 +10,6 @@ import socket
 import tempfile
 import threading
 import time
-import tomllib
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -445,9 +444,19 @@ class TestBatch4UpdatesUninstallAndPyPI(unittest.TestCase):
 
     def test_pypi_metadata_and_absolute_readme_images(self):
         root = Path(__file__).resolve().parents[1]
-        data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertEqual(data["project"]["authors"][0]["name"], "Daniel Soleimany")
-        self.assertIn("mcp", data["project"]["description"].lower())
+        pyproject_text = (root / "pyproject.toml").read_text(encoding="utf-8")
+        try:
+            import tomllib  # type: ignore[import-not-found]
+            data = tomllib.loads(pyproject_text)
+            self.assertEqual(data["project"]["authors"][0]["name"], "Daniel Soleimany")
+            self.assertIn("mcp", data["project"]["description"].lower())
+        except ModuleNotFoundError:
+            # Python 3.10 stdlib has no tomllib.
+            self.assertRegex(pyproject_text, r'authors\s*=\s*\[\s*\{\s*name\s*=\s*"Daniel Soleimany"\s*\}\s*\]')
+            m = re.search(r'^description\s*=\s*"([^"]+)"', pyproject_text, re.MULTILINE)
+            self.assertIsNotNone(m)
+            assert m is not None
+            self.assertIn("mcp", m.group(1).lower())
         readme = (root / "README.md").read_text(encoding="utf-8")
         imgs = re.findall(r"!\[[^\]]*\]\(([^)]+)\)", readme)
         self.assertGreaterEqual(len(imgs), 4)
