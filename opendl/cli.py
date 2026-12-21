@@ -3,15 +3,19 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import difflib
 import json
 import os
+import re
 import secrets
 import sys
 import threading
+import time
 from typing import Optional
 
 from . import __version__
 from .core import DownloadManager, aria2c_available, default_db_path, default_state_dir, ytdlp_available
+from .core.errors import format_user_error, format_user_success
 from .core.model import Queue, Schedule, Status
 from .core.metrics import render_job_metrics
 from .core.net import format_bytes, format_eta, parse_bytes, redact_url
@@ -190,8 +194,31 @@ def _tty_progress(stop_ev: threading.Event, mgr: DownloadManager, url_label: str
     sys.stderr.flush()
 
 
+class _FriendlyArgumentParser(argparse.ArgumentParser):
+    """Format CLI syntax errors with plain-language what / why / next-step text."""
+
+    def error(self, message: str) -> None:  # type: ignore[override]
+        m = re.search(r"invalid choice: '([^']+)' \(choose from ([^)]+)\)", message)
+        if m:
+            bad = m.group(1)
+            raw_choices = [c.strip().strip("'") for c in m.group(2).split(",")]
+            matches = difflib.get_close_matches(bad, raw_choices, n=2, cutoff=0.4)
+            suggestion = f"Did you mean: {', '.join(f'`opendl {c}`' for c in matches)}? " if matches else ""
+            why = f"'{bad}' is not a valid command or option value in OpenDL {__version__}."
+            nxt = f"{suggestion}Run `opendl --help` to see all available commands."
+            formatted = format_user_error(f"Unknown command or value '{bad}'.", why, nxt)
+        else:
+            formatted = format_user_error(
+                "Invalid command arguments.",
+                message,
+                f"Run `{self.prog} --help` to see valid usage and examples.",
+            )
+        sys.stderr.write(formatted + "\n")
+        raise SystemExit(2)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="opendl", description="OpenDL unified terminal download manager")
+    p = _FriendlyArgumentParser(prog="opendl", description="OpenDL — download manager for humans and AI agents (CLI, Web, TUI, MCP)")
     p.add_argument("--version", action="store_true", help="print version and exit")
     p.add_argument("--output", "-o", default=None, help="download directory")
     p.add_argument("--download-dir", default=None)
@@ -257,6 +284,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--batch", "-b")
     a.add_argument("--confirm", action="store_true")
     a.add_argument("--wait", action="store_true", help="start manager and wait until added jobs complete")
+    a.add_argument("--no-start", action="store_true", help="queue only without auto-starting the background daemon")
     a.add_argument("--sequential", "--seq", action="store_true", help="download added jobs one by one (concurrency=1)")
     a.add_argument("--queue", default="default")
     a.add_argument("--priority", type=int, default=0)
@@ -423,11 +451,28 @@ def build_parser() -> argparse.ArgumentParser:
     nhp.add_argument("--no-auto-start", action="store_true",
                      help="do not auto-launch the daemon if offline")
     add_mgr_overrides(nhp)
-    setupp = sub.add_parser("setup", help="configure zero-config browser extension auto-wake for Chrome, Edge, Brave, and Firefox")
+    setupp = sub.add_parser("setup", help="interactive setup wizard (autostart, extras, download folder, browser auto-wake)")
     setupp.add_argument("--json", action="store_true")
+    setupp.add_argument("--yes", "-y", action="store_true", help="non-interactive mode using sane defaults (for CI/agents)")
+    setupp.add_argument("--reset", action="store_true", help="ignore saved setup choices and prompt with defaults")
+    setupp.add_argument("--skip-extras", action="store_true", help="skip checking/installing optional extras")
+    setupp.add_argument("--skip-browsers", action="store_true", help="skip registering browser native-messaging manifests")
     setupp.add_argument("--extension-id", action="append", default=[],
                         help="optional extra Chrome/Chromium extension ID(s) to allow")
     add_mgr_overrides(setupp)
+    autop = sub.add_parser("autostart", help="manage optional OS autostart for the loopback port-1700 daemon")
+    autop.add_argument("action", nargs="?", default="status", choices=["enable", "disable", "status"])
+    autop.add_argument("--port", type=int, default=1700)
+    autop.add_argument("--run-now", action="store_true", help="start the service immediately after enabling")
+    autop.add_argument("--dry-run", action="store_true", help="preview service file without modifying the OS")
+    autop.add_argument("--json", action="store_true")
+    add_mgr_overrides(autop)
+    uninstp = sub.add_parser("uninstall", help="remove autostart service, browser integration, and optionally state files")
+    uninstp.add_argument("--purge-state", action="store_true", help="also delete the OpenDL state directory (DB, logs, token)")
+    uninstp.add_argument("--yes", "-y", action="store_true", help="confirm destructive actions without prompting")
+    uninstp.add_argument("--dry-run", action="store_true", help="show what would be removed without changing anything")
+    uninstp.add_argument("--json", action="store_true")
+    add_mgr_overrides(uninstp)
     tokp = sub.add_parser("token", help="show active daemon token file or generate a new token")
     tokp.add_argument("--new", action="store_true", help="always print a newly generated token")
     add_mgr_overrides(tokp)
@@ -441,8 +486,11 @@ def build_parser() -> argparse.ArgumentParser:
     doc = sub.add_parser("doctor", help="diagnose first-run setup, backends, state, and permissions")
     doc.add_argument("--json", action="store_true")
     add_mgr_overrides(doc)
-    upd = sub.add_parser("update", help="check for a newer OpenDL release (never auto-installs)")
+    upd = sub.add_parser("update", help="check for a newer OpenDL release (install only with --install)")
+    upd.add_argument("--install", action="store_true", help="upgrade OpenDL cleanly (refuses while downloads are active)")
+    upd.add_argument("--dry-run", action="store_true", help="preview the upgrade command without running it")
     upd.add_argument("--json", action="store_true")
+    add_mgr_overrides(upd)
     tel = sub.add_parser("telemetry", help="show opt-in telemetry status")
     tel.add_argument("--json", action="store_true")
     sub.add_parser("version")
@@ -527,7 +575,7 @@ def main(argv: Optional[list] = None) -> int:
     if cmd == "doctor":
         from .core.doctor import format_doctor, run_doctor
         from .core.telemetry import record_event
-        report = run_doctor(download_dir=_explicit_dir(args))
+        report = run_doctor(download_dir=_explicit_dir(args), db_path=_resolved_db_path(args))
         record_event("doctor_run")
         if args.json:
             _json(report)
@@ -537,18 +585,42 @@ def main(argv: Optional[list] = None) -> int:
 
     if cmd == "update":
         from .core.telemetry import record_event
-        from .core.updates import check_for_update
+        from .core.updates import apply_update, check_for_update, write_update_cache
         result = check_for_update()
         record_event("update_checked")
+        if result.get("error") is None and result.get("source") != "disabled":
+            write_update_cache(result)
+        if getattr(args, "install", False):
+            inst = apply_update(
+                db_path=_resolved_db_path(args),
+                dry_run=bool(getattr(args, "dry_run", False)),
+            )
+            if args.json:
+                _json({"check": result, "install": inst})
+            elif inst.get("ok"):
+                if inst.get("dry_run"):
+                    print(f"Dry run: would run `{' '.join(inst['command'])}`")
+                else:
+                    msg = f"Done. Updated OpenDL from {inst['previous_version']} to {inst['version']}."
+                    if inst.get("restarted_daemon"):
+                        msg += " Background daemon restarted."
+                    print(msg)
+            else:
+                print(inst.get("error") or "Update failed.", file=sys.stderr)
+            return 0 if inst.get("ok") else 1
         if args.json:
             _json(result)
         elif result["error"]:
-            print(f"Could not check for updates: {result['error']}")
+            print(format_user_error(
+                "Could not check for OpenDL updates.",
+                str(result["error"]),
+                "Check your internet connection or retry later with `opendl update`.",
+            ))
         elif result["update_available"]:
             print(f"OpenDL {result['latest']} is available (current {result['current']}).")
             if result["release_url"]:
-                print(result["release_url"])
-            print("OpenDL does not auto-install updates; upgrade explicitly after verifying release checksums.")
+                print(f"Release: {result['release_url']}")
+            print("Run `opendl update --install` when no downloads are active (OpenDL never updates silently).")
         elif result.get("message"):
             print(result["message"])
         else:
@@ -585,7 +657,11 @@ def main(argv: Optional[list] = None) -> int:
                         print(res["token"])
                         return 0
                 except Exception as exc:
-                    print(f"error: could not rotate running daemon token: {exc}", file=sys.stderr)
+                    print(format_user_error(
+                        "Could not rotate the running daemon token.",
+                        str(exc),
+                        "Check `opendl server status` or stop the daemon with `opendl server stop` before retrying.",
+                    ), file=sys.stderr)
                     return 1
             print(web_daemon.ensure_token_at(tok_path, secrets.token_hex(18)))
             return 0
@@ -593,21 +669,134 @@ def main(argv: Optional[list] = None) -> int:
         return 0
 
     if cmd == "setup":
-        from .web.native_host import DEFAULT_CHROME_EXTENSION_ID, install_all_browsers
-        extra_chrome = [DEFAULT_CHROME_EXTENSION_ID] + [
-            e for e in (args.extension_id or []) if e and e != DEFAULT_CHROME_EXTENSION_ID
-        ]
-        res = install_all_browsers(chrome_extension_ids=extra_chrome)
+        from .core.setup import run_setup
+        db_path = _resolved_db_path(args)
+        state_dir = _token_lookup_dir(args)
+        res = run_setup(
+            db_path=db_path,
+            state_dir=state_dir,
+            chrome_extension_ids=args.extension_id or None,
+            assume_yes=bool(getattr(args, "yes", False)),
+            reset=bool(getattr(args, "reset", False)),
+            skip_extras_install=bool(getattr(args, "skip_extras", False)),
+            skip_browser_register=bool(getattr(args, "skip_browsers", False)),
+        )
         if getattr(args, "json", False):
             _json(res)
         else:
-            browsers = ", ".join(sorted(res.get("installed", {}).keys()))
-            print(f"OpenDL browser integration configured for: {browsers}")
-            print("Downloads clicked in Chrome/Edge/Brave/Firefox will now auto-start OpenDL with zero token setup.")
-            if res.get("errors"):
-                for b, err in res["errors"].items():
+            print(format_user_success(f"Done. Downloads folder: {res['download_dir']}"))
+            print(f"Autostart on login: {'enabled' if res['autostart_enabled'] else 'off (default)'}")
+            print(f"Update preference: {res['update_policy']}")
+            ext_info = res.get("extras") or {}
+            if ext_info.get("already_installed"):
+                print("Optional extras: all installed (Rich TUI, MCP server, yt-dlp).")
+            elif ext_info.get("skipped") and ext_info.get("next_step"):
+                print(f"Optional extras not installed yet: {ext_info.get('reason', '')}")
+                print(f"  Install all features with: {ext_info['next_step']}")
+            elif ext_info.get("error"):
+                print(ext_info["error"], file=sys.stderr)
+            elif ext_info.get("ok"):
+                print("Optional extras: installed successfully.")
+            browsers = ", ".join(sorted((res.get("browsers") or {}).get("installed", {}).keys()))
+            if browsers:
+                print(f"Browser auto-wake configured for: {browsers}")
+            elif not getattr(args, "skip_browsers", False):
+                print("Browser auto-wake: no browsers configured.")
+            if (res.get("browsers") or {}).get("errors"):
+                for b, err in res["browsers"]["errors"].items():
                     print(f"  warning ({b}): {err}", file=sys.stderr)
-        return 0 if res.get("installed") else 1
+            if (res.get("autostart") or {}).get("error"):
+                print(res["autostart"]["error"], file=sys.stderr)
+            print("\nMCP client config snippet (add to Claude Desktop / Cursor / OpenCode):")
+            print(res["mcp_config"])
+        return 0 if res.get("ok") else 1
+
+    if cmd == "autostart":
+        from .core.autostart import autostart_status, disable_autostart, enable_autostart
+        from .core.store import Store
+        db_path = _resolved_db_path(args)
+        state_dir = _token_lookup_dir(args)
+        dry_run = bool(getattr(args, "dry_run", False))
+        if args.action == "enable":
+            res = enable_autostart(
+                port=int(getattr(args, "port", 1700) or 1700),
+                state_dir=state_dir,
+                dry_run=dry_run,
+                run_now=bool(getattr(args, "run_now", False)),
+            )
+            if res.get("ok") and not dry_run:
+                auto_store = Store(db_path)
+                try:
+                    auto_store.set_setting("autostart_enabled", True)
+                finally:
+                    auto_store.close()
+        elif args.action == "disable":
+            res = disable_autostart(state_dir=state_dir, dry_run=dry_run)
+            if res.get("ok") and not dry_run:
+                auto_store = Store(db_path)
+                try:
+                    auto_store.set_setting("autostart_enabled", False)
+                finally:
+                    auto_store.close()
+        else:
+            res = autostart_status(state_dir=state_dir)
+        if getattr(args, "json", False):
+            _json(res)
+        else:
+            if args.action == "status":
+                print(f"Autostart ({res['mechanism']}): {'enabled' if res['enabled'] else 'disabled'} — {res['detail']}")
+            elif res.get("ok"):
+                if dry_run:
+                    print(f"Dry run ({res['platform']}): {res.get('definition_path') or res.get('removed')}")
+                    if res.get("preview"):
+                        print(res["preview"])
+                elif args.action == "enable":
+                    print(format_user_success(f"Done. Autostart enabled via {res['mechanism']}.", detail=str(res.get("definition_path") or "")))
+                else:
+                    print(format_user_success("Done. Autostart disabled and service definition removed."))
+            else:
+                print(res.get("error") or "; ".join(res.get("errors") or ["autostart operation failed"]), file=sys.stderr)
+        return 0 if (args.action == "status" or res.get("ok")) else 1
+
+    if cmd == "uninstall":
+        from .core.uninstall import run_uninstall
+        db_path = _resolved_db_path(args)
+        state_dir = _token_lookup_dir(args)
+        purge = bool(getattr(args, "purge_state", False))
+        dry_run = bool(getattr(args, "dry_run", False))
+        yes = bool(getattr(args, "yes", False))
+        if purge and not dry_run and not yes:
+            if not sys.stdin.isatty():
+                print(format_user_error(
+                    "Refusing to delete state directory without confirmation.",
+                    "`--purge-state` permanently deletes your download history DB, logs, and token.",
+                    "Re-run with `opendl uninstall --purge-state --yes` (or `--dry-run` first to preview).",
+                ), file=sys.stderr)
+                return 2
+            try:
+                ans = input(f"Delete all OpenDL state in {state_dir}? [y/N]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                ans = ""
+            if ans not in ("y", "yes"):
+                purge = False
+        res = run_uninstall(db_path=db_path, state_dir=state_dir, purge_state=purge, dry_run=dry_run)
+        if getattr(args, "json", False):
+            _json(res)
+        else:
+            prefix = "Dry run — would remove" if dry_run else "Done. Cleaned up"
+            print(f"{prefix}:")
+            if res["daemon"].get("running"):
+                print(f"  - Running daemon (PID {res['daemon'].get('pid')})")
+            auto_rem = res["autostart"].get("removed") or []
+            print(f"  - Autostart service: {', '.join(auto_rem) if auto_rem else 'none installed'}")
+            b_rem = res["browser_integration"].get("removed_browsers") or []
+            print(f"  - Browser integration: {', '.join(b_rem) if b_rem else 'none installed'}")
+            if purge:
+                print(f"  - State directory: {res['state']['path']}")
+            else:
+                print(f"  - State directory kept: {res['state']['path']} (pass `--purge-state` to remove)")
+            print(f"Next step to remove the Python package itself: {res['next_command']}")
+        return 0 if res.get("ok") else 1
 
     if cmd == "native-host":
         from .web.native_host import (
@@ -702,7 +891,11 @@ def main(argv: Optional[list] = None) -> int:
             print("stopped" if res.get("ok") else json.dumps(res))
             return 0
         except Exception as e:
-            print(f"could not stop daemon: {e}", file=sys.stderr)
+            print(format_user_error(
+                f"Could not stop the OpenDL daemon at {target_url}.",
+                str(e),
+                "Run `opendl server status` to check if the daemon is running.",
+            ), file=sys.stderr)
             return 1
 
     try:
@@ -717,7 +910,11 @@ def main(argv: Optional[list] = None) -> int:
                 try:
                     batch_urls = _read_batch(args.batch)
                 except OSError as e:
-                    print(f"error reading batch file {args.batch!r}: {e}", file=sys.stderr)
+                    print(format_user_error(
+                        f"Could not read batch file {args.batch!r}.",
+                        str(e),
+                        "Check that the file path exists and is readable, then retry `opendl add --batch <file>`.",
+                    ), file=sys.stderr)
                     return 2
             urls = list(args.urls) + batch_urls
             seen, ordered = set(), []
@@ -726,7 +923,11 @@ def main(argv: Optional[list] = None) -> int:
                     seen.add(u)
                     ordered.append(u)
             if not ordered:
-                print("no URLs provided", file=sys.stderr)
+                print(format_user_error(
+                    "No URLs were provided.",
+                    "`opendl add` needs at least one download URL or a `--batch <file>` list.",
+                    "Example: `opendl add https://example.com/file.zip`",
+                ), file=sys.stderr)
                 return 2
             if args.confirm and not (args.json or args.output_version == 1):
                 print("About to queue:", file=sys.stderr)
@@ -748,6 +949,7 @@ def main(argv: Optional[list] = None) -> int:
             raw_lim = getattr(args, "max_download_limit", None)
             explicit_job_limit = parse_bytes(raw_lim) if raw_lim is not None else 0
             explicit_dest_dir = _explicit_dir(args)
+            dest_base = os.path.abspath(os.path.expanduser(explicit_dest_dir)) if explicit_dest_dir else mgr.download_dir
             for i, u in enumerate(ordered, 1):
                 job = mgr.add(
                     u, queue=args.queue, priority=args.priority, checksum=checksum,
@@ -760,17 +962,20 @@ def main(argv: Optional[list] = None) -> int:
                 added_ids.append(job.id)
                 act = getattr(job, "_duplicate_action", "queued")
                 dup = bool(getattr(job, "_duplicate", False))
+                final_dest = job.dest or os.path.join(dest_base, job.filename or "")
                 items.append({
                     "input_index": i, "status": job.status.value, "action": act,
                     "duplicate": dup, "id": job.id, "filename": job.filename,
+                    "dest": final_dest,
                 })
                 if not (args.json or args.output_version == 1):
                     print(f'Input {i}: {act} "{job.id}" {job.filename}')
+                    print(f"Destination: {final_dest}")
             ok_wait = True
+            from .web.daemon import discover_running_daemon
+            from .web.remote import RemoteMgr
+            live = discover_running_daemon(mgr.db_path)
             if getattr(args, "wait", False) and added_ids:
-                from .web.daemon import discover_running_daemon
-                from .web.remote import RemoteMgr
-                live = discover_running_daemon(mgr.db_path)
                 if live:
                     ok_wait = RemoteMgr(live["url"], token=live.get("token")).wait(added_ids)
                 else:
@@ -779,6 +984,57 @@ def main(argv: Optional[list] = None) -> int:
                         ok_wait = mgr.wait(added_ids)
                     finally:
                         mgr.stop()
+                if not (args.json or args.output_version == 1):
+                    for jid in added_ids:
+                        done_job = mgr.get(jid)
+                        if done_job and done_job.status == Status.COMPLETED:
+                            print(format_user_success("Done.", detail=f"File: {done_job.dest or dest_base}"))
+                        elif done_job and done_job.status == Status.FAILED:
+                            print(format_user_error(
+                                f"Download failed for {done_job.filename or jid}.",
+                                str(done_job.error or "unknown error"),
+                                f"Retry with `opendl resume {jid}` or inspect details with `opendl log -n 20`.",
+                            ), file=sys.stderr)
+            elif added_ids:
+                json_mode = bool(args.json or args.output_version == 1)
+                no_start = bool(getattr(args, "no_start", False)) or (
+                    os.environ.get("OPENDL_NO_AUTOSTART", "").strip().lower() in ("1", "true", "yes", "on")
+                )
+                in_ci = os.environ.get("CI", "").strip().lower() in ("1", "true", "yes")
+                if live:
+                    if not json_mode:
+                        print(f"Background daemon running at {live.get('url')} (PID {live.get('pid')}) — downloading now.")
+                elif (not no_start) and (not in_ci) and sys.stdin.isatty():
+                    from .web.native_host import _spawn_background_daemon
+                    started_live = None
+                    try:
+                        _spawn_background_daemon(mgr.db_path)
+                        deadline = time.monotonic() + 3.0
+                        while time.monotonic() < deadline:
+                            started_live = discover_running_daemon(mgr.db_path)
+                            if started_live:
+                                break
+                            time.sleep(0.15)
+                    except Exception:
+                        started_live = None
+                    if not json_mode:
+                        if started_live:
+                            print(
+                                f"Started OpenDL background daemon at {started_live.get('url')} "
+                                f"(PID {started_live.get('pid')}). Stop with: opendl server stop"
+                            )
+                        else:
+                            print(format_user_error(
+                                "Queued download, but the background daemon did not start automatically.",
+                                "No running OpenDL daemon was detected within 3 seconds.",
+                                "Run `opendl wait` to download now, or start the daemon with `opendl server start`.",
+                            ), file=sys.stderr)
+                elif not json_mode:
+                    print(format_user_error(
+                        "Download was queued, NOT started yet.",
+                        "The OpenDL background daemon is not running (auto-start skipped in non-interactive/CI mode or with --no-start).",
+                        "Run `opendl wait` (or `opendl add --wait <url>`) to download now, or start the daemon with `opendl server start`.",
+                    ), file=sys.stderr)
             if args.json or args.output_version == 1:
                 _json(items, version1=args.output_version == 1)
             return 0 if ok_wait else 1
@@ -906,13 +1162,17 @@ def main(argv: Optional[list] = None) -> int:
                         stop_ev.set()
                         if prog_t:
                             prog_t.join(timeout=1)
-                        print(dest)
+                        print(format_user_success("Done.", detail=f"File: {dest}"))
                 except Exception as e:  # noqa
                     stop_ev.set()
                     if prog_t:
                         prog_t.join(timeout=1)
                     results.append({"url": u, "ok": False, "error": str(e)})
-                    print(f"error: {e}", file=sys.stderr)
+                    print(format_user_error(
+                        f"Download failed for {redact_url(u)}.",
+                        str(e),
+                        "Check the URL/network and retry, or run `opendl doctor` to verify your setup.",
+                    ), file=sys.stderr)
                 finally:
                     stop_ev.set()
                     if prog_t:
@@ -923,14 +1183,19 @@ def main(argv: Optional[list] = None) -> int:
 
         if cmd == "web":
             from .web import daemon
-            from .web.native_host import ensure_native_host_registered
-            ensure_native_host_registered()
+            from .web.native_host import installed_native_host_browsers
+            if not installed_native_host_browsers(state_dir=_token_lookup_dir(args)):
+                print("Tip: browser extension auto-wake is not configured yet. Run `opendl setup` to enable it.")
             try:
                 daemon.validate_bind_policy(
                     args.host, certfile=args.cert, keyfile=args.key, allow_remote=bool(args.allow_remote)
                 )
             except ValueError as exc:
-                print(f"ERROR: {exc}", file=sys.stderr)
+                print(format_user_error(
+                    "Refusing to start OpenDL daemon with the requested bind settings.",
+                    str(exc),
+                    "Use default loopback (`127.0.0.1`), or pass `--cert`, `--key`, and `--allow-remote` for remote access.",
+                ), file=sys.stderr)
                 return 2
             want_port = 1700 if args.port is None else args.port
             open_browser = (
@@ -941,6 +1206,7 @@ def main(argv: Optional[list] = None) -> int:
             if live and int(live.get("port") or 0) == int(want_port):
                 live_url = str(live.get("url") or "").rstrip("/") + "/"
                 print(f"OpenDL is already running at {live_url} (PID {live.get('pid')}).")
+                print(f"Dashboard: {live_url}")
                 if open_browser:
                     import webbrowser
                     opened = False
@@ -1138,9 +1404,7 @@ def main(argv: Optional[list] = None) -> int:
         if cmd == "tui":
             from .tui import run_tui
             from .web.daemon import discover_running_daemon
-            from .web.native_host import ensure_native_host_registered
             from .web.remote import RemoteMgr
-            ensure_native_host_registered()
             live = discover_running_daemon(mgr.db_path)
             if live:
                 run_tui(RemoteMgr(live["url"], token=live.get("token")), interval=args.interval)

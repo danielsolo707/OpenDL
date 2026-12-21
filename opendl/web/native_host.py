@@ -504,6 +504,128 @@ def install_all_browsers(
     }
 
 
+def _browser_manifest_targets(host_name: str = NATIVE_HOST_NAME) -> dict[str, str]:
+    """Return registry keys (Windows) or manifest file paths (POSIX) for supported browsers."""
+    if sys.platform == "win32":
+        return {
+            "chrome": rf"Software\Google\Chrome\NativeMessagingHosts\{host_name}",
+            "chromium": rf"Software\Chromium\NativeMessagingHosts\{host_name}",
+            "edge": rf"Software\Microsoft\Edge\NativeMessagingHosts\{host_name}",
+            "brave": rf"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\{host_name}",
+            "firefox": rf"Software\Mozilla\NativeMessagingHosts\{host_name}",
+        }
+    home = os.path.expanduser("~")
+    if sys.platform == "darwin":
+        return {
+            "chrome": os.path.join(home, "Library", "Application Support", "Google", "Chrome", "NativeMessagingHosts", f"{host_name}.json"),
+            "chromium": os.path.join(home, "Library", "Application Support", "Chromium", "NativeMessagingHosts", f"{host_name}.json"),
+            "edge": os.path.join(home, "Library", "Application Support", "Microsoft Edge", "NativeMessagingHosts", f"{host_name}.json"),
+            "brave": os.path.join(home, "Library", "Application Support", "BraveSoftware", "Brave-Browser", "NativeMessagingHosts", f"{host_name}.json"),
+            "firefox": os.path.join(home, "Library", "Application Support", "Mozilla", "NativeMessagingHosts", f"{host_name}.json"),
+        }
+    return {
+        "chrome": os.path.join(home, ".config", "google-chrome", "NativeMessagingHosts", f"{host_name}.json"),
+        "chromium": os.path.join(home, ".config", "chromium", "NativeMessagingHosts", f"{host_name}.json"),
+        "edge": os.path.join(home, ".config", "microsoft-edge", "NativeMessagingHosts", f"{host_name}.json"),
+        "brave": os.path.join(home, ".config", "BraveSoftware", "Brave-Browser", "NativeMessagingHosts", f"{host_name}.json"),
+        "firefox": os.path.join(home, ".mozilla", "native-messaging-hosts", f"{host_name}.json"),
+    }
+
+
+def installed_native_host_browsers(
+    *,
+    state_dir: Optional[str] = None,
+    host_name: str = NATIVE_HOST_NAME,
+) -> list[str]:
+    """Return sorted browser names that currently have OpenDL's native host registered."""
+    found: list[str] = []
+    targets = _browser_manifest_targets(host_name)
+    if sys.platform == "win32":
+        import winreg
+        for browser, reg_path in targets.items():
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path) as key:
+                    val, _kind = winreg.QueryValueEx(key, "")
+                if val and os.path.isfile(str(val)):
+                    found.append(browser)
+            except OSError:
+                continue
+    else:
+        for browser, path in targets.items():
+            if os.path.isfile(path):
+                found.append(browser)
+    return sorted(found)
+
+
+def remove_native_host_manifests(
+    *,
+    state_dir: Optional[str] = None,
+    host_name: str = NATIVE_HOST_NAME,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Remove OpenDL's native messaging host registration and local launcher directory."""
+    removed_browsers: list[str] = []
+    removed_files: list[str] = []
+    errors: dict[str, str] = {}
+    targets = _browser_manifest_targets(host_name)
+    if sys.platform == "win32":
+        import winreg
+        for browser, reg_path in targets.items():
+            manifest_val = ""
+            exists = False
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path) as key:
+                    val, _kind = winreg.QueryValueEx(key, "")
+                    manifest_val = str(val or "")
+                    exists = True
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                errors[browser] = str(exc)
+                continue
+            if exists:
+                removed_browsers.append(browser)
+                if not dry_run:
+                    try:
+                        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, reg_path)
+                    except OSError as exc:
+                        errors[browser] = str(exc)
+                if manifest_val and os.path.isfile(manifest_val):
+                    removed_files.append(manifest_val)
+                    if not dry_run:
+                        try:
+                            os.remove(manifest_val)
+                        except OSError as exc:
+                            errors[manifest_val] = str(exc)
+    else:
+        for browser, path in targets.items():
+            if os.path.isfile(path):
+                removed_browsers.append(browser)
+                removed_files.append(path)
+                if not dry_run:
+                    try:
+                        os.remove(path)
+                    except OSError as exc:
+                        errors[browser] = str(exc)
+    base_dir = os.path.abspath(state_dir or default_state_dir())
+    nm_dir = os.path.join(base_dir, "native-host")
+    if os.path.isdir(nm_dir):
+        removed_files.append(nm_dir)
+        if not dry_run:
+            import shutil
+            try:
+                shutil.rmtree(nm_dir)
+            except OSError as exc:
+                errors[nm_dir] = str(exc)
+    return {
+        "ok": not errors,
+        "dry_run": dry_run,
+        "removed_browsers": sorted(removed_browsers),
+        "removed_paths": removed_files,
+        "errors": errors,
+    }
+
+
 def ensure_native_host_registered(state_dir: Optional[str] = None) -> bool:
     """Best-effort, idempotent registration so browser auto-wake works without manual setup."""
     if os.environ.get("OPENDL_NO_NATIVE_REGISTER", "").strip().lower() in ("1", "true", "yes", "on"):
@@ -511,6 +633,9 @@ def ensure_native_host_registered(state_dir: Optional[str] = None) -> bool:
     if os.environ.get("PYTEST_CURRENT_TEST") or "unittest" in sys.modules:
         return False
     try:
+        already = set(installed_native_host_browsers(state_dir=state_dir))
+        if set(SUPPORTED_BROWSERS).issubset(already):
+            return False
         res = install_all_browsers(state_dir=state_dir)
         return bool(res.get("installed"))
     except Exception:

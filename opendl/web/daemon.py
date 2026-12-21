@@ -22,12 +22,16 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from .. import __version__
 from ..core import DownloadManager
+from ..core.errors import format_user_error
 from ..core.model import Queue, Schedule, Status
 from ..core.metrics import render_job_metrics
 from ..core.net import is_loopback_host, is_loopback_url, urlopen_safe
 from ..core.fsutil import write_secret_file
 
 _TOKEN_FILE = "opendl.token"
+_DAEMON_LOG_FILE = "daemon.log"
+_DAEMON_LOG_MAX_BYTES = 2 * 1024 * 1024
+_DAEMON_LOG_LOCK = threading.Lock()
 _SESSION_COOKIE = "opendl_session"
 _MAX_SESSIONS = 64
 _PAIR_TTL = 120.0
@@ -242,6 +246,45 @@ def ensure_token_at(path: str, token: Optional[str] = None) -> str:
 
 def daemon_info_path(db_path: str) -> str:
     return os.path.abspath(db_path) + ".daemon.json"
+
+
+def daemon_log_path(db_path: str) -> str:
+    base = os.path.dirname(os.path.abspath(db_path)) or "."
+    return os.path.join(base, _DAEMON_LOG_FILE)
+
+
+def append_daemon_log(db_path: str, level: str, message: str) -> None:
+    """Append a bounded, secret-free line to daemon.log."""
+    path = daemon_log_path(db_path)
+    ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+    clean = str(message or "").replace("\r", " ").replace("\n", " ").strip()
+    line = f"{ts} [{level.upper()}] {clean}\n"
+    try:
+        with _DAEMON_LOG_LOCK:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            if os.path.isfile(path) and os.path.getsize(path) >= _DAEMON_LOG_MAX_BYTES:
+                backup = path + ".1"
+                try:
+                    os.replace(path, backup)
+                except OSError:
+                    pass
+            with open(path, "a", encoding="utf-8", errors="replace") as f:
+                f.write(line)
+    except OSError:
+        pass
+
+
+def read_daemon_log_tail(db_path: str, max_lines: int = 5) -> list[str]:
+    """Return the last few non-empty lines of daemon.log."""
+    path = daemon_log_path(db_path)
+    if not os.path.isfile(path):
+        return []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = [ln.rstrip("\r\n") for ln in f if ln.strip()]
+        return lines[-max(1, int(max_lines)):]
+    except OSError:
+        return []
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -772,17 +815,22 @@ def _dashboard_url(host: str, port: int, scheme: str) -> str:
 def _bind_error_message(host: str, port: int, exc: OSError) -> str:
     code = getattr(exc, "winerror", None) or exc.errno
     if code in (errno.EADDRINUSE, 10048, 48, 98):
-        reason = (
-            f"port {port} is already in use. Another OpenDL daemon or local app may own it; "
-            "run `opendl server status`, stop the other program, or pick another port with `--port`."
+        return format_user_error(
+            f"Cannot start OpenDL daemon on {host}:{port}.",
+            f"Port {port} is already in use by another OpenDL daemon or local app.",
+            "Run `opendl server status` to check it, stop the other process, or choose another port with `--port 1701`.",
         )
-    elif code in (errno.EACCES, 13, 10013):
-        reason = (
-            f"permission denied binding port {port}. Choose a non-privileged port (for example `--port 1701`)."
+    if code in (errno.EACCES, 13, 10013):
+        return format_user_error(
+            f"Cannot start OpenDL daemon on {host}:{port}.",
+            f"Permission was denied binding port {port}.",
+            "Choose a non-privileged port, for example `opendl web --port 1701`.",
         )
-    else:
-        reason = str(exc)
-    return f"cannot start OpenDL daemon on {host}:{port}: {reason}"
+    return format_user_error(
+        f"Cannot start OpenDL daemon on {host}:{port}.",
+        str(exc),
+        "Check your host/port settings or run `opendl doctor`.",
+    )
 
 
 def serve(
@@ -824,11 +872,15 @@ def serve(
         ctx.load_cert_chain(certfile, keyfile or None)
         httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
     write_daemon_info(mgr, host, actual_port, scheme)
+    base_url = _dashboard_url(host, actual_port, scheme)
+    append_daemon_log(mgr.db_path, "info", f"started pid={os.getpid()} url={base_url} download_dir={mgr.download_dir}")
     # Never print the secret itself; it lives in a 0600 file.
     print(f"OpenDL daemon listening on {scheme}://{host}:{actual_port}")
+    print(f"Dashboard: {base_url}")
+    print(f"Downloads: {mgr.download_dir}")
     print(f"token file: {_token_path(mgr)}")
+    print(f"log file: {daemon_log_path(mgr.db_path)}")
     if open_browser and pair_code:
-        base_url = _dashboard_url(host, actual_port, scheme)
         pair_url = f"{base_url}#pair={quote(pair_code, safe='')}"
         opened = False
         try:
@@ -839,7 +891,7 @@ def serve(
             print("Dashboard opened in your browser with a one-time sign-in link.")
         else:
             print(
-                f"Open {base_url} in your browser, then paste the token from `opendl token` to sign in."
+                f"Could not open a browser automatically. Open {base_url} and sign in with `opendl token`."
             )
     if allow_exec_hooks:
         print("WARNING: --allow-exec-hooks enabled (queue hooks and aria2_args accepted via daemon API)")
@@ -848,6 +900,7 @@ def serve(
     except KeyboardInterrupt:
         pass
     finally:
+        append_daemon_log(mgr.db_path, "info", f"stopped pid={os.getpid()}")
         remove_daemon_info(mgr.db_path, only_pid=os.getpid())
         mgr.stop()
         httpd.server_close()
@@ -1103,6 +1156,7 @@ def _make_handler(
             except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError):
                 self.close_connection = True
             except Exception as e:  # noqa
+                append_daemon_log(mgr.db_path, "error", f"POST {path} failed: {type(e).__name__}: {e}")
                 self._send({"ok": False, "error": str(e)}, 500)
 
         def do_POST(self):
@@ -1613,6 +1667,7 @@ def _make_handler(
             except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError):
                 self.close_connection = True
             except Exception as e:  # noqa
+                append_daemon_log(mgr.db_path, "error", f"POST {path} failed: {type(e).__name__}: {e}")
                 self._send({"ok": False, "error": str(e)}, 500)
 
     return Handler

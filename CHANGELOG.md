@@ -2,6 +2,26 @@
 
 All notable changes to OpenDL are documented in this file.
 
+## [0.1.2] - 2026-12-21 (Fresh-User UX, Setup/Autostart, Uninstall, Work-Stealing & PyPI Fixes)
+
+### Added
+- **Interactive & non-interactive setup wizard (`opendl setup`):** Asks short questions with sane defaults (autostart off, optional extras yes while noting Web Dashboard is already in base, OS Downloads folder, update preference `notify`), supports `--yes`/`-y`, non-TTY defaults (safe for `curl | sh` and CI), `--reset`, guarded extras installation across `frozen`/`pipx`/`uv`/`venv`/PEP 668, persists choices in SQLite for `opendl doctor`, and prints a ready-to-copy MCP client JSON snippet.
+- **Optional OS-native daemon autostart (`opendl autostart enable|disable|status`):** Separate from `opendl service` (MCP HTTP port 8000); uses systemd user units (Linux), LaunchAgents (macOS), or Task Scheduler XML (Windows) bound strictly to `127.0.0.1` with no embedded secrets. Measured idle footprint on Windows/Python 3.14: `23.86 MB` private RAM (`37.17 MB` working set), `0%` idle CPU.
+- **Clean uninstall (`opendl uninstall`):** Stops the running daemon, removes OS autostart service and browser native-messaging manifests, optionally purges state (`--purge-state`, protected against accidental non-TTY deletion), supports `--dry-run`, and prints the exact final `pip`/`pipx`/`uv uninstall opendl-cli` command.
+- **Structured user-facing error/success formatting & daemon log:** Added `format_user_error(what, why, next_step)` and `format_user_success` in `opendl/core/errors.py`, friendly CLI unknown-command suggestions, bounded `daemon.log` with `doctor` health checks (`download_dir`, `daemon`, `daemon_log`, `autostart`, `browser_integration`, `setup_preferences`, `updates`).
+- **Extension store submission checklist (`extension/STORE_SUBMISSION.md`):** Permission justifications (`downloads`, `http://*/*`, `https://*/*`, `scripting`, `overlay_dialog.js`, `nativeMessaging`, optional `cookies`), AMO `data_collection_permissions`, and companion-app wording.
+
+### Fixed
+- **`opendl add` silent queueing:** Now prints `Destination:`, reports a running daemon's PID/URL, transparently auto-starts the daemon in interactive TTY mode (reusing `_spawn_background_daemon`), and prints a clear what/why/next-step message pointing to `opendl wait` / `opendl server start` in non-TTY/CI/`--no-start` mode without leaking orphan processes.
+- **`opendl web` URL output:** Always prints `Dashboard: http://...`, `Downloads:`, and `log file:` even when `webbrowser.open()` succeeds.
+- **OS-real default Downloads folder:** Resolves Windows Known Folder (`SHGetKnownFolderPath`), POSIX `XDG_DOWNLOAD_DIR` / `user-dirs.dirs`, `OPENDL_DOWNLOAD_DIR`, and `~/Downloads` before falling back to `<state_dir>/Downloads`.
+- **No silent browser-manifest registration:** Removed silent `ensure_native_host_registered()` calls from `opendl web` / `opendl tui`; setup owns registration explicitly.
+- **HTTP segmentation work-stealing (`opendl/engine/http.py`):** Selects split targets by highest ETA (`bytes_left / throughput`) instead of only largest remaining bytes, prevents single transient speculative misses/catch-ups from permanently halting ramp-up, and verifies contiguous non-overlapping span coverage before finalization (`4.11x` measured speedup on a 4-conn throttled 1 MiB server, SHA-256 verified).
+- **`opendl update` prerelease bug & guarded upgrade:** Queries PyPI JSON API (with GitHub `/releases` fallback handling prereleases instead of `/releases/latest` 404), adds `OPENDL_NO_UPDATE_CHECK=1`, daily cache, and `opendl update --install` with active-download guard, daemon restart, and rollback.
+- **PyPI rendering & metadata:** Switched `README.md` screenshots to absolute `https://raw.githubusercontent.com/danielsolo707/OpenDL/main/docs/screenshots/...` URLs (and relative doc links to GitHub URLs), updated author to `Daniel Soleimany`, led PyPI description/keywords with MCP & AI agents, updated test count (`304`), updated stale `CHANGELOG.md` line, reconciled extension permission descriptions in `PRIVACY.md` / `extension/README.md`, and restored `100755` executable bits on `scripts/install.sh`, `scripts/release_checksums.py`, and `scripts/run_colab_tests.sh`.
+
+---
+
 ## [0.1.1] - 2026-12-21 (Browser Integration, Pairing & TUI Port Fixes)
 
 ### Fixed
@@ -51,7 +71,7 @@ All notable changes to OpenDL are documented in this file.
 - Fixed the mypy type error in the daemon pairing state (`opendl/web/daemon.py`) that turned CI red on every platform before tests could run; the pairing state is now a typed record and the daemon module is back to zero mypy errors.
 - `opendl doctor` now reports the real console-script location for the running interpreter (e.g. `<venv>/bin/opendl`) when `opendl` is installed but its directory is not on `PATH`, instead of always suggesting `~/.local/bin`.
 - MCP tests no longer depend on the test runner's free disk space (the 256 MiB headroom is disabled in test servers and covered by a dedicated mocked policy test), so the suite passes on small tmpfs/CI volumes.
-- README/quickstart/FAQ/MCP docs now say plainly that `opendl-cli` is not on PyPI and no GitHub Release exists yet, with source install as the working path and PyPI/portable builds marked as coming soon.
+- Prior to publishing, README/quickstart/FAQ/MCP docs noted `opendl-cli` was not yet on PyPI *(superseded: `opendl-cli` and GitHub Releases are now live)*.
 - Renamed the PyPI distribution to **`opendl-cli`** (the `opendl` name on PyPI belongs to an unrelated project); the console commands remain `opendl` and `opendl-mcp`.
 - Separated download folders from state: `-o` / `--download-dir` now only selects where files are saved, while the SQLite DB, daemon token, and encryption key always live in the per-user state directory unless `--db` is given explicitly.
 - `opendl web` now opens the dashboard in the default browser and signs in automatically via a single-use, 2-minute `#pair=` fragment (use `--no-open` or `OPENDL_NO_BROWSER=1` to disable). The dashboard also opens the sign-in dialog automatically on `401`.

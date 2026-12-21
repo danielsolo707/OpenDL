@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "OpenDL",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAq5615DpDYryF6yuIzOYmqS9NUKeLl2BOx7MM6uhtpFNUx9r0HUm17EbLEoQn3TFy3HvXvzqaJwFE/RUSibXYDcrkRiNHixh6Y92VHxe7kKMYGK8cUebkICbjy97xL5i6aUWUpqQ2i13px9c38WlvnVLCwUemPfRFgO7kPL5kwC92Kkd53MDfe+plB8WvlJU5AVBSeSPNiqPdI74sqqnWuWbgypM7Vz9n39C6lRzoXgWb96846Y4Fj7HB6v/zvRKHSy6vfqiN/TTdYcEc2LYX/pswymVIlKQxCxRf0P/BiR4ZD2DJVSRSit7eMhnUALi9oDLhEItuiCnkUHecUe9SEQIDAQAB",
   "description": "Catch browser downloads automatically with OpenDL.",
   "permissions": ["contextMenus", "storage", "activeTab", "downloads", "alarms", "notifications", "nativeMessaging", "scripting"],

@@ -30,6 +30,11 @@ Manifest V3 extension for Chrome/Chromium/Edge/Brave and Firefox (alpha — **no
 
 ## Security model
 
-- Required `host_permissions` and `content_scripts` are strictly loopback-only (`127.0.0.1`, `localhost`, `[::1]`).
+- **Network destination:** The extension only sends API requests to your local loopback OpenDL daemon (`127.0.0.1`, `localhost`, `[::1]`) or via Native Messaging (`com.opendl.native_host`).
+- **Required browser permissions (transparently documented):**
+  - `host_permissions` includes `http://127.0.0.1/*`, `http://localhost/*`, `http://[::1]/*` (to talk to the local daemon) plus `http://*/*` and `https://*/*` (along with `scripting` and the top-frame `overlay_dialog.js` content script) solely to show the in-page **Start Download** modal when intercepting a download.
+  - `content_pair.js` is restricted strictly to loopback origins (`127.0.0.1`, `localhost`, `[::1]`).
 - Native Messaging (`com.opendl.native_host`) only accepts messages from OpenDL's pinned Extension IDs (`ijofdlbojjpfamclmhflephombbminbh` on Chromium browsers, `opendl@danielsolo707.github.io` on Firefox) and talks strictly to the local loopback daemon.
 - Site cookie forwarding is strictly opt-in via browser `optional_permissions` (`cookies`), encrypted at rest in SQLite (`enc:v1:`), redacted from API/MCP responses, and stripped on cross-origin redirects.
+
+For store-review details and permission justifications, see [STORE_SUBMISSION.md](STORE_SUBMISSION.md).

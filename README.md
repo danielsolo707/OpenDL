@@ -1,35 +1,35 @@
 # OpenDL
 
-**An early-alpha (`0.1.1`), zero-dependency core download manager for terminal users, local web control, and AI agents.**
+**A download manager for humans and AI agents — MCP server (28 tools), CLI, Dark Sea Glass Web Dashboard, TUI, and browser extension, on a zero-dependency Python core (`0.1.2` early alpha).**
 
-[![Status: Alpha 0.1.1](https://img.shields.io/badge/status-alpha%200.1.1-f59e0b.svg)](CHANGELOG.md)
+[![Status: Alpha 0.1.2](https://img.shields.io/badge/status-alpha%200.1.2-f59e0b.svg)](https://github.com/danielsolo707/OpenDL/blob/main/CHANGELOG.md)
 [![PyPI](https://img.shields.io/pypi/v/opendl-cli.svg)](https://pypi.org/project/opendl-cli/)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-orange.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-orange.svg)](https://github.com/danielsolo707/OpenDL/blob/main/LICENSE)
 [![MCP: 28 Tools](https://img.shields.io/badge/MCP-28%20Tools%20%C2%B7%208%20Resources-38e8df.svg)](#4-mcp-server-ai-agents)
-[![Tests: 281](https://img.shields.io/badge/tests-281%20unit%20%26%20regression-34d399.svg)](#testing)
+[![Tests: 304](https://img.shields.io/badge/tests-304%20unit%20%26%20regression-34d399.svg)](#testing)
 [![CI](https://github.com/danielsolo707/OpenDL/actions/workflows/ci.yml/badge.svg)](https://github.com/danielsolo707/OpenDL/actions/workflows/ci.yml)
 
-> **Alpha Notice (`v0.1.1`):** OpenDL is an early public alpha. Its zero-dependency core engine, SQLite persistence, CLI, Web Dashboard, TUI, and MCP server are tested locally against embedded servers, while optional external backends (`aria2c`, `yt-dlp`, `qBittorrent`) and live multi-environment edge cases are still being hardened. See [CHANGELOG.md](CHANGELOG.md) for current scope and known caveats.
+> **Alpha Notice (`v0.1.2`):** OpenDL is an early public alpha. Its zero-dependency core engine, SQLite persistence, CLI, Web Dashboard, TUI, and MCP server are tested locally against embedded servers, while optional external backends (`aria2c`, `yt-dlp`, `qBittorrent`) and live multi-environment edge cases are still being hardened. See [CHANGELOG.md](https://github.com/danielsolo707/OpenDL/blob/main/CHANGELOG.md) for current scope and known caveats.
 
-**OpenDL** unites a **mouse-enabled interactive TUI Control Center**, a scriptable **CLI**, a headless **HTTP JSON daemon with a Dark Sea Glass Web Dashboard**, a **loopback-only browser extension**, and a policy-scoped **Model Context Protocol (MCP) server** — all powered by a pure Python standard-library core with SQLite WAL persistence and optional `aria2c`, `yt-dlp`, and `qBittorrent` backends.
+**OpenDL** unites a policy-scoped **Model Context Protocol (MCP) server for AI agents**, a **mouse-enabled interactive TUI Control Center**, a scriptable **CLI**, a headless **HTTP JSON daemon with a Dark Sea Glass Web Dashboard**, and a **browser extension talking strictly to your local loopback daemon** — all powered by a pure Python standard-library core with SQLite WAL persistence and optional `aria2c`, `yt-dlp`, and `qBittorrent` backends.
 
-![OpenDL Architecture](docs/screenshots/architecture.svg)
+![OpenDL Architecture](https://raw.githubusercontent.com/danielsolo707/OpenDL/main/docs/screenshots/architecture.svg)
 
-> **Alpha status:** OpenDL is pre-1.0 software. Start with `opendl doctor`, keep the daemon on loopback, and verify release checksums before upgrading. See [Quickstart](docs/QUICKSTART.md), [Privacy](PRIVACY.md), [Security](SECURITY.md), [MCP guide](docs/MCP.md), [FAQ](docs/FAQ.md), and the [browser extension](extension/README.md).
+> **Alpha status:** OpenDL is pre-1.0 software. Start with `opendl setup && opendl doctor`, keep the daemon on loopback, and verify release checksums before upgrading. See [Quickstart](https://github.com/danielsolo707/OpenDL/blob/main/docs/QUICKSTART.md), [Privacy](https://github.com/danielsolo707/OpenDL/blob/main/PRIVACY.md), [Security](https://github.com/danielsolo707/OpenDL/blob/main/SECURITY.md), [MCP guide](https://github.com/danielsolo707/OpenDL/blob/main/docs/MCP.md), [FAQ](https://github.com/danielsolo707/OpenDL/blob/main/docs/FAQ.md), and the [browser extension](https://github.com/danielsolo707/OpenDL/blob/main/extension/README.md).
 
 ---
 
 ## Screenshots
 
 ### Dark Sea Glass Web Dashboard (`opendl web`)
-![OpenDL Web Dashboard](docs/screenshots/webui-downloads-dark.png)
+![OpenDL Web Dashboard](https://raw.githubusercontent.com/danielsolo707/OpenDL/main/docs/screenshots/webui-downloads-dark.png)
 
 ### Interactive TUI Control Center (Split View + Live Inspector)
-![OpenDL TUI Control Center](docs/screenshots/tui-control-center.svg)
+![OpenDL TUI Control Center](https://raw.githubusercontent.com/danielsolo707/OpenDL/main/docs/screenshots/tui-control-center.svg)
 
 ### Queues & Bandwidth Pools
-![OpenDL TUI Queues](docs/screenshots/tui-queues.svg)
+![OpenDL TUI Queues](https://raw.githubusercontent.com/danielsolo707/OpenDL/main/docs/screenshots/tui-queues.svg)
 
 > To regenerate the live browser PNG screenshot locally with Chrome/Chromium, run `python scripts/capture_screenshots.py`.
 
@@ -71,14 +71,22 @@ OpenDL's core engine, CLI, and Web Daemon require **only Python 3.10+** (zero th
 ### Recommended: Install from PyPI
 
 ```bash
-# Isolated CLI install with pipx (recommended):
+# Full product (recommended — CLI + Web Dashboard + Rich TUI + MCP server + yt-dlp):
 pipx install "opendl-cli[all]"
 opendl setup && opendl doctor
 
-# Or with pip (core only = zero third-party dependencies):
-python -m pip install --user opendl-cli
-# Full desktop setup (Rich TUI + MCP server + yt-dlp + Windows tzdata):
+# Without pipx:
 python -m pip install --user "opendl-cli[all]"
+opendl setup && opendl doctor
+
+# Lightweight zero-dependency alternative (CLI + Web Dashboard + basic TUI):
+python -m pip install --user opendl-cli
+
+# Optional always-on loopback daemon (default off; also offered in `opendl setup`):
+opendl autostart enable   # or disable / status
+
+# Clean uninstall (removes autostart service + browser manifests before pip/pipx uninstall):
+opendl uninstall
 ```
 
 | Extra | Purpose |
@@ -96,8 +104,8 @@ Quote extras so your shell does not expand brackets.
 Download from **[OpenDL Releases](https://github.com/danielsolo707/OpenDL/releases)** and verify against `SHA256SUMS`:
 
 - **Portable builds (no Python required):** `opendl-portable-windows-x64.zip`, `opendl-portable-linux-x64.zip`, `opendl-portable-macos-arm64.zip` (unzip and run `OpenDL-Web.bat` or `./opendl-web.sh`).
-- **Browser extension zips:** `opendl-extension-chrome.zip` and `opendl-extension-firefox.zip` — see [extension/README.md](extension/README.md) for load instructions.
-- **Helper install scripts:** [scripts/install.ps1](scripts/install.ps1) (Windows) and [scripts/install.sh](scripts/install.sh) (Linux/macOS, supports `--full`).
+- **Browser extension zips:** `opendl-extension-chrome.zip` and `opendl-extension-firefox.zip` — see [extension/README.md](https://github.com/danielsolo707/OpenDL/blob/main/extension/README.md) for load instructions.
+- **Helper install scripts:** [scripts/install.ps1](https://github.com/danielsolo707/OpenDL/blob/main/scripts/install.ps1) (Windows) and [scripts/install.sh](https://github.com/danielsolo707/OpenDL/blob/main/scripts/install.sh) (Linux/macOS, supports `--full`).
 
 ### Install from source
 
@@ -116,7 +124,7 @@ Windows note: the `all` and `dev` extras include **`tzdata`** so named IANA time
 
 ### Releases & verification
 
-Tagged releases (`v*`) are built automatically by `.github/workflows/release.yml`: tests + wheel/sdist build, clean-venv install check, PyInstaller portable binaries (Linux/macOS/Windows), Chrome/Firefox extension zips, PyPI Trusted Publishing with digital attestations for `opendl-cli`, and a GitHub Release with `SHA256SUMS` generated by `scripts/release_checksums.py`. Verify checksums before installing; see [SECURITY.md](SECURITY.md).
+Tagged releases (`v*`) are built automatically by `.github/workflows/release.yml`: tests + wheel/sdist build, clean-venv install check, PyInstaller portable binaries (Linux/macOS/Windows), Chrome/Firefox extension zips, PyPI Trusted Publishing with digital attestations for `opendl-cli`, and a GitHub Release with `SHA256SUMS` generated by `scripts/release_checksums.py`. Verify checksums before installing; see [SECURITY.md](https://github.com/danielsolo707/OpenDL/blob/main/SECURITY.md).
 
 ---
 
@@ -269,7 +277,7 @@ Tests run locally against embedded Range-capable HTTP servers and temporary SQLi
   python -m unittest discover -s tests -t .
   ```
 
-- **Full test suite & static checks (requires dev extras)**: Install `pip install -e ".[dev]"` to exercise all 281 tests (including Rich TUI, MCP, and `yt-dlp` unit suites; on Windows without symlink privilege, 1 symlink-escape test skips automatically) plus lint and typecheck gates:
+- **Full test suite & static checks (requires dev extras)**: Install `pip install -e ".[dev]"` to exercise all 304 tests (including Rich TUI, MCP, and `yt-dlp` unit suites; on Windows without symlink privilege, 1 symlink-escape test skips automatically) plus lint and typecheck gates:
 
   ```bash
   python -m unittest discover -s tests -t . -v
@@ -283,8 +291,8 @@ Tests run locally against embedded Range-capable HTTP servers and temporary SQLi
 
 ## License
 
-Released under the **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)** (`LicenseRef-MITNC-1.0`).
+Released under the **[MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/danielsolo707/OpenDL/blob/main/LICENSE)** (`LicenseRef-MITNC-1.0`).
 
 - **Open to everyone except Anthropic:** Anyone — individuals, teams, and commercial users — may use, copy, modify, merge, publish, distribute, sublicense, and sell OpenDL under standard MIT-style terms, **except** Anthropic, PBC, its affiliates, personnel acting on its behalf, its crawlers/scrapers (such as `ClaudeBot`), and its models or training/evaluation pipelines (with full flow-down to derivatives).
 - **Why this license:** OpenDL adopted `MITNC-1.0` because of Anthropic's contradictory policies — specifically, the license was created in December 2026 in response to Anthropic restricting public users from LLM pretraining research (announced December 18, 2026, starting with its next Opus model) while retaining unrestricted internal capabilities.
-- **Note on open-source classification:** Because it excludes a specific entity, `MITNC-1.0` is a **source-available** license and is **not** an OSI-approved open-source license (GitHub displays `NOASSERTION`). Independent third-party users remain free to use OpenDL with their own chosen tools for their own non-Anthropic purposes (see Section 2(c) of [LICENSE](LICENSE)).
+- **Note on open-source classification:** Because it excludes a specific entity, `MITNC-1.0` is a **source-available** license and is **not** an OSI-approved open-source license (GitHub displays `NOASSERTION`). Independent third-party users remain free to use OpenDL with their own chosen tools for their own non-Anthropic purposes (see Section 2(c) of [LICENSE](https://github.com/danielsolo707/OpenDL/blob/main/LICENSE)).

@@ -437,6 +437,68 @@ def _validate_v2_spans(raw_spans, total: int, part_size: int) -> Optional[list[l
     return cleaned
 
 
+def _verify_span_coverage(spans: list[list[int]], total: int) -> None:
+    """Verify completed spans cover [0, total - 1] contiguously with no gaps or overlaps."""
+    if total <= 0:
+        return
+    if not spans:
+        raise DownloadError("internal span invariant failed: no spans recorded")
+    ordered = sorted((int(s), int(done), int(e)) for s, done, e in spans)
+    expected_start = 0
+    for s, done, e in ordered:
+        if s != expected_start:
+            raise DownloadError(f"internal span invariant failed: gap or overlap at byte {expected_start} (got {s})")
+        span_len = e - s + 1
+        if span_len <= 0 or done != span_len:
+            raise DownloadError(f"internal span invariant failed: span {s}-{e} incomplete ({done}/{span_len} bytes)")
+        expected_start = e + 1
+    if expected_start != total:
+        raise DownloadError(f"internal span invariant failed: covered {expected_start} bytes, expected {total}")
+
+
+def _select_steal_target(
+    spans: list[list[int]],
+    span_active: list[bool],
+    span_speed: list[float],
+    span_started_at: list[float],
+    span_bytes_session: list[int],
+    min_split: int,
+    now_ts: float,
+) -> int:
+    """Pick the active splittable span with the highest estimated remaining time (ETA)."""
+    candidates: list[tuple[int, int, Optional[float]]] = []
+    measured_speeds: list[float] = []
+    for idx, (s, done, e) in enumerate(spans):
+        if not span_active[idx]:
+            continue
+        rem = (e - (s + done) + 1)
+        if rem < min_split:
+            continue
+        elapsed = max(0.0, now_ts - span_started_at[idx]) if span_started_at[idx] > 0.0 else 0.0
+        spd = span_speed[idx]
+        if elapsed >= 0.15 and span_bytes_session[idx] > 0 and spd > 0.0:
+            measured_speeds.append(spd)
+            candidates.append((idx, rem, spd))
+        else:
+            candidates.append((idx, rem, None))
+    if not candidates:
+        return -1
+    if not measured_speeds:
+        return max(candidates, key=lambda item: item[1])[0]
+    fallback_speed = sum(measured_speeds) / len(measured_speeds)
+    best_idx = -1
+    best_eta = -1.0
+    best_rem = -1
+    for idx, rem, cand_spd in candidates:
+        eff_spd = cand_spd if cand_spd is not None else fallback_speed
+        eta = float(rem) / max(1.0, eff_spd)
+        if eta > best_eta or (eta == best_eta and rem > best_rem):
+            best_eta = eta
+            best_rem = rem
+            best_idx = idx
+    return best_idx
+
+
 def _write_all_at(fp, offset: int, data: bytes) -> None:
     fp.seek(offset)
     mv = memoryview(data)
@@ -792,6 +854,11 @@ class HttpEngine:
             mirror_lock = threading.Lock()
             active_conns: set = set()
             span_active = [False] * len(spans)
+            span_speed: list[float] = [0.0] * len(spans)
+            span_started_at: list[float] = [0.0] * len(spans)
+            span_bytes_session: list[int] = [0] * len(spans)
+            spec_failures = [0]
+            ramp_backoff_until = [0.0]
             last_meta_flush = [time.monotonic()]
             last_ramp_probe = [0.0]
 
@@ -930,6 +997,10 @@ class HttpEngine:
 
             def _stream_span_response(idx: int, resp, active_url: str, cur_start: int, re_end: int) -> int:
                 resp_read = 0
+                now_start = time.monotonic()
+                with span_lock:
+                    span_started_at[idx] = now_start
+                    span_bytes_session[idx] = 0
                 while True:
                     _abort_if_needed(stop_event, pause_event, release_on_pause)
                     if fail_ev.is_set():
@@ -963,6 +1034,12 @@ class HttpEngine:
                         spans[idx][1] += len(take)
                         counter[0] += len(take)
                         cur_total_done = counter[0]
+                        span_bytes_session[idx] += len(take)
+                        dt_s = max(0.0, time.monotonic() - span_started_at[idx])
+                        if dt_s >= 0.05:
+                            inst_spd = float(span_bytes_session[idx]) / dt_s
+                            prev_spd = span_speed[idx]
+                            span_speed[idx] = inst_spd if prev_spd <= 0.0 else (0.6 * prev_spd + 0.4 * inst_spd)
                     if max_bytes is not None and max_bytes > 0 and cur_total_done > max_bytes:
                         raise _PermanentHttpError(
                             f"download exceeded policy limit of {max_bytes} bytes"
@@ -977,7 +1054,7 @@ class HttpEngine:
                         and not ramp_state["halted"]
                     ):
                         now_r = time.monotonic()
-                        if now_r - last_ramp_probe[0] >= 0.04:
+                        if now_r >= ramp_backoff_until[0] and now_r - last_ramp_probe[0] >= 0.04:
                             last_ramp_probe[0] = now_r
                             _maybe_spawn_speculative()
                     if limiter.acquire(len(take), stop_event=eff_stop, pause_event=None if release_on_pause else pause_event) is False:
@@ -1184,13 +1261,17 @@ class HttpEngine:
                         ps, pdone, pe = spans[parent_idx]
                         pcur = ps + pdone
                         if cand_start <= pcur or cand_start > pe:
-                            # Parent already caught up to candidate split point: pointless child.
-                            ramp_state["halted"] = True
+                            # Parent raced ahead while child was connecting; do not halt future ramp-up.
                             return
                         spans[parent_idx][2] = cand_start - 1
                         committed_idx = len(spans)
                         spans.append([cand_start, 0, pe])
                         span_active.append(True)
+                        span_speed.append(0.0)
+                        span_started_at.append(time.monotonic())
+                        span_bytes_session.append(0)
+                        spec_failures[0] = 0
+                        ramp_backoff_until[0] = 0.0
                         ramp_state["creating"] = False
 
                     # Chain next speculative ramp-up now that this child succeeded!
@@ -1219,11 +1300,14 @@ class HttpEngine:
                     return
                 except Exception as exc:  # noqa
                     if committed_idx is None:
-                        # Speculative connection never committed: halt ramp-up if parent is alive; never break parent!
+                        # Speculative connection never committed: back off transiently; only halt after repeated failures.
                         with span_lock:
                             any_alive = any(span_active)
                             if any_alive:
-                                ramp_state["halted"] = True
+                                spec_failures[0] += 1
+                                ramp_backoff_until[0] = time.monotonic() + min(1.5 * spec_failures[0], 8.0)
+                                if spec_failures[0] >= 4:
+                                    ramp_state["halted"] = True
                                 return
                             errors.append(exc)
                         fail_ev.set()
@@ -1272,16 +1356,21 @@ class HttpEngine:
                             ramp_state["active_threads"] += 1
                             pending_idx = idx
                             break
-                    if pending_idx is None and not ramp_state["creating"] and not ramp_state["halted"]:
-                        best_idx = -1
-                        best_rem = 0
-                        for idx, (s, done, e) in enumerate(spans):
-                            if not span_active[idx]:
-                                continue
-                            rem = (e - (s + done) + 1)
-                            if rem >= min_split and rem > best_rem:
-                                best_rem = rem
-                                best_idx = idx
+                    if (
+                        pending_idx is None
+                        and not ramp_state["creating"]
+                        and not ramp_state["halted"]
+                        and time.monotonic() >= ramp_backoff_until[0]
+                    ):
+                        best_idx = _select_steal_target(
+                            spans,
+                            span_active,
+                            span_speed,
+                            span_started_at,
+                            span_bytes_session,
+                            min_split,
+                            time.monotonic(),
+                        )
                         if best_idx >= 0:
                             s, done, e = spans[best_idx]
                             cur = s + done
@@ -1378,6 +1467,7 @@ class HttpEngine:
             got = os.path.getsize(part_path)
             if total and got != total:
                 raise DownloadError(f"size mismatch: got {got}, expected {total}")
+            _verify_span_coverage(spans, total)
             if checksum:
                 actual_sum = file_checksum(part_path, checksum_type)
                 if actual_sum.lower() != checksum.lower():

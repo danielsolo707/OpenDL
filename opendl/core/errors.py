@@ -56,3 +56,21 @@ def validate_checksum_type(kind: str) -> str:
     """Raise ValueError for an unsupported hash name; return it unchanged."""
     _hasher(kind)
     return kind
+
+
+def format_user_error(what: str, why: str, next_step: str) -> str:
+    """Format a user-facing error with plain-language what / why / next-step lines."""
+    lines = [f"Error: {what.strip()}"]
+    if why and why.strip():
+        lines.append(f"Why: {why.strip()}")
+    if next_step and next_step.strip():
+        lines.append(f"Next step: {next_step.strip()}")
+    return "\n".join(lines)
+
+
+def format_user_success(summary: str, *, detail: str = "") -> str:
+    """Format an important user-facing confirmation line."""
+    msg = summary.strip()
+    if detail and detail.strip():
+        return f"{msg} {detail.strip()}"
+    return msg

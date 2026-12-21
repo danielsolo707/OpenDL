@@ -160,11 +160,96 @@ def default_db_path(filename: str = "opendl.db") -> str:
     return os.path.join(default_state_dir(), filename)
 
 
+def _windows_known_downloads_dir() -> Optional[str]:
+    """Resolve the user's real Windows Downloads Known Folder via SHGetKnownFolderPath."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", wintypes.DWORD),
+                ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        # FOLDERID_Downloads = {374DE290-123F-4565-9164-39C4925E467B}
+        # FOLDERID_Profile   = {5E6C858F-0E22-4760-9AFE-EA3317B67173}
+        shell32 = ctypes.windll.shell32
+        ole32 = ctypes.windll.ole32
+
+        def _query_known_folder(d1: int, d2: int, d3: int, d4: tuple[int, ...]) -> Optional[str]:
+            guid = _GUID(d1, d2, d3, (ctypes.c_ubyte * 8)(*d4))
+            path_ptr = ctypes.c_wchar_p()
+            hr = shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(path_ptr))
+            try:
+                if hr == 0 and path_ptr.value:
+                    return str(path_ptr.value)
+            finally:
+                if path_ptr.value:
+                    ole32.CoTaskMemFree(path_ptr)
+            return None
+
+        dl = _query_known_folder(0x374DE290, 0x123F, 0x4565, (0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B))
+        profile = _query_known_folder(0x5E6C858F, 0x0E22, 0x4760, (0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73))
+        if dl:
+            return dl if not profile else f"{profile}\x00{dl}"
+    except Exception:
+        return None
+    return None
+
+
+def _xdg_downloads_dir(home: str) -> Optional[str]:
+    """Resolve XDG_DOWNLOAD_DIR on POSIX systems without spawning subprocesses."""
+    env_val = os.environ.get("XDG_DOWNLOAD_DIR", "").strip()
+    if env_val:
+        return os.path.expanduser(env_val.replace("$HOME", home))
+    cfg = os.path.join(home, ".config", "user-dirs.dirs")
+    if not os.path.isfile(cfg):
+        return None
+    try:
+        with open(cfg, encoding="utf-8", errors="ignore") as f:
+            for raw in f:
+                line = raw.strip()
+                if line.startswith("XDG_DOWNLOAD_DIR="):
+                    val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    val = val.replace("$HOME", home)
+                    if val:
+                        return os.path.expanduser(val)
+    except OSError:
+        return None
+    return None
+
+
 def default_download_dir() -> str:
-    """Return user's Downloads folder if present, else <state_dir>/Downloads."""
-    dl = os.path.join(os.path.expanduser("~"), "Downloads")
-    if os.path.isdir(dl):
-        return os.path.abspath(dl)
+    """Return user's OS Downloads folder if present, else <state_dir>/Downloads."""
+    env_dl = os.environ.get("OPENDL_DOWNLOAD_DIR", "").strip()
+    if env_dl:
+        return os.path.abspath(os.path.expanduser(env_dl))
+    home = os.path.expanduser("~")
+    candidates: list[str] = []
+    if os.name == "nt":
+        # Respect explicit USERPROFILE overrides in tests/sandboxes, while honoring redirected
+        # Known Folders (e.g. D:\Downloads) for real interactive Windows accounts.
+        win_info = _windows_known_downloads_dir()
+        if win_info:
+            if "\x00" in win_info:
+                real_profile, win_dl = win_info.split("\x00", 1)
+                if os.path.normcase(os.path.abspath(home)) == os.path.normcase(os.path.abspath(real_profile)):
+                    candidates.append(win_dl)
+            else:
+                candidates.append(win_info)
+    elif sys.platform != "darwin":
+        xdg_dl = _xdg_downloads_dir(home)
+        if xdg_dl:
+            candidates.append(xdg_dl)
+    candidates.append(os.path.join(home, "Downloads"))
+    for cand in candidates:
+        if cand and os.path.isdir(cand):
+            return os.path.abspath(cand)
     return os.path.join(default_state_dir(), "Downloads")
 
 

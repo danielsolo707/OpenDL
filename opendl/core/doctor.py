@@ -2,7 +2,7 @@
 
 The doctor is intentionally dependency-free and read-mostly: it may create the
 state directory when asked to verify write access, but it never starts a
-download, changes credentials, or prints secret values.
+download, creates the database, changes credentials, or prints secret values.
 """
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import importlib.util
 import os
 import shutil
 import socket
+import sqlite3
 import sys
 import sysconfig
 import tempfile
@@ -17,9 +18,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
+from typing import Any
 
 from .. import __version__
-from .manager import default_db_path, default_state_dir
+from .autostart import autostart_status
+from .manager import default_db_path, default_download_dir, default_state_dir
+from .updates import read_update_cache
 
 
 @dataclass
@@ -30,14 +34,35 @@ class Check:
     action: str = ""
 
 
+def _read_existing_settings(db_path: str) -> dict[str, Any]:
+    """Read persisted settings from an existing SQLite DB without creating it."""
+    if not os.path.isfile(db_path):
+        return {}
+    try:
+        from pathlib import Path
+        uri = Path(eff := os.path.abspath(db_path)).as_uri() + "?mode=ro"
+        _ = eff
+        conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+        try:
+            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+        finally:
+            conn.close()
+        import json
+        out: dict[str, Any] = {}
+        for k, v in rows:
+            try:
+                out[str(k)] = json.loads(v)
+            except Exception:
+                out[str(k)] = v
+        return out
+    except Exception:
+        return {}
+
+
 def _cli_path_check() -> Check:
     path = shutil.which("opendl")
     if path:
         return Check("cli_path", "ok", f"found at {path}")
-    # The console script for *this* interpreter lives in its scripts dir:
-    # <venv>/bin (or <venv>\Scripts on Windows) inside a virtualenv, the
-    # user site scripts dir for `pip install --user`, etc. Report that real
-    # location instead of guessing ~/.local/bin, which is wrong in a venv.
     in_venv = sys.prefix != sys.base_prefix
     if in_venv:
         scripts_dir = sysconfig.get_path("scripts") or ""
@@ -90,7 +115,7 @@ def _ytdlp_check() -> Check:
         "yt-dlp",
         "info",
         "not installed (optional)",
-        'Optional: install with `pip install "opendl-cli[ytdlp]"` for video/audio sites.',
+        'Optional: install with `pipx install "opendl-cli[all]"` or `pip install "opendl-cli[ytdlp]"`.',
     )
 
 
@@ -132,7 +157,6 @@ def _qbittorrent_check() -> Check:
             f"Web UI reachable at {base}, credentials not configured",
             "Set OPENDL_QBITTORRENT_USER and OPENDL_QBITTORRENT_PASS if you want to use `--backend qbittorrent`.",
         )
-    # Verify login without ever printing the password or session cookie.
     try:
         body = urllib.parse.urlencode({"username": user, "password": password}).encode()
         req = urllib.request.Request(base + "/api/v2/auth/login", data=body, method="POST")
@@ -148,10 +172,14 @@ def _qbittorrent_check() -> Check:
         return Check("qbittorrent", "fail", f"login check failed: {exc}", "Check qBittorrent Web UI and credentials.")
 
 
-def run_doctor(download_dir: str | None = None) -> dict:
+def run_doctor(download_dir: str | None = None, db_path: str | None = None) -> dict:
+    from ..web.daemon import daemon_log_path, discover_running_daemon, read_daemon_log_tail
+    from ..web.native_host import installed_native_host_browsers
+
     state_dir = default_state_dir()
-    db_path = default_db_path()
+    eff_db = os.path.abspath(os.path.expanduser(db_path)) if db_path else default_db_path()
     token_path = os.path.join(state_dir, "opendl.token")
+    settings = _read_existing_settings(eff_db)
     checks: list[Check] = []
 
     py_ok = sys.version_info >= (3, 10)
@@ -165,9 +193,9 @@ def run_doctor(download_dir: str | None = None) -> dict:
     checks.append(_writable_dir(state_dir, "state_dir"))
     checks.append(Check(
         "database",
-        "ok" if os.path.exists(db_path) else "info",
-        db_path if os.path.exists(db_path) else f"will be created at {db_path}",
-        "" if os.path.exists(db_path) else "Created automatically on first run.",
+        "ok" if os.path.exists(eff_db) else "info",
+        eff_db if os.path.exists(eff_db) else f"will be created at {eff_db}",
+        "" if os.path.exists(eff_db) else "Created automatically on first run.",
     ))
     if os.environ.get("OPENDL_TOKEN"):
         checks.append(Check("daemon_token", "ok", "provided via OPENDL_TOKEN (value hidden)"))
@@ -179,8 +207,81 @@ def run_doctor(download_dir: str | None = None) -> dict:
             "daemon_token", "info", "not created yet",
             "Created automatically the first time you run `opendl web` or `opendl token`.",
         ))
-    if download_dir:
-        checks.append(_writable_dir(os.path.abspath(os.path.expanduser(download_dir)), "download_dir"))
+
+    # Always resolve and verify download_dir so users know exactly where files go.
+    saved_dl = settings.get("download_dir")
+    eff_dl = os.path.abspath(os.path.expanduser(download_dir or (str(saved_dl).strip() if saved_dl else default_download_dir())))
+    checks.append(_writable_dir(eff_dl, "download_dir"))
+
+    # Daemon health & log
+    live = discover_running_daemon(eff_db)
+    if live:
+        checks.append(Check("daemon", "ok", f"running at {live.get('url')} (PID {live.get('pid')})"))
+    else:
+        checks.append(Check(
+            "daemon", "info", "not running",
+            "Start with `opendl web` (with dashboard) or `opendl server start` (headless).",
+        ))
+    log_path = daemon_log_path(eff_db)
+    if os.path.isfile(log_path):
+        size_kb = max(1, os.path.getsize(log_path) // 1024)
+        tail = read_daemon_log_tail(eff_db, max_lines=1)
+        last_line = tail[-1][:120] if tail else "empty"
+        checks.append(Check("daemon_log", "ok", f"{log_path} ({size_kb} KiB); last: {last_line}"))
+    else:
+        checks.append(Check(
+            "daemon_log", "info", f"no log yet ({log_path})",
+            "Created automatically when the daemon starts.",
+        ))
+
+    # Autostart status
+    auto = autostart_status(state_dir=state_dir)
+    if auto["enabled"]:
+        checks.append(Check("autostart", "ok", auto["detail"]))
+    else:
+        checks.append(Check(
+            "autostart", "info", "disabled (default)",
+            "Enable optionally via `opendl setup` or `opendl autostart enable`.",
+        ))
+
+    # Browser native-messaging integration
+    browsers = installed_native_host_browsers(state_dir=state_dir)
+    if browsers:
+        checks.append(Check("browser_integration", "ok", f"configured for: {', '.join(browsers)}"))
+    else:
+        checks.append(Check(
+            "browser_integration", "info", "not configured yet",
+            "Run `opendl setup` to enable zero-config browser extension auto-wake.",
+        ))
+
+    # Persisted setup preferences
+    update_policy = str(settings.get("update_policy") or "notify")
+    if settings.get("setup_completed_at"):
+        setup_ver = settings.get("setup_version") or "unknown"
+        checks.append(Check(
+            "setup_preferences",
+            "ok",
+            f"completed (v{setup_ver}); autostart={'on' if settings.get('autostart_enabled') else 'off'}, updates={update_policy}",
+        ))
+    else:
+        checks.append(Check(
+            "setup_preferences",
+            "info",
+            f"not run yet (defaults: autostart=off, updates={update_policy})",
+            "Run `opendl setup` (or `opendl setup --yes` for defaults).",
+        ))
+
+    upd_cache = read_update_cache(state_dir)
+    if upd_cache.get("update_available") and upd_cache.get("latest"):
+        checks.append(Check(
+            "updates",
+            "info",
+            f"update available: {upd_cache['latest']} (policy={update_policy})",
+            "Run `opendl update --install` when no downloads are active.",
+        ))
+    else:
+        checks.append(Check("updates", "ok", f"policy={update_policy}; run `opendl update` to check"))
+
     checks.append(_binary("aria2c", optional_note="Optional: install aria2c for BitTorrent/magnet/Metalink/FTP downloads."))
     checks.append(_ytdlp_check())
     checks.append(_qbittorrent_check())
