@@ -195,7 +195,8 @@ def handle_native_request(
             if not ver.get("ok"):
                 return ver
             cfg_res = _daemon_call(base_url, tok, "GET", "/api/config")
-            cfg_data = cfg_res.get("data") if isinstance(cfg_res.get("data"), dict) else {}
+            raw_cfg = cfg_res.get("data")
+            cfg_data: dict[str, Any] = raw_cfg if isinstance(raw_cfg, dict) else {}
             return {
                 "ok": True,
                 "version": ver.get("version"),

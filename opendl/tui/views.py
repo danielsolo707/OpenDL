@@ -557,7 +557,6 @@ def _inspector_actions_grid(sj, accent2: str) -> "Table":
         ]
     elif st == "completed":
         btns = [
-            _ui_btn("Verify Hash", ("inspector_cmd", "verify_checksum"), variant="link", accent=accent2),
             _ui_btn("Copy URL [y]", ("inspector_cmd", "copy_url"), variant="link", accent=accent2),
             _ui_btn("Delete [d]", ("key", "d"), variant="danger", accent=accent2),
         ]
@@ -718,6 +717,119 @@ def _build_inspector_panel(mgr, state, theme: str, accent2: str, width: int, fil
     return Panel(Group(tabs, Text(""), content), title=title_txt, border_style=b_style, box=box.ROUNDED, padding=(0, 1))
 
 
+def _build_drop_zone_panel(
+    state,
+    theme: str,
+    accent2: str,
+    width: int,
+    height: int,
+    *,
+    is_mode: bool = False,
+    top_bar=None,
+) -> "Panel":
+    """Animated Sea Glass dashed drop-zone frame modeled on the FDM drag-and-drop canvas."""
+    inner_w = max(36, width - 6)
+    inner_h = max(7, height - (5 if top_bar is not None else 4))
+    phase = int(time.time() * 6)
+    flashing = time.time() < getattr(state, "drop_flash_until", 0.0)
+    hi_col = "bold #38e8df" if flashing else "#38e8df"
+    mid_col = "#8a9bff"
+    dim_col = "#364663"
+
+    def _seg_style(pos: int) -> str:
+        if flashing:
+            return hi_col
+        m = (pos - phase) % 12
+        if m in (0, 1):
+            return hi_col
+        if m in (2, 11):
+            return mid_col
+        return dim_col
+
+    top = Text()
+    top.append("╭", style=_seg_style(0))
+    for i in range(inner_w - 2):
+        ch = "─" if (i % 3 != 2) else " "
+        top.append(ch, style=_seg_style(i + 1))
+    top.append("╮", style=_seg_style(inner_w - 1))
+
+    bottom = Text()
+    perim_bot = inner_w + inner_h
+    bottom.append("╰", style=_seg_style(perim_bot + inner_w))
+    for i in range(inner_w - 2):
+        ch = "─" if (i % 3 != 2) else " "
+        bottom.append(ch, style=_seg_style(perim_bot + inner_w - 1 - i))
+    bottom.append("╯", style=_seg_style(perim_bot))
+
+    mid_rows = max(3, inner_h - 2)
+    center_r = mid_rows // 2
+    lines: list[Text] = [top]
+
+    icon_ch = "⇣" if (phase % 4) < 2 else "↓"
+    title_str = f"{icon_ch}  Drag-and-drop URL or torrent file"
+    sub_str = "Direct links · magnet: · .torrent · .txt batch · local files"
+    act_row = Text.assemble(
+        pill("  [a] New Download  ", ("key", "a"), style=f"bold #0d1117 on {accent2}"),
+        ("   ", ""),
+        pill("  [Ctrl+V] Paste  ", ("key", "\x16"), style="bold #e6edf3 on #222933"),
+        *(
+            [("   ", ""), pill("  [Esc] Back  ", ("key", "\x1b"), style="bold #e6edf3 on #30363d")]
+            if is_mode
+            else []
+        ),
+    )
+
+    for r in range(mid_rows):
+        row = Text()
+        vch = "│" if (r % 2 == 0) else "┆"
+        left_st = _seg_style(perim_bot + inner_w + (mid_rows - r))
+        right_st = _seg_style(inner_w + r)
+        row.append(vch, style=left_st)
+
+        content_w = inner_w - 2
+        if r == center_r - 1:
+            txt = title_str[:content_w]
+            pad_l = max(0, (content_w - len(txt)) // 2)
+            pad_r = max(0, content_w - pad_l - len(txt))
+            row.append(" " * pad_l)
+            row.append(txt[:2], style=f"bold {accent2}")
+            row.append(txt[2:], style="bold grey82" if not flashing else f"bold {accent2}")
+            row.append(" " * pad_r)
+        elif r == center_r + 1 and mid_rows >= 5:
+            txt = sub_str[:content_w]
+            pad_l = max(0, (content_w - len(txt)) // 2)
+            pad_r = max(0, content_w - pad_l - len(txt))
+            row.append(" " * pad_l)
+            row.append(txt, style="grey54")
+            row.append(" " * pad_r)
+        elif r == center_r + 3 and mid_rows >= 7:
+            plain_len = len(act_row.plain)
+            if plain_len <= content_w:
+                pad_l = (content_w - plain_len) // 2
+                pad_r = content_w - pad_l - plain_len
+                row.append(" " * pad_l)
+                row.append_text(act_row)
+                row.append(" " * pad_r)
+            else:
+                row.append(" " * content_w)
+        else:
+            row.append(" " * content_w)
+
+        row.append(vch, style=right_st)
+        lines.append(row)
+
+    lines.append(bottom)
+    title_lbl = "Drop Zone · Release file or link anywhere" if is_mode else "Downloads · 0"
+    group_items = [top_bar, *lines] if top_bar is not None else lines
+    return Panel(
+        Group(*group_items),
+        title=f"[bold {accent2 if is_mode else theme}]{title_lbl}[/]",
+        border_style=accent2 if is_mode else "grey35",
+        box=box.ROUNDED,
+        padding=(0, 1),
+    )
+
+
 def build_rich_renderable(
     mgr,
     state,
@@ -759,6 +871,7 @@ def build_rich_renderable(
     state.wide_term = width >= 106
     wide_split = (
         state.wide_term and panel_wanted and state.modal is None
+        and not getattr(state, "drop_mode", False)
         and state.view != "settings"
     )
     state.wide_split = wide_split
@@ -766,8 +879,8 @@ def build_rich_renderable(
         state.focus = "list"
 
     pane_width = max(54, (width * 2) // 3) if wide_split else width
-    # Reserve rows inside main panel: panel border (2) + filter bar (1) + table header (2) + detail lines (2 if not split)
-    extra_chrome = 5 if wide_split else 7
+    # Reserve rows inside main panel: panel border (2) + filter bar (1) + table header (2)
+    extra_chrome = 5
     visible_rows = max(4, height - header_size - actual_deck - extra_chrome)
 
     list_focused = (state.focus == "list")
@@ -787,6 +900,10 @@ def build_rich_renderable(
             max_height=max(12, height - header_size - actual_deck),
         )
         middle_renderable = Align.center(modal_panel, vertical="middle") if Align is not None else modal_panel
+
+    elif getattr(state, "drop_mode", False):
+        ws_h = max(9, height - header_size - actual_deck)
+        middle_renderable = _build_drop_zone_panel(state, theme, accent2, width, ws_h, is_mode=True)
 
     elif state.view == "queues":
         qs = mgr.list_queues() if hasattr(mgr, "list_queues") else []
@@ -1010,99 +1127,91 @@ def build_rich_renderable(
         jobs = filtered_jobs_fn(mgr, state)
         _clamp_scroll(state, len(jobs), visible_rows)
 
-        if not jobs:
-            table.add_row(
-                "",
-                pill("no matching downloads — press [a] to add or [m] for Menu", ("key", "a"), style="dim"),
-                "",
-                *([""] * len(opt_cols)),
+        if not all_jobs and not state.search_query:
+            ws_h = max(9, height - header_size - actual_deck)
+            middle_renderable = _build_drop_zone_panel(
+                state, theme, accent2, pane_width, ws_h, is_mode=False, top_bar=fbar,
             )
         else:
-            window = jobs[state.scroll_offset:state.scroll_offset + visible_rows]
-            raw_names = [j.filename or j.url or "" for j in window]
-            common_suf = _common_display_suffix(raw_names)
+            if not jobs:
+                table.add_row(
+                    "",
+                    pill("no matching downloads — press [a] to add or [m] for Menu", ("key", "a"), style="dim"),
+                    "",
+                    *([""] * len(opt_cols)),
+                )
+            else:
+                window = jobs[state.scroll_offset:state.scroll_offset + visible_rows]
+                raw_names = [j.filename or j.url or "" for j in window]
+                common_suf = _common_display_suffix(raw_names)
 
-            for offset_i, j in enumerate(window):
-                idx = state.scroll_offset + offset_i
-                sel = idx == state.selected_idx
-                marked = j.id in state.marked
-                mark_glyph = "✓" if marked else ("▸" if sel else " ")
-                disp_st = _job_display_status(j)
-                st_style = _STATUS_STYLE.get(disp_st, "white")
-                icon = _STATUS_ICON.get(disp_st, "")
-                prio = int(getattr(j, "priority", 0) or 0)
-                prio_tag = ("▲ ", "bold #f0883e") if prio > 0 else (("▽ ", "grey46") if prio < 0 else None)
-                name_budget = max(10, file_budget - (2 if prio_tag else 0))
-                fn_disp = _format_filename(j.filename or j.url or "", name_budget, common_suffix=common_suf)
+                for offset_i, j in enumerate(window):
+                    idx = state.scroll_offset + offset_i
+                    sel = idx == state.selected_idx
+                    marked = j.id in state.marked
+                    mark_glyph = "✓" if marked else ("▸" if sel else " ")
+                    disp_st = _job_display_status(j)
+                    st_style = _STATUS_STYLE.get(disp_st, "white")
+                    icon = _STATUS_ICON.get(disp_st, "")
+                    prio = int(getattr(j, "priority", 0) or 0)
+                    prio_tag = ("▲ ", "bold #f0883e") if prio > 0 else (("▽ ", "grey46") if prio < 0 else None)
+                    name_budget = max(10, file_budget - (2 if prio_tag else 0))
+                    fn_disp = _format_filename(j.filename or j.url or "", name_budget, common_suffix=common_suf)
 
-                is_act = j.status == Status.ACTIVE
-                speed_txt = f"{_human(j.speed)}/s" if (is_act and j.speed and j.speed > 0) else ""
-                size_txt = _human(j.total or j.downloaded) if (j.total or j.downloaded) else ""
-                eta_txt = _eta_of(j) if is_act else ""
+                    is_act = j.status == Status.ACTIVE
+                    speed_txt = f"{_human(j.speed)}/s" if (is_act and j.speed and j.speed > 0) else ""
+                    size_txt = _human(j.total or j.downloaded) if (j.total or j.downloaded) else ""
+                    eta_txt = _eta_of(j) if is_act else ""
 
-                bar_col = accent2 if disp_st == "active" else st_style
-                row_style = sel_row_bg if sel else ("on #151c26" if marked else "")
-                hit_row = ("row", idx)
-                mark_st = "bold #4ea864" if marked else (sel_marker_style if sel else "")
-                fn_st = "bold white" if sel else ("grey58" if disp_st in ("paused", "canceled") else "grey85")
-                if prio_tag:
-                    file_cell = Text.assemble(
-                        (prio_tag[0], hit_style(prio_tag[1], hit_row)),
-                        (fn_disp, hit_style(fn_st, hit_row)),
-                    )
-                else:
-                    file_cell = Text(fn_disp, style=hit_style(fn_st, hit_row))
+                    bar_col = accent2 if disp_st == "active" else st_style
+                    row_style = sel_row_bg if sel else ("on #151c26" if marked else "")
+                    hit_row = ("row", idx)
+                    mark_st = "bold #4ea864" if marked else (sel_marker_style if sel else "")
+                    fn_st = "bold white" if sel else ("grey58" if disp_st in ("paused", "canceled") else "grey85")
+                    if prio_tag:
+                        file_cell = Text.assemble(
+                            (prio_tag[0], hit_style(prio_tag[1], hit_row)),
+                            (fn_disp, hit_style(fn_st, hit_row)),
+                        )
+                    else:
+                        file_cell = Text(fn_disp, style=hit_style(fn_st, hit_row))
 
-                cells = [
-                    Text(mark_glyph, style=hit_style(mark_st, ("mark_row", idx))),
-                    file_cell,
-                    Text(f"{icon} {disp_st}", style=hit_style(st_style, hit_row)),
-                ]
-                if "progress" in opt_cols:
-                    cells.append(_bar(j.progress, width=bar_w, color=bar_col))
-                if "size" in opt_cols:
-                    cells.append(Text(size_txt, style=hit_style("grey70", hit_row)))
-                if "speed" in opt_cols:
-                    cells.append(Text(speed_txt, style=hit_style(accent2 if is_act else "", hit_row)))
-                if "eta" in opt_cols:
-                    cells.append(Text(eta_txt, style=hit_style("grey66", hit_row)))
-                if "queue" in opt_cols:
-                    cells.append(Text(str(j.queue), style=hit_style("dim", hit_row)))
-                table.add_row(*cells, style=row_style)
+                    cells = [
+                        Text(mark_glyph, style=hit_style(mark_st, ("mark_row", idx))),
+                        file_cell,
+                        Text(f"{icon} {disp_st}", style=hit_style(st_style, hit_row)),
+                    ]
+                    if "progress" in opt_cols:
+                        cells.append(_bar(j.progress, width=bar_w, color=bar_col))
+                    if "size" in opt_cols:
+                        cells.append(Text(size_txt, style=hit_style("grey70", hit_row)))
+                    if "speed" in opt_cols:
+                        cells.append(Text(speed_txt, style=hit_style(accent2 if is_act else "", hit_row)))
+                    if "eta" in opt_cols:
+                        cells.append(Text(eta_txt, style=hit_style("grey66", hit_row)))
+                    if "queue" in opt_cols:
+                        cells.append(Text(str(j.queue), style=hit_style("dim", hit_row)))
+                    table.add_row(*cells, style=row_style)
 
-        dl_items = [fbar, table]
-        if jobs and not wide_split:
-            sj = jobs[state.selected_idx]
-            full_name = sj.filename or sj.url or ""
-            detail_line1 = Text()
-            detail_line1.append(full_name, style="bold grey85")
-            detail_line1.append(f"  [{sj.id[:8]}]", style="dim")
-            if sj.status == Status.COMPLETED and getattr(sj, "file_missing", False):
-                detail_line1.append("  ! file missing on disk", style="bold #d29922")
-            if state.marked:
-                detail_line1.append(f"  · {len(state.marked)} marked", style=accent2)
-            detail_line1.truncate(max(20, pane_width - 4), overflow="ellipsis")
-            detail_line2 = Text(_truncate_middle(sj.url or "", max(24, pane_width - 4)), style=accent2)
-            dl_items.append(detail_line1)
-            dl_items.append(detail_line2)
+            dl_items = [fbar, table]
 
-        title_parts = Text()
-        title_parts.append(f"Downloads · {len(jobs)}", style=main_title_style)
-        subtitle_txt = None
-        if len(jobs) > visible_rows:
-            lo = state.scroll_offset + 1
-            hi = min(len(jobs), state.scroll_offset + visible_rows)
-            subtitle_txt = Text(f"{lo}-{hi}/{len(jobs)}", style="dim")
+            title_parts = Text()
+            title_parts.append(f"Downloads · {len(jobs)}", style=main_title_style)
+            subtitle_txt = None
+            if len(jobs) > visible_rows:
+                lo = state.scroll_offset + 1
+                hi = min(len(jobs), state.scroll_offset + visible_rows)
+                subtitle_txt = Text(f"{lo}-{hi}/{len(jobs)}", style="dim")
 
-        middle_renderable = Panel(
-            Group(*dl_items),
-            title=title_parts,
-            subtitle=subtitle_txt,
-            subtitle_align="right",
-            border_style=main_border,
-            box=box.ROUNDED,
-            padding=(0, 1),
-        )
+            middle_renderable = Panel(
+                Group(*dl_items),
+                title=title_parts,
+                subtitle=subtitle_txt,
+                subtitle_align="right",
+                border_style=main_border,
+                box=box.ROUNDED,
+                padding=(0, 1),
+            )
 
     root = Layout()
     sections = [Layout(header_panel, name="header", size=header_size)]

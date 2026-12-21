@@ -101,6 +101,8 @@ class _TuiState:
         self.filters_collapsed: bool = False
         self.density: str = "comfortable"  # comfortable | compact
         self.columns: set = {"speed", "size", "eta", "queue"}
+        self.drop_mode: bool = False
+        self.drop_flash_until: float = 0.0
 
     def notify(self, msg: str, ttl: float = 4.5) -> None:
         self.toast = msg
@@ -430,6 +432,7 @@ def _open_unified_menu(mgr, state: _TuiState, tab: str = "actions") -> ModalStat
     items = [
         # DOWNLOADS
         {"section": "DOWNLOADS", "label": "Add download / batch URLs", "cmd": "open_add", "hint": "a"},
+        {"section": "DOWNLOADS", "label": "Drop Zone (drag & drop)", "cmd": "open_drop_mode", "hint": "D"},
         {"section": "DOWNLOADS", "label": "Pause / resume selected", "cmd": "job_toggle", "hint": "Space"},
         {"section": "DOWNLOADS", "label": "Cycle priority (Low / Normal / High)", "cmd": "job_priority_cycle", "hint": "P"},
         {"section": "DOWNLOADS", "label": "Download first (start now)", "cmd": "job_prioritize_now", "hint": "!"},
@@ -546,6 +549,237 @@ def _open_add_modal(mgr, state: _TuiState) -> ModalState:
     )
 
 
+def _strip_dropped_token(raw: str) -> str:
+    """Normalize a single terminal-dropped path or URL token (PowerShell, CMD, POSIX, file://)."""
+    s = raw.strip()
+    if s.startswith("& "):
+        s = s[2:].strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        s = s[1:-1].strip()
+    if s.lower().startswith("file://"):
+        from urllib.parse import unquote, urlparse
+        from urllib.request import url2pathname
+        p = urlparse(s)
+        raw_p = url2pathname(unquote(p.path))
+        if p.netloc and p.netloc.lower() not in ("", "localhost"):
+            return "//" + p.netloc + raw_p
+        return raw_p
+    if os.name != "nt" and "\\ " in s:
+        s = s.replace("\\ ", " ")
+    return s
+
+
+def _extract_urls_from_text(text: str) -> list[str]:
+    import re
+    found: list[str] = []
+    seen: set[str] = set()
+    for m in re.finditer(r'(?:https?|ftp|sftp)://[^\s"\'<>]+|magnet:\?[^\s"\'<>]+', text or "", re.IGNORECASE):
+        u = m.group(0).rstrip(".,);]")
+        if u and u not in seen:
+            seen.add(u)
+            found.append(u)
+    return found
+
+
+def _parse_dropped_payload(raw_text: str) -> Optional[dict]:
+    """Parse dropped/pasted terminal text into a clean download intent dict."""
+    text = (raw_text or "").strip()
+    if not text:
+        return None
+    # 1) Check direct URLs / magnet links first
+    urls = _extract_urls_from_text(text)
+    if urls and not os.path.exists(_strip_dropped_token(text)):
+        from urllib.parse import unquote, urlparse
+        if len(urls) == 1:
+            u = urls[0]
+            low = u.lower()
+            is_tor = low.startswith("magnet:") or low.split("?", 1)[0].endswith(".torrent")
+            path_part = urlparse(u).path.rstrip("/")
+            guess_fn = unquote(os.path.basename(path_part)) if (path_part and not low.startswith("magnet:")) else ""
+            return {
+                "kind": "torrent" if is_tor else "url",
+                "badge": "TORRENT" if is_tor else "URL",
+                "sources": [u],
+                "filename": guess_fn,
+                "size": 0,
+                "source_display": u,
+            }
+        return {
+            "kind": "batch",
+            "badge": f"BATCH · {len(urls)} LINKS",
+            "sources": urls,
+            "filename": "",
+            "size": 0,
+            "source_display": f"{len(urls)} links ready to queue",
+        }
+
+    # 2) Check local file path(s) dropped onto the terminal
+    lines = [ln.strip() for ln in text.replace("\r\n", "\n").split("\n") if ln.strip()]
+    cand = _strip_dropped_token(lines[0] if len(lines) == 1 else text)
+    if not cand:
+        return None
+    expanded = os.path.abspath(os.path.expanduser(cand))
+    if os.path.isfile(expanded):
+        bname = os.path.basename(expanded)
+        low = bname.lower()
+        try:
+            fsize = os.path.getsize(expanded)
+        except OSError:
+            fsize = 0
+        if low.endswith(".torrent"):
+            return {
+                "kind": "torrent",
+                "badge": "TORRENT",
+                "sources": [expanded],
+                "filename": bname,
+                "size": fsize,
+                "source_display": f"{bname} ({_human(fsize)})" if fsize else bname,
+            }
+        if low.endswith((".txt", ".lst", ".urls")) and fsize <= 2 * 1024 * 1024:
+            try:
+                content = open(expanded, encoding="utf-8", errors="ignore").read()
+            except OSError:
+                content = ""
+            batch_urls = _extract_urls_from_text(content)
+            if batch_urls:
+                return {
+                    "kind": "batch",
+                    "badge": f"BATCH · {len(batch_urls)} LINKS",
+                    "sources": batch_urls,
+                    "filename": "",
+                    "size": 0,
+                    "source_display": f"{len(batch_urls)} links from {bname}",
+                }
+        return {
+            "kind": "file",
+            "badge": "LOCAL FILE",
+            "sources": ["file://" + expanded],
+            "filename": bname,
+            "size": fsize,
+            "source_display": f"{expanded} ({_human(fsize)})" if fsize else expanded,
+        }
+    return None
+
+
+def _refresh_drop_modal_state(mgr, modal: ModalState) -> None:
+    """Update live disk-space, size line, and duplicate fields inside the New Download modal."""
+    from ..web.daemon import _free_disk_bytes, _inspect_duplicate
+
+    cfg = _mgr_config(mgr)
+    out_dir = str(cfg.get("download_dir", ".") or ".")
+    fn_val = ""
+    for fld in modal.fields:
+        if fld.key == "output" and str(fld.value or "").strip():
+            out_dir = str(fld.value).strip()
+        elif fld.key == "filename":
+            fn_val = str(fld.value or "").strip()
+
+    free_b = _free_disk_bytes(out_dir)
+    known_sz = int(modal.payload.get("size") or 0)
+    probing = bool(modal.payload.get("probing"))
+    sz_txt = _human(known_sz) if known_sz > 0 else ("checking…" if probing else "Unknown")
+    disk_txt = f"  ·  Disk space: {_human(free_b)}" if free_b > 0 else ""
+    modal.payload["size_line"] = f"Size: {sz_txt}{disk_txt}"
+
+    sources = modal.payload.get("sources") or []
+    if len(sources) == 1 and modal.payload.get("kind") != "batch":
+        dup = _inspect_duplicate(mgr, str(sources[0]), out_dir, fn_val or None)
+    else:
+        dup = {"exists": False}
+    modal.payload["duplicate"] = dup
+    ex_sz = int(dup.get("existing_size") or 0)
+    modal.payload["dup_size_str"] = _human(ex_sz) if ex_sz > 0 else ""
+
+    dup_idx = next((i for i, f in enumerate(modal.fields) if f.key == "on_duplicate"), None)
+    if dup.get("exists"):
+        dkind = str(dup.get("kind") or "file_exists")
+        opts = ["resume", "overwrite", "rename"] if dkind == "incomplete" else ["rename", "overwrite"]
+        if dup_idx is None:
+            ins_at = max(0, len(modal.fields) - 1)
+            modal.fields.insert(ins_at, FormField("on_duplicate", "Duplicate", "cycle", opts[0], options=opts))
+            if modal.focus_idx >= ins_at:
+                modal.focus_idx += 1
+        else:
+            fld = modal.fields[dup_idx]
+            fld.options = opts
+            if fld.value not in opts:
+                fld.value = opts[0]
+    elif dup_idx is not None:
+        modal.fields.pop(dup_idx)
+        if modal.focus_idx >= len(modal.fields):
+            modal.focus_idx = max(0, len(modal.fields) - 1)
+
+
+def _open_drop_download_modal(mgr, state: _TuiState, parsed: dict) -> ModalState:
+    """Open the sleek FDM/Sea-Glass-inspired New Download modal for dropped/pasted sources."""
+    cfg = _mgr_config(mgr)
+    default_dir = str(cfg.get("download_dir", ".") or ".")
+    sources = list(parsed.get("sources") or [])
+    kind = str(parsed.get("kind") or "url")
+    init_fn = str(parsed.get("filename") or "")
+    init_sz = int(parsed.get("size") or 0)
+    is_http = len(sources) == 1 and kind == "url" and str(sources[0]).lower().startswith(("http://", "https://"))
+
+    fields: list[FormField] = [
+        FormField("output", "Save to", "text", default_dir, placeholder="Save folder path"),
+    ]
+    if kind != "batch":
+        fields.append(FormField("filename", "File name", "text", init_fn, placeholder="Auto-detect from server"))
+    fields.append(FormField("paused", "Start paused", "toggle", False))
+
+    modal = ModalState(
+        kind="form",
+        action_id="submit_drop_download",
+        title="New Download",
+        fields=fields,
+        payload={
+            "kind": kind,
+            "badge": parsed.get("badge") or "URL",
+            "sources": sources,
+            "source_display": parsed.get("source_display") or (sources[0] if sources else ""),
+            "size": init_sz,
+            "probing": is_http,
+            "user_edited_fn": False,
+        },
+    )
+    _refresh_drop_modal_state(mgr, modal)
+
+    if is_http and not os.environ.get("OPENDL_TUI_NO_PROBE"):
+        url = str(sources[0])
+
+        def _bg_probe() -> None:
+            try:
+                from ..core.probe import probe as _probe_url
+                info = _probe_url(
+                    url,
+                    timeout=5,
+                    auth=getattr(mgr, "auth", None),
+                    proxy_mode=getattr(mgr, "proxy_mode", "system"),
+                    proxy_url=getattr(mgr, "proxy_url", "") or None,
+                    retries=0,
+                )
+                if state.modal is not modal:
+                    return
+                modal.payload["probing"] = False
+                if info.size and info.size > 0:
+                    modal.payload["size"] = int(info.size)
+                if info.filename and not modal.payload.get("user_edited_fn"):
+                    for fld in modal.fields:
+                        if fld.key == "filename":
+                            fld.value = info.filename
+                            if modal.fields[modal.focus_idx] is fld:
+                                modal.cursor_pos = len(info.filename)
+                            break
+                _refresh_drop_modal_state(mgr, modal)
+            except Exception:
+                modal.payload["probing"] = False
+                if state.modal is modal:
+                    _refresh_drop_modal_state(mgr, modal)
+
+        threading.Thread(target=_bg_probe, daemon=True).start()
+    return modal
+
+
 def _open_edit_job_modal(mgr, job) -> ModalState:
     qnames = [q["name"] if isinstance(q, dict) else q.name for q in mgr.list_queues()] or ["default"]
     if job.queue not in qnames:
@@ -629,7 +863,6 @@ def _open_job_detail_modal(job, checksum_info: Optional[dict] = None) -> ModalSt
         ]
     elif st == "completed":
         btns = [
-            {"label": "Verify Hash", "hotkey": "v", "cmd": "verify_checksum"},
             {"label": "Copy URL", "hotkey": "y", "cmd": "copy_url"},
             {"label": "Delete", "hotkey": "d", "cmd": "open_delete"},
         ]
@@ -1042,6 +1275,45 @@ def _execute_command(mgr, state: _TuiState, cmd: str, data: dict) -> None:
         state.view = "settings"
         state.selected_idx = 0
         state.scroll_offset = 0
+    elif cmd == "open_drop_mode":
+        state.view = "downloads"
+        state.drop_mode = not state.drop_mode
+        state.focus = "list"
+        if state.drop_mode:
+            state.notify("Drop Zone ready · drag a file/URL onto the terminal or press Esc")
+    elif cmd == "submit_drop_download":
+        sources = list(data.get("sources") or [])
+        if not sources:
+            state.notify("no download source")
+            return
+        out_dir = str(data.get("output") or "").strip() or None
+        fname = str(data.get("filename") or "").strip() or None
+        start_paused = bool(data.get("paused"))
+        dup_choice = str(data.get("on_duplicate") or "").strip().lower()
+        on_dup = dup_choice if dup_choice in ("rename", "overwrite", "resume") else "rename"
+        added = 0
+        resumed = 0
+        for src in sources:
+            job = mgr.add(
+                str(src),
+                dest_dir=out_dir,
+                filename=fname if len(sources) == 1 else None,
+                on_duplicate=on_dup,
+            )
+            if start_paused and not getattr(job, "_duplicate", False) and job.status in (Status.QUEUED, Status.ACTIVE):
+                mgr.pause(job.id)
+            if getattr(job, "_duplicate_action", "") == "resumed":
+                resumed += 1
+            else:
+                added += 1
+        state.drop_mode = False
+        state.view = "downloads"
+        if resumed and not added:
+            state.notify(f"resumed {resumed} existing download(s)")
+        elif start_paused:
+            state.notify(f"added {added} download(s) (paused)")
+        else:
+            state.notify(f"started {added} download(s)")
     elif cmd == "submit_add":
         urls: list[str] = []
         raw_urls = str(data.get("urls") or "").strip()
@@ -1401,6 +1673,21 @@ def _handle_mouse_click(mgr, state: Optional[_TuiState], btn: int, col: int, row
                     _execute_command(mgr, state, "submit_download_dir", payload)
                 except (ValueError, OSError) as e:
                     state.notify(f"error: {e}")
+        elif kind == "modal_browse_native":
+            from ..web.daemon import _pick_folder_native
+            cur_out = ""
+            for fld in m.fields:
+                if fld.key == "output":
+                    cur_out = str(fld.value or "").strip()
+                    break
+            chosen = _pick_folder_native(cur_out or getattr(mgr, "download_dir", ""))
+            if chosen:
+                for fld in m.fields:
+                    if fld.key == "output":
+                        fld.value = chosen
+                        break
+                if m.action_id == "submit_drop_download":
+                    _refresh_drop_modal_state(mgr, m)
         elif kind == "modal_browse_dir":
             idx = hit[1]
             if 0 <= idx < len(m.items):
@@ -1584,18 +1871,75 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
         _, btn, col, row = key
         return _handle_mouse_click(mgr, state, btn, col, row)
 
+    # Bracketed paste / terminal drag-and-drop payload: ("PASTE", text)
+    if isinstance(key, tuple) and key[0] == "PASTE":
+        pasted = str(key[1] or "")
+        if state is not None and state.modal is not None:
+            if state.modal.fields:
+                fld = state.modal.fields[state.modal.focus_idx]
+                if fld.kind == "text":
+                    clean_txt = _strip_dropped_token(pasted) if fld.key in ("output", "batch_file") else pasted.strip()
+                    if state.modal.action_id == "submit_add" and fld.key == "urls":
+                        clean_txt = " ".join(clean_txt.split())
+                    s = str(fld.value or "")
+                    pos = max(0, min(state.modal.cursor_pos, len(s)))
+                    fld.value = s[:pos] + clean_txt + s[pos:]
+                    state.modal.cursor_pos = pos + len(clean_txt)
+                    if state.modal.action_id == "submit_drop_download":
+                        if fld.key == "filename":
+                            state.modal.payload["user_edited_fn"] = True
+                        _refresh_drop_modal_state(mgr, state.modal)
+            return True
+        if state is not None:
+            parsed = _parse_dropped_payload(pasted)
+            if parsed:
+                state.drop_mode = False
+                state.drop_flash_until = time.time() + 0.35
+                state.view = "downloads"
+                state.modal = _open_drop_download_modal(mgr, state, parsed)
+            else:
+                state.notify("dropped text is not a URL or file")
+        return True
+
     if state is not None and state.modal is not None:
         if key == "\x16":  # Ctrl+V: paste clipboard into the focused text field
-            _paste_into_modal(state.modal)
+            if _paste_into_modal(state.modal) and state.modal.action_id == "submit_drop_download":
+                fld = state.modal.fields[state.modal.focus_idx]
+                if fld.key == "filename":
+                    state.modal.payload["user_edited_fn"] = True
+                _refresh_drop_modal_state(mgr, state.modal)
             return True
+        prev_modal = state.modal
+        prev_vals = (
+            {f.key: f.value for f in prev_modal.fields}
+            if prev_modal.action_id == "submit_drop_download"
+            else None
+        )
         keep, cmd, data = handle_modal_key(state.modal, key)
         if not keep:
             state.modal = None
+        elif prev_vals is not None and state.modal is prev_modal:
+            cur_vals = {f.key: f.value for f in prev_modal.fields}
+            if cur_vals.get("filename") != prev_vals.get("filename"):
+                prev_modal.payload["user_edited_fn"] = True
+            if cur_vals.get("output") != prev_vals.get("output") or cur_vals.get("filename") != prev_vals.get("filename"):
+                _refresh_drop_modal_state(mgr, prev_modal)
         if cmd:
             try:
                 _execute_command(mgr, state, cmd, data or {})
             except (ValueError, OSError) as e:
                 state.notify(f"error: {e}")
+        return True
+
+    if state is not None and state.modal is None and not state.search_mode and key == "\x16":
+        clip = _read_clipboard()
+        parsed = _parse_dropped_payload(clip)
+        if parsed:
+            state.drop_mode = False
+            state.view = "downloads"
+            state.modal = _open_drop_download_modal(mgr, state, parsed)
+        else:
+            state.notify("clipboard has no URL or file path")
         return True
 
     if state is not None and state.modal is None and not state.search_mode:
@@ -1638,6 +1982,9 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
         return True
 
     if key == "\x1b":
+        if state is not None and state.drop_mode:
+            state.drop_mode = False
+            return True
         if state is not None and state.visual_anchor is not None:
             state.visual_anchor = None
             return True
@@ -1899,6 +2246,9 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
                     mgr.cancel(tid)
                 state.notify(f"canceled {len(targets)} job(s)")
                 return True
+            if key == "D":
+                _execute_command(mgr, state, "open_drop_mode", {})
+                return True
             if k in ("d", "del") and (sel_job is not None or state.marked):
                 _execute_command(mgr, state, "open_delete", {})
                 return True
@@ -1984,8 +2334,24 @@ def _parse_ansi_csi(seq: str):
         "A": "UP", "B": "DOWN", "D": "LEFT", "C": "RIGHT",
         "H": "HOME", "F": "END", "Z": "BACKTAB",
         "1~": "HOME", "4~": "END", "3~": "DEL", "5~": "PGUP", "6~": "PGDN",
+        "200~": "PASTE_START",
     }
     return mapping.get(seq)
+
+
+def _looks_like_drop_burst(text: str) -> bool:
+    """Detect whether a rapid multi-character console burst is a dropped path or pasted URL."""
+    s = (text or "").strip()
+    if len(s) < 4:
+        return False
+    low = s.lower()
+    if low.startswith(("http://", "https://", "ftp://", "sftp://", "magnet:", "file://", "& '", '& "', '"', "'")):
+        return True
+    if (len(s) >= 3 and s[1] == ":" and s[2] in ("\\", "/")) or s.startswith(("\\\\", "/")):
+        return True
+    if low.endswith((".torrent", ".txt", ".zip", ".rar", ".7z", ".iso", ".exe", ".msi", ".tar.gz", ".mp4")):
+        return True
+    return False
 
 
 _WIN_MOUSE_PREV_BTN = 0
@@ -2136,9 +2502,47 @@ def _win_read_event():
                                     buf += c3
                                     if c3.isalpha() or c3 == "~":
                                         break
-                                return _parse_ansi_csi(buf)
+                                parsed_csi = _parse_ansi_csi(buf)
+                                if parsed_csi == "PASTE_START":
+                                    pbuf: list[str] = []
+                                    end_t = time.monotonic() + 0.6
+                                    while len(pbuf) < 65536 and time.monotonic() < end_t:
+                                        if not (k32.GetNumberOfConsoleInputEvents(h_in, ctypes.byref(cnt2)) and cnt2.value > 0):
+                                            time.sleep(0.002)
+                                            continue
+                                        if k32.ReadConsoleInputW(h_in, ctypes.byref(nxt_rec), 1, ctypes.byref(read_cnt)) and read_cnt.value:
+                                            if nxt_rec.EventType == 0x0001 and nxt_rec.Event.KeyEvent.bKeyDown:
+                                                pc = nxt_rec.Event.KeyEvent.uChar.UnicodeChar
+                                                if pc and pc != "\x00":
+                                                    pbuf.append(pc)
+                                                    joined = "".join(pbuf[-6:])
+                                                    if joined == "\x1b[201~":
+                                                        del pbuf[-6:]
+                                                        break
+                                    return ("PASTE", "".join(pbuf))
+                                return parsed_csi
                 return "\x1b"
             if wch and wch != "\x00":
+                # Detect legacy Windows ConHost drag-and-drop / paste bursts (buffered KeyEvents right behind wch)
+                if wch.isprintable() and k32.GetNumberOfConsoleInputEvents(h_in, ctypes.byref(cnt)) and cnt.value >= 2:
+                    burst = [wch]
+                    nxt_rec = _INPUT_RECORD()
+                    deadline = time.monotonic() + 0.04
+                    while len(burst) < 4096 and time.monotonic() < deadline:
+                        if not (k32.GetNumberOfConsoleInputEvents(h_in, ctypes.byref(cnt)) and cnt.value > 0):
+                            time.sleep(0.001)
+                            if not (k32.GetNumberOfConsoleInputEvents(h_in, ctypes.byref(cnt)) and cnt.value > 0):
+                                break
+                        if k32.ReadConsoleInputW(h_in, ctypes.byref(nxt_rec), 1, ctypes.byref(read_cnt)) and read_cnt.value:
+                            if nxt_rec.EventType == 0x0001 and nxt_rec.Event.KeyEvent.bKeyDown:
+                                bc = nxt_rec.Event.KeyEvent.uChar.UnicodeChar
+                                if bc and bc != "\x00" and (bc.isprintable() or bc in ("\r", "\n", "\t")):
+                                    burst.append(bc)
+                                    deadline = time.monotonic() + 0.015
+                    burst_str = "".join(burst)
+                    if _looks_like_drop_burst(burst_str):
+                        return ("PASTE", burst_str)
+                    return burst[0]
                 return wch
     return None
 
@@ -2203,7 +2607,18 @@ def _read_key():
                                 buf += c
                                 if c.isalpha() or c == "~":
                                     break
-                            return _parse_ansi_csi(buf)
+                            parsed_csi = _parse_ansi_csi(buf)
+                            if parsed_csi == "PASTE_START":
+                                pbuf_m: list[str] = []
+                                _kbhit = getattr(msvcrt, "kbhit")
+                                _getch = getattr(msvcrt, "getch")
+                                while len(pbuf_m) < 65536 and (_kbhit() or _nt_wait_kbhit(0.05)):
+                                    pbuf_m.append(_getch().decode(errors="ignore"))
+                                    if "".join(pbuf_m[-6:]) == "\x1b[201~":
+                                        del pbuf_m[-6:]
+                                        break
+                                return ("PASTE", "".join(pbuf_m))
+                            return parsed_csi
                     return "\x1b"
                 return ch.decode(errors="ignore")
             return None
@@ -2223,7 +2638,16 @@ def _read_key():
                             buf += c
                             if c.isalpha() or c in ("~",):
                                 break
-                        return _parse_ansi_csi(buf)
+                        parsed_csi = _parse_ansi_csi(buf)
+                        if parsed_csi == "PASTE_START":
+                            pbuf_p: list[str] = []
+                            while len(pbuf_p) < 65536 and select.select([sys.stdin], [], [], 0.05)[0]:
+                                pbuf_p.append(sys.stdin.read(1))
+                                if "".join(pbuf_p[-6:]) == "\x1b[201~":
+                                    del pbuf_p[-6:]
+                                    break
+                            return ("PASTE", "".join(pbuf_p))
+                        return parsed_csi
                 return "\x1b"
             return ch
     except Exception:
@@ -2279,7 +2703,7 @@ class _RawStdin:
                 self._old = None
         if self._mouse and sout:
             try:
-                sout.write("\x1b[?1000h\x1b[?1006h")
+                sout.write("\x1b[?1000h\x1b[?1006h\x1b[?2004h")
                 sout.flush()
             except Exception:
                 pass
@@ -2289,7 +2713,7 @@ class _RawStdin:
         _, sout = _real_stdio()
         if self._mouse and sout:
             try:
-                sout.write("\x1b[?1006l\x1b[?1000l")
+                sout.write("\x1b[?2004l\x1b[?1006l\x1b[?1000l")
                 sout.flush()
             except Exception:
                 pass

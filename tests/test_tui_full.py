@@ -654,10 +654,10 @@ class TestTuiControlCenter(_TempMixin, unittest.TestCase):
         self.assertEqual(state.selected_idx, 1)
         self.assertIsNone(state.modal)
 
-        # Verify Hash from the panel reports inline; no detail modal appears
-        click_hit(lambda h: h == ("inspector_cmd", "verify_checksum"))
+        # Copy URL from the panel works inline; no detail modal appears and Verify Hash is omitted
+        click_hit(lambda h: h == ("inspector_cmd", "copy_url"))
         self.assertIsNone(state.modal)
-        self.assertTrue(state.checksum_results[j1.id]["ok"])
+        self.assertFalse(any(h == ("inspector_cmd", "verify_checksum") for _, _, _, h in state.hitboxes))
 
         # 5. Click [d] Del button -> click Cancel button, then [d] Del -> click Keep File(s)
         click_hit(lambda h: h == ("key", "d"))
@@ -814,15 +814,15 @@ class TestTuiControlCenter(_TempMixin, unittest.TestCase):
             if w >= 106:
                 self.assertIn("Inspector", txt)
 
-        # Click [✓ Hash] inside the Live Inspector panel at 120x32
+        # Click Copy URL [y] inside the Live Inspector panel at 120x32
         build_rich_renderable(mgr, state, term_width=120, term_height=32)
-        hit_hash = next((h for h in state.hitboxes if h[3] == ("inspector_cmd", "verify_checksum")), None)
-        self.assertIsNotNone(hit_hash)
-        r, x0, x1, _ = hit_hash
+        hit_copy = next((h for h in state.hitboxes if h[3] == ("inspector_cmd", "copy_url")), None)
+        self.assertIsNotNone(hit_copy)
+        r, x0, x1, _ = hit_copy
         handle_key(mgr, ("MOUSE", 0, (x0 + x1) // 2, r), state)
         self.assertIsNone(state.modal)
-        self.assertEqual(state.focus, "inspector")
-        self.assertIn(j.id, state.checksum_results)
+        self.assertTrue(state.toast)
+        _ = j
 
     def test_real_stdio_handles_rich_file_proxy(self):
         import types
@@ -1089,9 +1089,9 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
 
         txt = _render_text(build_rich_renderable(mgr, state, term_width=120, term_height=30), width=120, height=30)
         self.assertNotIn("Inspector ·", txt)
-        # Single-pane layout shows full filename + URL detail lines under the table
+        # Single-pane layout keeps the downloads table clean without redundant URL/ID summary lines
         self.assertIn("toggle_a.bin", txt)
-        self.assertIn("https://example.com", txt)
+        self.assertNotIn("https://example.com", txt)
 
         handle_key(mgr, "I", state)  # opens and focuses
         self.assertTrue(state.inspector_open)
@@ -1311,9 +1311,19 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         txt_done = _render_text(build_rich_renderable(mgr, state, term_width=120, term_height=28), width=120, height=28)
         self.assertIn("Duration", txt_done)
         self.assertIn("Avg speed", txt_done)
-        self.assertIn("Verify Hash", txt_done)
+        self.assertNotIn("Verify Hash", txt_done)
         self.assertNotIn("Speed / ETA", txt_done)
         self.assertNotIn("unlimited", txt_done)
+
+        # Narrow view must NOT show the redundant inline summary/URL footer under the Downloads table
+        txt_narrow = _render_text(build_rich_renderable(mgr, state, term_width=88, term_height=24), width=88, height=24)
+        self.assertNotIn("https://example.com/done.zip", txt_narrow)
+        self.assertNotIn(f"[{j_done.id[:8]}]", txt_narrow)
+        # Opening Job Details modal on narrow screen also omits Verify Hash
+        handle_key(mgr, "\r", state)
+        self.assertIsNotNone(state.modal)
+        self.assertEqual(state.modal.action_id, "job_detail")
+        self.assertNotIn("Verify Hash", [b["label"] for b in state.modal.items])
 
     def test_sequential_pause_starts_next_and_priority_order_and_preempt(self):
         td, dl, mgr = self._mk_mgr()
@@ -1412,6 +1422,62 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         after = mgr.get(j.id)
         self.assertGreaterEqual(after.priority, 1)
         self.assertEqual(after.status, Status.QUEUED)
+
+    @unittest.skipUnless(_HAS_RICH, "requires the optional 'tui' extra (rich)")
+    def test_tui_drop_zone_and_paste_opens_new_download_modal_with_duplicate_detection(self):
+        from unittest import mock
+        from opendl.tui.app import _looks_like_drop_burst, _parse_ansi_csi, _parse_dropped_payload
+
+        td, dl, mgr = self._mk_mgr()
+        state = _TuiState()
+
+        # 1) Empty Downloads view displays the animated dashed Drop Zone
+        txt_empty = _render_text(build_rich_renderable(mgr, state, term_width=110, term_height=28), width=110, height=28)
+        self.assertIn("Drag-and-drop URL or torrent file", txt_empty)
+
+        # 2) Bracketed paste CSI & burst helpers recognize drag/paste cleanly
+        self.assertEqual(_parse_ansi_csi("200~"), "PASTE_START")
+        self.assertTrue(_looks_like_drop_burst('"C:\\Users\\demo\\ubuntu.torrent"'))
+        self.assertTrue(_looks_like_drop_burst("https://example.com/archive.zip"))
+        self.assertFalse(_looks_like_drop_burst("abc"))
+
+        # 3) Dropping a quoted PowerShell .torrent path parses cleanly
+        tor_path = os.path.join(td, "sample.torrent")
+        with open(tor_path, "wb") as fp:
+            fp.write(b"d4:infod4:name8:test.isoee")
+        parsed_tor = _parse_dropped_payload(f"& '{tor_path}'")
+        self.assertIsNotNone(parsed_tor)
+        self.assertEqual(parsed_tor["kind"], "torrent")
+        self.assertEqual(parsed_tor["filename"], "sample.torrent")
+
+        # 4) Dropping a URL onto the terminal opens the sleek New Download modal with live duplicate detection
+        existing_file = os.path.join(dl, "archive.zip")
+        with open(existing_file, "wb") as fp:
+            fp.write(b"existing-bytes")
+        with mock.patch.dict(os.environ, {"OPENDL_TUI_NO_PROBE": "1"}):
+            handle_key(mgr, ("PASTE", "https://example.com/archive.zip"), state)
+        self.assertIsNotNone(state.modal)
+        self.assertEqual(state.modal.action_id, "submit_drop_download")
+        self.assertEqual(state.modal.title, "New Download")
+        self.assertTrue(state.modal.payload["duplicate"]["exists"])
+
+        txt_modal = _render_text(build_rich_renderable(mgr, state, term_width=110, term_height=28), width=110, height=28)
+        self.assertIn("New Download", txt_modal)
+        self.assertIn("File already exists", txt_modal)
+        self.assertIn("Browse Folder", txt_modal)
+
+        # Pressing Enter queues the copy and closes the modal cleanly
+        handle_key(mgr, "\r", state)
+        self.assertIsNone(state.modal)
+        self.assertEqual(len(mgr.list()), 1)
+
+        # 5) Even when jobs exist, pressing 'D' opens the full-pane Drop Zone and Esc closes it
+        handle_key(mgr, "D", state)
+        self.assertTrue(state.drop_mode)
+        txt_drop = _render_text(build_rich_renderable(mgr, state, term_width=110, term_height=28), width=110, height=28)
+        self.assertIn("Drag-and-drop URL or torrent file", txt_drop)
+        handle_key(mgr, "\x1b", state)
+        self.assertFalse(state.drop_mode)
 
 
 if __name__ == "__main__":

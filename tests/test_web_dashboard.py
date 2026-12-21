@@ -294,9 +294,14 @@ class TestWebDashboardAndDaemon(unittest.TestCase):
         ):
             self.assertIn(token, DASHBOARD_HTML)
 
-        # Zero-friction input (global Ctrl+V paste + Drag & Drop overlay)
+        # Zero-friction input (global Ctrl+V paste + Full-Viewport Sea Glass Drag & Drop + New Download modal)
         for token in (
             "dropOverlay",
+            "drop-border-svg",
+            "Drag-and-drop URL or torrent file",
+            "addBrowseBtn",
+            "addDupBanner",
+            "/api/stage_torrent",
             "extractUrlsFromText",
             "addEventListener('paste'",
         ):
@@ -312,6 +317,30 @@ class TestWebDashboardAndDaemon(unittest.TestCase):
             "sbQueueFilterList",
         ):
             self.assertIn(token, DASHBOARD_HTML)
+
+    def test_stage_torrent_endpoint_validates_and_saves_file(self):
+        import base64
+        import urllib.error
+
+        # Valid bencoded torrent dictionary
+        sample = b"d8:announce20:http://tracker.local4:infod4:name10:sample.isoee"
+        st, res = self._call(
+            "/api/stage_torrent",
+            {"filename": "ubuntu-24.04.torrent", "data_b64": base64.b64encode(sample).decode("ascii")},
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(res["ok"])
+        self.assertTrue(os.path.isfile(res["path"]))
+        self.assertEqual(open(res["path"], "rb").read(), sample)
+        self.assertEqual(res["filename"], "ubuntu-24.04.torrent")
+
+        # Non-bencode payload rejected with 400
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._call(
+                "/api/stage_torrent",
+                {"filename": "evil.torrent", "data_b64": base64.b64encode(b"not-a-torrent").decode("ascii")},
+            )
+        self.assertEqual(ctx.exception.code, 400)
 
 
 if __name__ == "__main__":

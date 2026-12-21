@@ -49,6 +49,7 @@ HELP_SECTIONS: list[tuple[str, list[tuple[str, str]]]] = [
         ("o", "Cycle sort order"),
         ("i", "Cycle Inspector tab"),
         ("Enter", "Focus Inspector / details"),
+        ("D", "Drop Zone (drag & drop)"),
         ("T", "Collapse / expand filter bar"),
     ]),
     ("Global", [
@@ -653,6 +654,67 @@ def render_modal_rich(
             body.append(Text(f"Showing {d0 + 1}-{d1} of {len(modal.items)} folders (scroll wheel / PgUp / PgDn)", style="dim"))
         body.append(Text.assemble(
             pill("  Save This Folder (Enter)  ", ("modal_submit", True), style="bold #0d1117 on #3fb950"),
+            ("   ", ""),
+            pill("  Cancel (Esc)  ", ("modal_cancel", True), style="bold #e6edf3 on #30363d"),
+        ))
+
+    elif modal.kind == "form" and modal.action_id == "submit_drop_download":
+        badge = str(modal.payload.get("badge") or "URL")
+        src_disp = str(modal.payload.get("source_display") or "")
+        head = Text()
+        head.append(f" {badge} ", style=f"bold #0d1117 on {accent2}")
+        if src_disp:
+            head.append("  ")
+            max_src = max(24, width - len(badge) - 14)
+            head.append(src_disp if len(src_disp) <= max_src else src_disp[:max_src - 1] + "…", style="grey78")
+        body.append(head)
+        body.append(Text(""))
+
+        _render_form_fields_table(modal, accent2, max_height, body, reserve_rows=14)
+
+        dup = modal.payload.get("duplicate") or {}
+        if dup.get("exists"):
+            dkind = str(dup.get("kind") or "file_exists")
+            dfn = str(dup.get("filename") or "this file")
+            sug = str(dup.get("suggested_name") or "")
+            ex_sz = int(dup.get("existing_size") or 0)
+            sz_tag = f" ({modal.payload.get('dup_size_str')})" if ex_sz > 0 and modal.payload.get("dup_size_str") else ""
+            if dkind == "active":
+                dmsg = f"⚠ Already downloading: {dfn} ({dup.get('status', 'active')})"
+            elif dkind == "incomplete":
+                dmsg = f"⚠ Incomplete download exists: {dfn} ({dup.get('status', 'paused')})"
+            else:
+                dmsg = f"⚠ File already exists: {dfn}{sz_tag}"
+                if sug:
+                    dmsg += f"  →  copy: {sug}"
+            body.append(Text(dmsg, style="bold #fbbf24"))
+
+        size_line = str(modal.payload.get("size_line") or "")
+        if size_line:
+            body.append(Text(size_line, style="dim"))
+
+        dup_choice = ""
+        for fld in modal.fields:
+            if fld.key == "on_duplicate":
+                dup_choice = str(fld.value or "")
+        if dup.get("exists") and dup_choice == "overwrite":
+            btn_lbl = "  Overwrite (Enter)  "
+            btn_st = "bold #0d1117 on #fbbf24"
+        elif dup.get("exists") and dup_choice == "resume":
+            btn_lbl = "  Resume (Enter)  "
+            btn_st = "bold #0d1117 on #38e8df"
+        elif dup.get("exists") and dup_choice == "rename":
+            btn_lbl = "  Download Copy (Enter)  "
+            btn_st = "bold #0d1117 on #3fb950"
+        else:
+            btn_lbl = "  Download (Enter)  "
+            btn_st = "bold #0d1117 on #3fb950"
+
+        body.append(Text(""))
+        body.append(Text.assemble(
+            pill(btn_lbl, ("modal_submit", True), style=btn_st),
+            ("   ", ""),
+            pill("  Browse Folder  ", ("modal_browse_native", True), style="bold #e6edf3 on #222933"),
             ("   ", ""),
             pill("  Cancel (Esc)  ", ("modal_cancel", True), style="bold #e6edf3 on #30363d"),
         ))

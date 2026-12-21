@@ -49,18 +49,33 @@
   <symbol id="i-prio-up" viewBox="0 0 24 24"><path d="M11 20V7.825l-5.6 5.6L4 12l8-8 8 8-1.4 1.425-5.6-5.6V20h-2z"/></symbol>
   <symbol id="i-sort" viewBox="0 0 24 24"><path d="M3 18v-2h6v2H3zm0-5v-2h12v2H3zm0-5V6h18v2H3z"/></symbol>
   <symbol id="i-folder" viewBox="0 0 24 24"><path d="M4 20q-.825 0-1.413-.588T2 18V6q0-.825.588-1.413T4 4h6l2 2h8q.825 0 1.413.588T22 8v10q0 .825-.588 1.413T20 20H4zm0-2h16V8h-8.825l-2-2H4v12z"/></symbol>
+  <symbol id="i-drop-cursor" viewBox="0 0 24 24"><path d="M12 3a7 7 0 0 0-7 7c0 2.52 1.33 4.73 3.33 5.96l.97-1.7A5 5 0 1 1 17 10a4.96 4.96 0 0 1-.48 2.13l1.76.94A7 7 0 0 0 12 3zm-.5 7.5 2.7 9.8 1.9-3.6 3.7-1.7-8.3-4.5z"/></symbol>
   <symbol id="i-speed" viewBox="0 0 24 24"><path d="M12 4q3.35 0 6.013 1.988T21.75 11.2q.175.65-.163 1.225T20.6 13H19q-.5 0-.863-.313T17.7 11.9q-.525-2.25-2.162-3.575T12 7q-2.9 0-4.95 2.05T5 14q0 1.4.55 2.65t1.5 2.15H4.4q-.7-1.1-1.05-2.325T3 14q0-4.175 2.913-7.088T12 4zm0 13q-.825 0-1.413-.588T10 15q0-.65.363-1.15t.937-.7L16.5 9.5l-3.65 5.2q-.2.575-.7.938T12 17z"/></symbol>
 </svg>
 
 <div id="spotlight-veil" aria-hidden="true"></div>
 <div id="spotlight-bloom" aria-hidden="true"></div>
 
-<!-- Drag & Drop Overlay -->
+<!-- Drag & Drop Full-Viewport Sea Glass Overlay -->
 <div class="drop-overlay" id="dropOverlay" aria-hidden="true">
-  <div class="glass c-indigo drop-card">
-    <svg class="i" style="width:36px;height:36px;color:var(--cya-acc)"><use href="#i-active"/></svg>
-    <div style="font-size:18px;font-weight:700">Drop URLs or .txt batch file</div>
-    <div style="font-size:13px;opacity:.72">Links will open ready to download in OpenDL</div>
+  <div class="drop-stage">
+    <svg class="drop-border-svg" aria-hidden="true" preserveAspectRatio="none">
+      <defs>
+        <linearGradient id="dropStrokeGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stop-color="#38e8df"/>
+          <stop offset="50%" stop-color="#8a9bff"/>
+          <stop offset="100%" stop-color="#38e8df"/>
+        </linearGradient>
+      </defs>
+      <rect class="drop-border-rect" x="2" y="2" width="calc(100% - 4px)" height="calc(100% - 4px)" rx="18" ry="18"/>
+    </svg>
+    <div class="drop-center">
+      <div class="drop-prompt">
+        <svg class="i drop-ico"><use href="#i-drop-cursor"/></svg>
+        <span class="drop-title">Drag-and-drop URL or torrent file</span>
+      </div>
+      <div class="drop-sub">Supports direct links, magnet URIs, <code class="mono">.torrent</code>, and <code class="mono">.txt</code> batch lists</div>
+    </div>
   </div>
 </div>
 
@@ -249,10 +264,13 @@
             <tbody id="dlBody"></tbody>
           </table>
         </div>
-        <div class="empty-state" id="dlEmpty" style="display:none">
-          <div id="dlEmptyMsg" style="font-size:15px;font-weight:600">No downloads yet.</div>
-          <div style="font-size:12.5px;opacity:.68">Press <span class="kbd mono">Ctrl+V</span> anywhere to paste links, drag a <code class="mono">.txt</code> file here, or click Add.</div>
-          <button class="glass c-indigo tb-btn" id="emptyAddBtn" style="margin-top:6px"><svg class="i"><use href="#i-add"/></svg>Add Download</button>
+        <div class="empty-state empty-drop-zone" id="dlEmpty" style="display:none">
+          <div class="empty-drop-prompt">
+            <svg class="i empty-drop-ico"><use href="#i-drop-cursor"/></svg>
+            <span id="dlEmptyMsg">Drag-and-drop URL or torrent file</span>
+          </div>
+          <div style="font-size:12.5px;opacity:.68">Drop a link, <code class="mono">.torrent</code>, or <code class="mono">.txt</code> file anywhere, press <span class="kbd mono">Ctrl+V</span>, or click Add.</div>
+          <button class="glass c-indigo tb-btn" id="emptyAddBtn" style="margin-top:8px"><svg class="i"><use href="#i-add"/></svg>New Download</button>
         </div>
       </section>
 
@@ -548,41 +566,70 @@
 <!-- ═════════════ Right-Click / Row Action Context Menu ═════════════ -->
 <div class="glass c-surface ctx-menu" id="ctxMenu" role="menu" aria-hidden="true"></div>
 
-<!-- ═════════════ Modal: Add Download (Single + Batch + Advanced) ═════════════ -->
+<!-- ═════════════ Modal: New Download (Single + Batch + Live Probe + Duplicate Check) ═════════════ -->
 <div class="modal-wrap" id="addModal">
-  <div class="glass c-surface modal">
+  <div class="glass c-surface modal add-modal-box">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
-      <div>
-        <div style="font-size:11px;font-weight:700;letter-spacing:.1em;opacity:.56">NEW TRANSFER</div>
-        <h3 style="font-size:18px;font-weight:700;margin-top:2px">Add Download</h3>
+      <div style="display:flex;align-items:center;gap:10px">
+        <div class="add-logo-badge" aria-hidden="true"><svg class="i" style="width:17px;height:17px"><use href="#i-active"/></svg></div>
+        <div>
+          <div style="font-size:10.5px;font-weight:700;letter-spacing:.12em;color:var(--cya-acc)">NEW TRANSFER</div>
+          <h3 style="font-size:17px;font-weight:700;margin-top:1px">New Download</h3>
+        </div>
       </div>
       <button class="ico-btn" data-close="addModal" aria-label="Close"><svg class="i"><use href="#i-close"/></svg></button>
     </div>
 
     <div class="seg-tabs">
-      <button class="seg-tab active" data-addmode="single" type="button">Single URL / Magnet</button>
+      <button class="seg-tab active" data-addmode="single" type="button">Single URL / Torrent</button>
       <button class="seg-tab" data-addmode="batch" type="button">Batch List</button>
     </div>
 
     <div id="addSinglePane">
-      <div class="field" style="margin-bottom:12px">
-        <label for="urlInput">Download URL or Magnet Link</label>
-        <input id="urlInput" class="mono" type="text" placeholder="https://releases.example.org/model-q4.gguf">
+      <div class="field" style="margin-bottom:11px">
+        <label for="urlInput">Download URL, Magnet, or Torrent</label>
+        <input id="urlInput" class="mono" type="text" placeholder="https://releases.example.org/file.zip">
       </div>
     </div>
 
     <div id="addBatchPane" style="display:none">
-      <div class="field" style="margin-bottom:12px">
+      <div class="field" style="margin-bottom:11px">
         <label for="batchArea">Multiple Links (one per line)</label>
         <textarea id="batchArea" rows="5" class="mono" placeholder="https://cdn.example.org/part1.zip&#10;https://cdn.example.org/part2.zip"></textarea>
       </div>
     </div>
 
-    <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:10px">
-      <div class="field">
-        <label for="optDir">Save Directory</label>
-        <input id="optDir" class="mono" type="text" placeholder="Default download dir">
+    <div class="field" style="margin-bottom:11px">
+      <label for="optDir">Save to</label>
+      <div style="display:flex;gap:8px;align-items:center">
+        <input id="optDir" class="mono" type="text" placeholder="Default download dir" style="flex:1;min-width:0">
+        <button class="glass c-surface tb-btn" id="addBrowseBtn" type="button" title="Browse folder…" style="height:38px;padding:0 12px;flex:none"><svg class="i"><use href="#i-folder"/></svg></button>
       </div>
+    </div>
+
+    <div class="field single-only-field" style="margin-bottom:11px">
+      <label for="optFilename">File name</label>
+      <input id="optFilename" type="text" placeholder="Auto-detect from server">
+    </div>
+
+    <div id="addDupBanner" class="add-dup-banner" role="alert" style="display:none">
+      <div class="add-dup-top">
+        <svg class="i" style="width:15px;height:15px;color:#fbbf24;flex:none"><use href="#i-warn"/></svg>
+        <span id="addDupTitle">File already exists</span>
+      </div>
+      <div id="addDupSub" class="add-dup-sub"></div>
+      <div id="addDupActions" class="add-dup-actions"></div>
+    </div>
+
+    <div class="add-meta-row">
+      <label style="display:inline-flex;align-items:center;gap:8px;font-size:12.5px;opacity:.88;cursor:pointer;user-select:none">
+        <input type="checkbox" id="optPaused"> Start paused
+      </label>
+      <div id="addSizeInfo" class="mono add-size-info"></div>
+    </div>
+
+    <button class="adv-toggle" id="toggleAddAdvBtn" type="button">▸ Advanced Options (queue, priority, connections, backend, checksum…)</button>
+    <div class="adv-pane" id="addAdvPane">
       <div class="field">
         <label for="optQueue">Queue</label>
         <select id="optQueue"><option value="default">default</option></select>
@@ -606,10 +653,6 @@
           <option value="52428800">50 MB/s</option>
         </select>
       </div>
-    </div>
-
-    <button class="adv-toggle" id="toggleAddAdvBtn" type="button">▸ Advanced Options (connections, backend, duplicate policy, checksum…)</button>
-    <div class="adv-pane" id="addAdvPane">
       <div class="field">
         <label for="optSegs">Parallel Connections</label>
         <input id="optSegs" class="mono" type="number" min="1" max="32" value="4">
@@ -640,10 +683,6 @@
         <label for="optCategory">Category</label>
         <input id="optCategory" placeholder="Auto-categorize">
       </div>
-      <div class="field single-only-field" style="grid-column:1 / -1">
-        <label for="optFilename">Custom Filename</label>
-        <input id="optFilename" class="mono" type="text" placeholder="Auto-detect">
-      </div>
       <div class="field single-only-field">
         <label for="optChecksum">Checksum</label>
         <input id="optChecksum" class="mono" placeholder="Expected hash (optional)">
@@ -670,9 +709,9 @@
       </label>
     </div>
 
-    <div style="display:flex;justify-content:flex-end;gap:8px">
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
       <button class="glass c-surface tb-btn" data-close="addModal" type="button">Cancel</button>
-      <button class="glass c-indigo tb-btn" id="confirmAddBtn" type="button"><svg class="i"><use href="#i-add"/></svg>Start Download</button>
+      <button class="glass c-indigo tb-btn" id="confirmAddBtn" type="button"><svg class="i"><use href="#i-active"/></svg><span id="confirmAddLbl">Download</span></button>
     </div>
   </div>
 </div>

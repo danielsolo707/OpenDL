@@ -479,7 +479,7 @@ def _pick_folder_win32(initial_dir: str) -> str:
     def _run_sta() -> None:
         try:
             ux = ctypes.WinDLL("uxtheme", use_last_error=True)
-            set_pref = ux[135]  # SetPreferredAppMode(AllowDark=1)
+            set_pref = getattr(ux, "__getitem__")(135)  # SetPreferredAppMode(AllowDark=1)
             set_pref.argtypes = [ctypes.c_int]
             set_pref.restype = ctypes.c_int
             set_pref(1)
@@ -694,7 +694,10 @@ def _inspect_duplicate(
         job_file_exists = bool(job_dest and os.path.isfile(job_dest))
         same_target = (
             not disk_path
-            or (job_dest and os.path.normcase(os.path.abspath(job_dest)) == os.path.normcase(os.path.abspath(disk_path)))
+            or (
+                bool(job_dest)
+                and os.path.normcase(os.path.abspath(job_dest)) == os.path.normcase(os.path.abspath(disk_path))
+            )
         )
         if job_file_exists and same_target:
             job_fn = clean_fn or dir_job.filename or os.path.basename(job_dest) or "download"
@@ -1278,6 +1281,40 @@ def _make_handler(
                         "path": chosen,
                         "free_disk_bytes": _free_disk_bytes(chosen or mgr.download_dir),
                     })
+                    return
+                if path == "/api/stage_torrent":
+                    if allow_remote or not is_loopback_host(str(self.client_address[0])):
+                        raise _Forbidden("stage_torrent is only available on a local loopback daemon")
+                    import base64 as _b64
+                    from ..core.probe import sanitize_filename as _sanitize_fn
+
+                    raw_b64 = str(body.get("data_b64") or "").strip()
+                    if not raw_b64:
+                        raise _BadRequest("data_b64 is required")
+                    try:
+                        blob = _b64.b64decode(raw_b64, validate=True)
+                    except Exception as exc:
+                        raise _BadRequest("invalid base64 torrent payload") from exc
+                    if not blob or len(blob) > 512 * 1024:
+                        raise _BadRequest("torrent file must be between 1 byte and 512 KiB")
+                    if not blob.startswith(b"d") or b"info" not in blob:
+                        raise _BadRequest("invalid .torrent file (expected bencoded dictionary)")
+                    raw_name = str(body.get("filename") or "dropped.torrent").strip()
+                    clean_name = _sanitize_fn(raw_name) or "dropped.torrent"
+                    if not clean_name.lower().endswith(".torrent"):
+                        clean_name += ".torrent"
+                    tdir = os.path.join(os.path.dirname(os.path.abspath(mgr.db_path)), "torrents")
+                    os.makedirs(tdir, exist_ok=True)
+                    stem, ext = os.path.splitext(clean_name)
+                    tpath = os.path.join(tdir, f"{stem}_{secrets.token_hex(4)}{ext}")
+                    with open(tpath, "wb") as tfp:
+                        tfp.write(blob)
+                    if os.name != "nt":
+                        try:
+                            os.chmod(tpath, 0o600)
+                        except OSError:
+                            pass
+                    self._send({"ok": True, "path": tpath, "filename": clean_name})
                     return
                 if path == "/api/add":
                     raw_urls = body.get("urls")
