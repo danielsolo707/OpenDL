@@ -295,7 +295,13 @@ def run_setup(
         # 2. Optional extras (default: yes; Web Dashboard is already in the base install)
         env = detect_install_env()
         missing = missing_optional_extras()
-        extras_result: dict[str, Any] = {"ok": True, "skipped": True, "missing_before": missing}
+        extras_result: dict[str, Any] = {
+            "ok": True,
+            "skipped": True,
+            "reason": "Skipped.",
+            "next_step": env["install_cmd"],
+            "missing_before": missing,
+        }
         if missing and not skip_extras_install:
             summary_missing = ", ".join(missing)
             if interactive:
@@ -306,7 +312,16 @@ def run_setup(
                 interactive=interactive,
                 input_fn=input_fn,
             )
-            if want_extras:
+            if not want_extras:
+                extras_result = {
+                    "ok": True,
+                    "skipped": True,
+                    "declined": True,
+                    "reason": "You chose not to install them.",
+                    "next_step": env["install_cmd"],
+                    "missing_before": missing,
+                }
+            elif want_extras:
                 if interactive:
                     installer = install_fn or (lambda: install_extras(env=env))
                     extras_result = installer()

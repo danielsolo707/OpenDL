@@ -277,6 +277,30 @@ class TestBatch2SetupAndAutostart(unittest.TestCase):
             self.assertEqual(res["update_policy"], "notify")
             self.assertFalse(res["autostart_enabled"])
 
+    def test_setup_declining_extras_reports_skipped_not_installed(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            db = os.path.join(td, "opendl.db")
+            dl = os.path.join(td, "DL")
+            answers = iter(["", "n", "", ""])
+            with mock.patch.dict(os.environ, {"OPENDL_STATE_DIR": td, "OPENDL_DOWNLOAD_DIR": dl}, clear=False):
+                with mock.patch.object(setup_mod, "missing_optional_extras", return_value=["mcp"]):
+                    res = setup_mod.run_setup(
+                        db_path=db,
+                        state_dir=td,
+                        assume_yes=False,
+                        tty_override=True,
+                        input_fn=lambda _p: next(answers),
+                        printer=lambda _m: None,
+                        skip_browser_register=True,
+                        install_fn=lambda: self.fail("installer must not run when extras are declined"),
+                        autostart_disable_fn=lambda **kw: {"ok": True, "removed": []},
+                    )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["extras"]["skipped"])
+            self.assertTrue(res["extras"]["declined"])
+            self.assertIn("chose not to install", res["extras"]["reason"])
+            self.assertTrue(res["extras"]["next_step"])
+
     def test_install_extras_guards_frozen_pipx_and_pep668(self):
         frozen = {"method": "frozen", "can_pip_install": False, "pep668": False, "install_cmd": 'pipx install "opendl-cli[all]"'}
         res_f = setup_mod.install_extras(env=frozen)

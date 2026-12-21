@@ -690,9 +690,10 @@ def main(argv: Optional[list] = None) -> int:
             ext_info = res.get("extras") or {}
             if ext_info.get("already_installed"):
                 print("Optional extras: all installed (Rich TUI, MCP server, yt-dlp).")
-            elif ext_info.get("skipped") and ext_info.get("next_step"):
+            elif ext_info.get("skipped"):
                 print(f"Optional extras not installed yet: {ext_info.get('reason', '')}")
-                print(f"  Install all features with: {ext_info['next_step']}")
+                if ext_info.get("next_step"):
+                    print(f"  Install all features with: {ext_info['next_step']}")
             elif ext_info.get("error"):
                 print(ext_info["error"], file=sys.stderr)
             elif ext_info.get("ok"):
