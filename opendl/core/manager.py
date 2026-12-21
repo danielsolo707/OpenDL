@@ -162,7 +162,7 @@ def default_db_path(filename: str = "opendl.db") -> str:
 
 def _windows_known_downloads_dir() -> Optional[str]:
     """Resolve the user's real Windows Downloads Known Folder via SHGetKnownFolderPath."""
-    if os.name != "nt":
+    if sys.platform != "win32":
         return None
     try:
         import ctypes
