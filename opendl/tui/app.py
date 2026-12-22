@@ -92,7 +92,7 @@ class _TuiState:
         self.toast: str = ""
         self.toast_until: float = 0.0
         self.hitboxes: list = []  # (row_1based, x0_1based, x1_1based, hit_tuple)
-        self.inspector_tab: str = "overview"  # overview | segments | events
+        self.inspector_tab: str = "overview"  # overview | progress | conns | events
         self.visual_anchor: Optional[int] = None
         self.speed_samples: list = []
         self.last_speed_sample: float = 0.0
@@ -162,7 +162,7 @@ def _mgr_config(mgr) -> dict:
         "backend": getattr(mgr, "backend", "auto"),
         "speed_limit": getattr(mgr, "speed_limit", 0),
         "auto_categorize": getattr(mgr, "auto_categorize", False),
-        "tui_theme": getattr(mgr, "tui_theme", os.environ.get("OPENDL_THEME", "magenta")),
+        "tui_theme": getattr(mgr, "tui_theme", os.environ.get("OPENDL_THEME", "abyssal")),
         "domain_limits": {},
         "domain_auth": {},
     }
@@ -194,8 +194,11 @@ def _apply_tui_prefs(state: _TuiState, prefs: dict) -> None:
         state.status_filter = prefs["status_filter"]
     if prefs.get("sort_by") in _SORTS:
         state.sort_by = prefs["sort_by"]
-    if prefs.get("inspector_tab") in ("overview", "segments", "events"):
-        state.inspector_tab = prefs["inspector_tab"]
+    raw_itab = prefs.get("inspector_tab")
+    if raw_itab == "segments":
+        raw_itab = "progress"
+    if raw_itab in ("overview", "progress", "conns", "events"):
+        state.inspector_tab = raw_itab
     if isinstance(prefs.get("inspector_open"), bool):
         state.inspector_open = prefs["inspector_open"]
     if prefs.get("density") in ("comfortable", "compact"):
@@ -270,7 +273,7 @@ def _settings_rows(mgr, state: _TuiState, cfg: dict) -> list[dict]:
         {"key": "duplicate_policy", "label": "Duplicate URL Policy", "val": str(cfg.get("duplicate_policy", "smart")), "kind": "cycle"},
         {"key": "download_dir", "label": "Download Directory", "val": str(cfg.get("download_dir", ".")), "kind": "form"},
         {"key": "auto_categorize", "label": "Auto Categorize", "val": "ON" if cfg.get("auto_categorize", False) else "OFF", "kind": "toggle"},
-        {"key": "tui_theme", "label": "TUI Theme", "val": str(state.theme_override or cfg.get("tui_theme", "magenta")), "kind": "cycle"},
+        {"key": "tui_theme", "label": "TUI Theme", "val": str(state.theme_override or cfg.get("tui_theme", "abyssal")), "kind": "cycle"},
         {"key": "table_options", "label": "Table Columns & Density", "val": f"{state.density} · " + ",".join(sorted(state.columns)), "kind": "action"},
         {"key": "interval", "label": "Refresh Interval", "val": f"{state.interval:.2f}s", "kind": "cycle"},
         {"key": "domain_limit", "label": "Per-Domain Speed Limit", "val": ", ".join(f"{k}={_human(v)}/s" for k, v in dom_lim.items()) or "(none)", "kind": "form"},
@@ -1616,7 +1619,7 @@ def _handle_settings_key(mgr, state: _TuiState, key: str) -> bool:
                 mgr.update_config(auto_categorize=nxt)
             state.notify(f"auto_categorize = {'ON' if nxt else 'OFF'}")
         elif sk == "tui_theme":
-            cur = str(state.theme_override or cfg.get("tui_theme", "magenta"))
+            cur = str(state.theme_override or cfg.get("tui_theme", "abyssal"))
             idx = _THEME_LIST.index(cur) if cur in _THEME_LIST else 0
             nxt = _THEME_LIST[(idx + delta) % len(_THEME_LIST)]
             state.theme_override = nxt
@@ -2089,8 +2092,9 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
                 state.notify("terminal too narrow for the inspector panel")
             return True
         if state.focus == "inspector":
-            tabs = ("overview", "segments", "events")
-            cur = tabs.index(state.inspector_tab) if state.inspector_tab in tabs else 0
+            tabs = ("overview", "progress", "conns", "events")
+            cur_tab = "progress" if state.inspector_tab == "segments" else state.inspector_tab
+            cur = tabs.index(cur_tab) if cur_tab in tabs else 0
             if key == "\x1b":
                 state.focus = "list"
                 return True
@@ -2140,6 +2144,16 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
             return True
         if key == "D":
             _execute_command(mgr, state, "open_drop_mode", {})
+            return True
+        if key in ("g", "G"):
+            cfg_t = _mgr_config(mgr)
+            cur_t = str(state.theme_override or cfg_t.get("tui_theme", "abyssal")).lower()
+            idx_t = _THEME_LIST.index(cur_t) if cur_t in _THEME_LIST else 0
+            nxt_t = _THEME_LIST[(idx_t + 1) % len(_THEME_LIST)]
+            state.theme_override = nxt_t
+            if hasattr(mgr, "update_config"):
+                mgr.update_config(tui_theme=nxt_t)
+            state.notify(f"Sea Glass theme: {nxt_t}")
             return True
         if key in ("\t", "]"):
             idx = _VIEWS.index(state.view)
@@ -2347,8 +2361,9 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
             if key == "i":
                 if not state.inspector_open and state.wide_term:
                     state.inspector_open = True
-                tabs = ("overview", "segments", "events")
-                cur = tabs.index(state.inspector_tab) if state.inspector_tab in tabs else 0
+                tabs = ("overview", "progress", "conns", "events")
+                cur_tab = "progress" if state.inspector_tab == "segments" else state.inspector_tab
+                cur = tabs.index(cur_tab) if cur_tab in tabs else 0
                 state.inspector_tab = tabs[(cur + 1) % len(tabs)]
                 state.notify(f"inspector tab: {state.inspector_tab}")
                 return True

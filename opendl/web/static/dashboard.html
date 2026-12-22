@@ -374,6 +374,7 @@
                   <select id="globalCapSel">
                     <option value="0">Unlimited</option>
                     <option value="1048576">1 MB/s</option>
+                    <option value="2097152">2 MB/s</option>
                     <option value="5242880">5 MB/s</option>
                     <option value="12582912">12 MB/s (Eco)</option>
                     <option value="26214400">25 MB/s</option>
@@ -414,6 +415,13 @@
                 <div style="display:flex;gap:8px">
                   <input id="proxyUrlInput" class="mono" type="text" placeholder="socks5://127.0.0.1:20315 or http://..." style="flex:1;min-width:0">
                   <button class="glass c-cyan tb-btn" id="saveProxyBtn" type="button" style="height:36px">Apply</button>
+                </div>
+              </div>
+              <div class="set-row">
+                <div><div class="set-row-lbl">Orphaned Temp Files</div><div class="set-row-sub" id="orphansSub">Scan for leftover .part / .opendl / .hls-parts files</div></div>
+                <div style="display:flex;gap:6px;flex:none">
+                  <button class="glass c-surface tb-btn" id="scanOrphansBtn" type="button" style="height:32px;font-size:12px">Scan</button>
+                  <button class="glass c-coral tb-btn" id="cleanOrphansBtn" type="button" style="height:32px;font-size:12px;display:none">Clean</button>
                 </div>
               </div>
             </div>
@@ -500,6 +508,127 @@
       </section>
     </main>
 
+    <!-- ═════════════ FDM-Style Sea Glass Bottom Inspector Dock ═════════════ -->
+    <section class="glass c-surface bottom-dock" id="bottomDock" aria-label="Transfer inspector" aria-hidden="true">
+      <div class="dock-resizer" id="dockResizer" title="Drag to resize · Double-click to reset height"></div>
+      <div class="dock-head">
+        <div class="dock-head-left">
+          <div class="dock-tabs" id="drTabs" role="tablist">
+            <button class="dock-tab" data-drtab="overview" type="button" role="tab">Overview</button>
+            <button class="dock-tab active" data-drtab="progress" type="button" role="tab">Progress</button>
+            <button class="dock-tab" data-drtab="connections" type="button" role="tab">Connections <span class="dock-tab-badge mono" id="dockConnsBadge" style="display:none">0</span></button>
+            <button class="dock-tab" data-drtab="events" type="button" role="tab">Events <span class="dock-tab-badge mono" id="dockEvBadge" style="display:none">0</span></button>
+          </div>
+        </div>
+        <div class="dock-head-mid">
+          <span class="dock-title" id="drTitle">—</span>
+          <span class="dock-live-meta mono" id="dockLiveMeta"></span>
+          <span class="mono" id="drSubId" style="display:none"></span>
+        </div>
+        <div class="dock-head-right">
+          <button class="ico-btn" id="drClose" type="button" title="Close inspector (Esc)" aria-label="Close inspector"><svg class="i"><use href="#i-close"/></svg></button>
+        </div>
+      </div>
+
+      <div class="dock-body">
+        <!-- Tab: Progress (Clean FDM-Style Sea Glass Block Map) -->
+        <div class="dock-pane active" id="dockProgPane">
+          <div class="bm-stage" id="dockBlockStage">
+            <canvas id="dockBlockCanvas"></canvas>
+            <div class="bm-tooltip" id="dockBlockTooltip"></div>
+          </div>
+          <div class="bm-foot">
+            <div class="bm-legend">
+              <span class="bm-leg-item"><i class="bm-dot done"></i>Done</span>
+              <span class="bm-leg-item"><i class="bm-dot act"></i>Active</span>
+              <span class="bm-leg-item"><i class="bm-dot part"></i>Partial</span>
+              <span class="bm-leg-item"><i class="bm-dot pend"></i>Pending</span>
+            </div>
+            <span class="bm-note mono" id="dockBlockNote"></span>
+          </div>
+        </div>
+
+        <!-- Tab: Connections (Clean Per-Connection Table) -->
+        <div class="dock-pane" id="dockConnsPane">
+          <div class="conns-banner" id="dockConnsBanner"></div>
+          <div class="conns-scroll">
+            <table class="conns-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>STATUS</th>
+                  <th>RANGE</th>
+                  <th>PROGRESS</th>
+                  <th>SPEED</th>
+                  <th>HOST</th>
+                </tr>
+              </thead>
+              <tbody id="dockConnsBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Tab: Overview (Clean 2-Column Sea Glass Layout) -->
+        <div class="dock-pane" id="drOverviewPane">
+          <div class="dock-ov-grid">
+            <div class="dock-ov-col">
+              <div class="err-diag-box" id="drAlert" style="display:none"></div>
+              <div class="kv-list" id="drMeta"></div>
+              <div id="drChecksumBox" class="dr-panel" style="display:none;font-size:12px"></div>
+            </div>
+            <div class="dock-ov-col">
+              <div class="dock-actions">
+                <button class="glass c-indigo tb-btn" id="drToggleBtn" type="button">Pause</button>
+                <button class="glass c-amber tb-btn" id="drPrioNowBtn" type="button" style="display:none"><svg class="i"><use href="#i-prio-up"/></svg>Download First</button>
+                <button class="glass c-cyan tb-btn" id="drUpdateLinkBtn" type="button" style="display:none"><svg class="i"><use href="#i-retry"/></svg>Update Link</button>
+                <button class="glass c-cyan tb-btn" id="drRetryBtn" type="button" style="display:none"><svg class="i"><use href="#i-retry"/></svg>Retry</button>
+                <button class="glass c-emerald tb-btn" id="drVerifyBtn" type="button" style="display:none"><svg class="i"><use href="#i-shield"/></svg>Verify Hash</button>
+                <button class="glass c-surface tb-btn" id="drOpenFolderBtn" type="button"><svg class="i"><use href="#i-folder"/></svg>Open Folder</button>
+                <button class="glass c-surface tb-btn" id="drCopyBtn" type="button"><svg class="i"><use href="#i-copy"/></svg>Copy URL</button>
+                <button class="glass c-coral tb-btn" id="drCancelBtn" type="button" style="display:none"><svg class="i"><use href="#i-stop"/></svg>Cancel</button>
+                <button class="glass c-coral tb-btn" id="drDelBtn" type="button"><svg class="i"><use href="#i-trash"/></svg>Remove</button>
+              </div>
+              <div class="dr-panel" id="drControlsBox">
+                <div class="dr-ctrl-row">
+                  <span class="dr-ctrl-lbl">Priority</span>
+                  <div class="seg-filter" id="drPrioGroup">
+                    <button class="seg-fbtn" data-drprio="-1" type="button">Low</button>
+                    <button class="seg-fbtn active" data-drprio="0" type="button">Normal</button>
+                    <button class="seg-fbtn" data-drprio="1" type="button">High</button>
+                  </div>
+                </div>
+                <div class="dr-ctrl-row">
+                  <span class="dr-ctrl-lbl">Queue</span>
+                  <div class="field" style="width:165px">
+                    <select id="drEditQueue" aria-label="Transfer queue"></select>
+                  </div>
+                </div>
+                <div class="dr-ctrl-row" style="flex-wrap:wrap;gap:6px">
+                  <span class="dr-ctrl-lbl">Limit</span>
+                  <div style="display:flex;gap:4px;align-items:center;flex:1;justify-content:flex-end;min-width:210px">
+                    <button class="preset-chip" data-drcap="0" type="button">∞</button>
+                    <button class="preset-chip" data-drcap="1024" type="button">1M</button>
+                    <button class="preset-chip" data-drcap="5120" type="button">5M</button>
+                    <button class="preset-chip" data-drcap="10240" type="button">10M</button>
+                    <div class="unit-input" style="max-width:110px">
+                      <input id="drLimitKB" class="mono" type="number" min="0" placeholder="0" aria-label="Speed limit in KB/s">
+                      <span class="mono">KB/s</span>
+                    </div>
+                    <button class="glass c-cyan tb-btn" id="drApplyLimitBtn" style="height:30px;padding:0 10px;font-size:11.5px" type="button">Set</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab: Job Events -->
+        <div class="dock-pane" id="drEventsPane">
+          <div class="event-list" id="drEventList"></div>
+        </div>
+      </div>
+    </section>
+
     <!-- ═════════════ Persistent FDM-Style Bottom Status Bar ═════════════ -->
     <footer class="glass c-surface status-bar boot-inflate" id="statusBar">
       <div class="sb-bar-left">
@@ -529,19 +658,6 @@
         <button class="bar-pill" id="seqModeBtn" type="button" title="Toggle Sequential 1-by-1 mode (Q)">
           <span class="mono" id="seqModeLbl">conc 4</span>
         </button>
-
-        <!-- Explicit 1-click Speed Cap selector -->
-        <div class="bar-cap-wrap" title="Global bandwidth limit">
-          <svg class="i" style="width:14px;height:14px;opacity:.65"><use href="#i-speed"/></svg>
-          <select id="barCapSel" class="bar-select mono" aria-label="Quick global speed cap">
-            <option value="0">Unlimited</option>
-            <option value="1048576">1 MB/s</option>
-            <option value="5242880">5 MB/s</option>
-            <option value="12582912">12 MB/s</option>
-            <option value="26214400">25 MB/s</option>
-            <option value="52428800">50 MB/s</option>
-          </select>
-        </div>
       </div>
     </footer>
   </div>
@@ -838,93 +954,33 @@
   </div>
 </div>
 
-<!-- ═════════════ Slide-Over Smart Transfer Inspector (Auto-Save + Tabs) ═════════════ -->
+<!-- ═════════════ Modal: Update Expired Download Link (Resume without wiping .part) ═════════════ -->
+<div class="modal-wrap" id="refreshUrlModal">
+  <div class="glass c-surface modal" style="width:min(520px,100%)">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+      <div>
+        <div style="font-size:10.5px;font-weight:700;letter-spacing:.11em;color:var(--cya-acc)">RESUME WITH FRESH LINK</div>
+        <h3 style="font-size:17px;font-weight:700;margin-top:2px">Update Download URL</h3>
+      </div>
+      <button class="ico-btn" data-close="refreshUrlModal" aria-label="Close"><svg class="i"><use href="#i-close"/></svg></button>
+    </div>
+    <p style="font-size:12.5px;opacity:.78;line-height:1.5;margin-bottom:12px">
+      Paste a fresh download URL for <strong id="refreshUrlName">—</strong>. OpenDL will preserve your existing <code class="mono">.part</code> progress and resume automatically if the file size matches.
+    </p>
+    <form id="refreshUrlForm" style="display:flex;flex-direction:column;gap:12px">
+      <div class="field">
+        <label for="refreshUrlInput">New Download URL</label>
+        <input id="refreshUrlInput" class="mono" type="url" required placeholder="https://...">
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button class="glass c-surface tb-btn" data-close="refreshUrlModal" type="button">Cancel</button>
+        <button class="glass c-cyan tb-btn" type="submit">Update &amp; Resume</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <div class="drawer-backdrop" id="drawerBg"></div>
-<aside class="glass c-surface drawer" id="drawer" aria-hidden="true">
-  <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px">
-    <div style="min-width:0">
-      <div style="font-size:11px;font-weight:700;letter-spacing:.1em;opacity:.56" id="drSubId">INSPECTOR</div>
-      <div id="drTitle" style="font-size:16px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px">—</div>
-    </div>
-    <button class="ico-btn" id="drClose" aria-label="Close inspector"><svg class="i"><use href="#i-close"/></svg></button>
-  </div>
-
-  <!-- Inspector Tabs: Overview | Events -->
-  <div class="seg-tabs" id="drTabs" style="margin-bottom:14px">
-    <button class="seg-tab active" data-drtab="overview" type="button">Overview</button>
-    <button class="seg-tab" data-drtab="events" type="button">Job Events</button>
-  </div>
-
-  <div id="drOverviewPane">
-    <div class="dr-alert" id="drAlert" style="display:none"></div>
-    <div id="drSegWrap">
-      <div style="font-size:11px;font-weight:700;opacity:.6;display:flex;justify-content:space-between;letter-spacing:.06em">
-        <span>SEGMENTS</span>
-        <span class="mono" id="drSegLbl">-</span>
-      </div>
-      <div class="chunk-grid" id="drChunks"></div>
-    </div>
-
-    <div class="kv-list" id="drMeta"></div>
-
-    <div id="drChecksumBox" class="dr-panel" style="display:none;font-size:12px"></div>
-
-    <!-- Instant Auto-Save Controls -->
-    <div class="dr-panel" id="drControlsBox">
-      <div style="font-size:11px;font-weight:700;letter-spacing:.08em;opacity:.58;margin-bottom:10px">QUICK CONTROLS (INSTANT SAVE)</div>
-
-      <div class="dr-ctrl-row">
-        <span class="dr-ctrl-lbl">Priority</span>
-        <div class="seg-filter" id="drPrioGroup">
-          <button class="seg-fbtn" data-drprio="-1" type="button">Low</button>
-          <button class="seg-fbtn active" data-drprio="0" type="button">Normal</button>
-          <button class="seg-fbtn" data-drprio="1" type="button">High</button>
-        </div>
-      </div>
-
-      <div class="dr-ctrl-row">
-        <span class="dr-ctrl-lbl">Queue</span>
-        <div class="field" style="width:165px">
-          <select id="drEditQueue" aria-label="Transfer queue"></select>
-        </div>
-      </div>
-
-      <div class="dr-ctrl-row" style="flex-direction:column;align-items:stretch;gap:7px">
-        <div style="display:flex;justify-content:space-between;align-items:center">
-          <span class="dr-ctrl-lbl">Speed Limit</span>
-          <div style="display:flex;gap:4px">
-            <button class="preset-chip" data-drcap="0" type="button">∞</button>
-            <button class="preset-chip" data-drcap="1024" type="button">1M</button>
-            <button class="preset-chip" data-drcap="5120" type="button">5M</button>
-            <button class="preset-chip" data-drcap="10240" type="button">10M</button>
-          </div>
-        </div>
-        <div style="display:flex;gap:6px;align-items:center">
-          <div class="unit-input">
-            <input id="drLimitKB" class="mono" type="number" min="0" placeholder="0 = unlimited" aria-label="Speed limit in KB/s">
-            <span class="mono">KB/s</span>
-          </div>
-          <button class="glass c-cyan tb-btn" id="drApplyLimitBtn" style="height:34px;padding:0 12px;font-size:12px" type="button">Set</button>
-        </div>
-      </div>
-    </div>
-
-    <div style="display:flex;gap:8px;margin-top:14px;flex-wrap:wrap">
-      <button class="glass c-indigo tb-btn" id="drToggleBtn" type="button">Pause</button>
-      <button class="glass c-amber tb-btn" id="drPrioNowBtn" type="button" style="display:none"><svg class="i"><use href="#i-prio-up"/></svg>Download First</button>
-      <button class="glass c-cyan tb-btn" id="drRetryBtn" type="button" style="display:none"><svg class="i"><use href="#i-retry"/></svg>Retry</button>
-      <button class="glass c-emerald tb-btn" id="drVerifyBtn" type="button" style="display:none"><svg class="i"><use href="#i-shield"/></svg>Verify Hash</button>
-      <button class="glass c-surface tb-btn" id="drOpenFolderBtn" type="button"><svg class="i"><use href="#i-folder"/></svg>Open Folder</button>
-      <button class="glass c-surface tb-btn" id="drCopyBtn" type="button"><svg class="i"><use href="#i-copy"/></svg>Copy URL</button>
-      <button class="glass c-coral tb-btn" id="drCancelBtn" type="button" style="display:none"><svg class="i"><use href="#i-stop"/></svg>Cancel</button>
-      <button class="glass c-coral tb-btn" id="drDelBtn" type="button"><svg class="i"><use href="#i-trash"/></svg>Remove</button>
-    </div>
-  </div>
-
-  <div id="drEventsPane" style="display:none">
-    <div class="event-list" id="drEventList"></div>
-  </div>
-</aside>
 
 <div class="glass c-surface toast" id="toast" role="status"><span id="tMsg"></span><button id="tAct" type="button"></button></div>
 

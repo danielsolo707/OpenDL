@@ -69,6 +69,8 @@ class _JobView:
         self.duration = d.get("duration")
         self.avg_speed = d.get("avg_speed")
         self.retry_count = int(d.get("retry_count", self.meta.get("retry_count", 0) if isinstance(self.meta, dict) else 0) or 0)
+        self.transfer = d.get("transfer")
+        self.error_info = d.get("error_info")
         self._duplicate = bool(d.get("duplicate", False))
         self._duplicate_action = str(d.get("duplicate_action", "queued"))
 
@@ -83,6 +85,7 @@ class RemoteMgr:
         self.token = token
         self.max_concurrent = max_concurrent
         self.store = _RemoteStore(self)
+        self._tele_cache: dict[str, tuple[float, Optional[dict]]] = {}
 
     # ---- transport ----
     def _req(self, path: str, data: Optional[dict] = None, method: Optional[str] = None):
@@ -142,11 +145,25 @@ class RemoteMgr:
         try:
             r = self._get("/api/jobs/" + urllib.parse.quote(str(job_id), safe=""))
             data = r.get("data")
-            return _JobView(data) if isinstance(data, dict) else None
+            if isinstance(data, dict):
+                if isinstance(data.get("transfer"), dict):
+                    self._tele_cache[str(job_id)] = (time.monotonic(), data["transfer"])
+                return _JobView(data)
+            return None
         except RuntimeError as exc:
             if "HTTP 404" in str(exc):
                 return None
             raise
+
+    def get_transfer_telemetry(self, job_id: str) -> Optional[dict]:
+        now = time.monotonic()
+        cached = self._tele_cache.get(str(job_id))
+        if cached is not None and (now - cached[0]) < 0.4:
+            return cached[1]
+        j = self.get(job_id)
+        if j is not None and isinstance(j.transfer, dict):
+            return j.transfer
+        return None
 
     def list_queues(self) -> List[Any]:
         return self.store.list_queues()

@@ -17,6 +17,7 @@ from ..core.errors import DownloadError
 from ..core.fsutil import remove_file_quiet, write_secret_temp_file
 from ..core.net import is_loopback_url, resolve_proxy_for, urlopen_safe
 from ..core.probe import _origin_of, _strip_sensitive_headers, probe
+from ..core.transfer import make_transfer_snapshot
 
 _ARIA2_HASH = {"sha256": "sha-256", "sha1": "sha-1", "sha512": "sha-512", "md5": "md5"}
 
@@ -53,7 +54,8 @@ class Aria2Engine:
                  progress=None, stop_event=None, pause_event=None, checksum_type="sha256",
                  checksum=None, timeout=30, redirect_guard=None, domain_limiter=None,
                  auth=None, limiter=None, aria2_args=None,
-                 proxy_mode="system", proxy_url=None) -> str:
+                 proxy_mode="system", proxy_url=None,
+                 on_telemetry=None, on_speed_hook=None) -> str:
         if not shutil.which(self.binary):
             raise DownloadError("aria2c not found; install aria2 or use backend=http")
         dest = os.path.abspath(dest)
@@ -93,6 +95,7 @@ class Aria2Engine:
             "--file-allocation=none", "--continue=true",
             "--no-proxy=127.0.0.1,localhost,::1",
         ]
+        socks_proxy_warn = None
         if is_loopback_url(url):
             args.append("--all-proxy=")
         else:
@@ -103,6 +106,8 @@ class Aria2Engine:
                 if "\r" in px or "\n" in px:
                     raise DownloadError("invalid proxy URL containing newline")
                 conf_lines.append(f"all-proxy={px}")
+            elif px and urlparse(px).scheme.lower().startswith("socks"):
+                socks_proxy_warn = "aria2c does not support SOCKS proxies — running direct (use native http backend for SOCKS5)"
             elif (proxy_mode or "system").lower() == "direct":
                 args.append("--all-proxy=")
 
@@ -153,6 +158,17 @@ class Aria2Engine:
             else:
                 gid = self._rpc(port, secret, "aria2.addUri", [[url], opts])
 
+            if on_speed_hook is not None and gid:
+                def _apply_live_rate(new_rate: int, _port=port, _sec=secret, _gid=gid) -> None:
+                    try:
+                        self._rpc(_port, _sec, "aria2.changeOption", [_gid, {"max-download-limit": str(max(0, int(new_rate)))}])
+                    except Exception:
+                        pass
+                try:
+                    on_speed_hook(_apply_live_rate)
+                except Exception:
+                    pass
+
             last_st = {}
             while True:
                 if stop_event is not None and stop_event.is_set():
@@ -180,6 +196,45 @@ class Aria2Engine:
                 done = int(st.get("completedLength", "0") or 0)
                 if progress:
                     progress(done, total)
+                if on_telemetry is not None:
+                    try:
+                        act_conns = int(st.get("connections", "0") or 0)
+                        dl_spd = float(st.get("downloadSpeed", "0") or 0.0)
+                        bf = st.get("bitfield") or None
+                        n_pieces = int(st.get("numPieces", "0") or 0)
+                        seeders = int(st.get("numSeeders", "0") or 0)
+                        note_parts = []
+                        if is_torrent and seeders:
+                            note_parts.append(f"{seeders} seeders")
+                        if socks_proxy_warn:
+                            note_parts.append(socks_proxy_warn)
+                        on_telemetry(make_transfer_snapshot(
+                            mode="torrent" if is_torrent else ("multi" if connections > 1 else "single"),
+                            total=total,
+                            downloaded=done,
+                            allocated_bytes=done,
+                            max_connections=max(connections, act_conns, 1),
+                            active_connections=act_conns,
+                            supports_ranges=True,
+                            spans=[[0, done, max(0, total - 1), "downloading"]] if (not bf and total > 0) else [],
+                            connections=[{
+                                "id": 1,
+                                "state": "downloading" if st.get("status") == "active" else str(st.get("status") or "idle"),
+                                "start": 0,
+                                "end": max(0, total - 1) if total > 0 else -1,
+                                "downloaded": done,
+                                "total": total,
+                                "speed": round(dl_spd, 1),
+                                "host": "BitTorrent Swarm" if is_torrent else (urlparse(url).hostname or "aria2"),
+                                "retries": 0,
+                                "note": f"{act_conns} peer/server conns" + (f" · {seeders} seeders" if seeders else ""),
+                            }],
+                            bitfield=bf,
+                            bitfield_pieces=n_pieces,
+                            state_note=" · ".join(note_parts) if note_parts else None,
+                        ))
+                    except Exception:
+                        pass
                 status = st.get("status")
                 if status == "complete":
                     break
@@ -214,6 +269,11 @@ class Aria2Engine:
                 return cand
             return dest
         finally:
+            if on_speed_hook is not None:
+                try:
+                    on_speed_hook(None)
+                except Exception:
+                    pass
             remove_file_quiet(conf_path)
             try:
                 if gid:

@@ -14,6 +14,36 @@ from ..core.errors import DownloadError
 from ..core.fsutil import remove_file_quiet, write_secret_temp_file
 from ..core.net import is_loopback_url, resolve_proxy_for
 from ..core.probe import _origin_of, _strip_sensitive_headers, probe
+from ..core.transfer import make_transfer_snapshot
+
+
+def _kill_proc_tree(proc: subprocess.Popen) -> None:
+    """Terminate yt-dlp AND any child ffmpeg/aria2 subprocesses cleanly on Windows & POSIX."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+                check=False,
+            )
+            proc.wait(timeout=3)
+            return
+        except Exception:
+            pass
+    try:
+        proc.terminate()
+        proc.wait(timeout=3)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=3)
+        except Exception:
+            pass
 
 _SIZE_UNITS = {
     "B": 1, "KIB": 1024, "MIB": 1024 ** 2, "GIB": 1024 ** 3, "TIB": 1024 ** 4,
@@ -50,7 +80,8 @@ class YtDlpEngine:
     def download(self, url, dest, *, connections=4, speed_limit=0, retries=3, headers=None,
                  progress=None, stop_event=None, pause_event=None, checksum_type="sha256",
                  checksum=None, timeout=30, redirect_guard=None, domain_limiter=None,
-                 auth=None, limiter=None, proxy_mode="system", proxy_url=None) -> str:
+                 auth=None, limiter=None, proxy_mode="system", proxy_url=None,
+                 on_telemetry=None) -> str:
         if not shutil.which(self.binary):
             raise DownloadError("yt-dlp not found; pip install yt-dlp or use backend=http")
         base_headers = dict(headers or {})
@@ -151,10 +182,10 @@ class YtDlpEngine:
                 try:
                     while True:
                         if stop_event is not None and stop_event.is_set():
-                            proc.terminate()
+                            _kill_proc_tree(proc)
                             raise DownloadError("canceled")
                         if pause_event is not None and pause_event.is_set():
-                            proc.terminate()
+                            _kill_proc_tree(proc)
                             paused = True
                             break
                         try:
@@ -168,20 +199,41 @@ class YtDlpEngine:
                         recent_lines.append(str(item).strip())
                         recent_lines = recent_lines[-5:]
                         parsed = _parse_progress(item)
-                        if parsed and progress:
-                            progress(parsed[0], parsed[1])
+                        if parsed:
+                            if progress:
+                                progress(parsed[0], parsed[1])
+                            if on_telemetry is not None:
+                                try:
+                                    p_done, p_tot = parsed
+                                    on_telemetry(make_transfer_snapshot(
+                                        mode="external",
+                                        total=p_tot,
+                                        downloaded=p_done,
+                                        allocated_bytes=p_done,
+                                        max_connections=1,
+                                        active_connections=1,
+                                        supports_ranges=True,
+                                        spans=[[0, p_done, max(0, p_tot - 1) if p_tot else -1, "downloading"]],
+                                        connections=[{
+                                            "id": 1,
+                                            "state": "downloading",
+                                            "start": 0,
+                                            "end": max(0, p_tot - 1) if p_tot else -1,
+                                            "downloaded": p_done,
+                                            "total": p_tot,
+                                            "speed": 0.0,
+                                            "host": "yt-dlp",
+                                            "retries": 0,
+                                            "note": "Managed by yt-dlp",
+                                        }],
+                                        state_note="Managed by yt-dlp",
+                                    ))
+                                except Exception:
+                                    pass
                     rc = proc.wait(timeout=10)
                 finally:
                     if proc.poll() is None:
-                        try:
-                            proc.terminate()
-                            proc.wait(timeout=3)
-                        except Exception:
-                            try:
-                                proc.kill()
-                                proc.wait(timeout=3)
-                            except Exception:
-                                pass
+                        _kill_proc_tree(proc)
                     if proc.stdout:
                         try:
                             proc.stdout.close()

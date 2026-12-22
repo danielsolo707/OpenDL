@@ -40,11 +40,11 @@ python -m unittest discover -s tests -t .
 opendl web
 ```
 
-`opendl web` starts the local daemon on `http://127.0.0.1:1700/`, opens your default browser, and signs the dashboard in automatically with a single-use pairing link (valid for 2 minutes). If a browser cannot be opened, visit the printed URL and paste the token shown by `opendl token` into the sign-in box.
+`opendl web` starts the local daemon on `http://127.0.0.1:1700/` and opens your default browser. Opening `http://127.0.0.1:1700/` (or `localhost:1700`) in any browser on your machine signs in automatically with an `HttpOnly; SameSite=Strict` session cookie — no token copy-paste required. Remote (`--allow-remote`) daemons still require signing in with `opendl token` or a one-time pairing link.
 
 - On a headless machine or if the browser should not open: `opendl web --no-open` (or set `OPENDL_NO_BROWSER=1`).
 - If OpenDL is already running on the same port, `opendl web` prints its URL and opens the running dashboard instead of crashing with a port conflict.
-- If the dashboard asks for the token again later: run `opendl token` (or check **Settings → Daemon Token & Extension** in the TUI) and paste it into the sign-in dialog. Browser sessions are held in memory and reset when the daemon restarts.
+- If you explicitly click **Sign Out** in Settings, OpenDL stays signed out until you sign back in with `opendl token` (or check **Settings → Daemon Token & Extension** in the TUI).
 - **Zero-config browser extension (auto-wake, no token setup):** run `opendl setup` once (or let `install.ps1` / `install.sh` / `opendl web` do it automatically) and load the browser extension ([extension/README.md](../extension/README.md)). Clicking any download link in Chrome/Edge/Brave/Firefox will automatically wake OpenDL in the background and pop up the **Start Download** window immediately — no server to start manually and no token to copy-paste! Clicking **Dashboard** in the extension popup opens the Web Dashboard already signed in.
 - To replace a token: `opendl token --new` (rotates the token of a running daemon automatically) or click **Rotate** in Dashboard Settings (auto-syncs an open paired extension).
 - Open a downloaded file's location directly from the dashboard Inspector with **Open Folder** (local loopback daemon only).

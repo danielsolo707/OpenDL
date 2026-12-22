@@ -22,17 +22,19 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from .. import __version__
 from ..core import DownloadManager
-from ..core.errors import format_user_error
+from ..core.errors import classify_error, format_user_error
 from ..core.model import Queue, Schedule, Status
 from ..core.metrics import render_job_metrics
 from ..core.net import is_loopback_host, is_loopback_url, urlopen_safe
 from ..core.fsutil import write_secret_file
+from ..core.transfer import telemetry_from_disk
 
 _TOKEN_FILE = "opendl.token"
 _DAEMON_LOG_FILE = "daemon.log"
 _DAEMON_LOG_MAX_BYTES = 2 * 1024 * 1024
 _DAEMON_LOG_LOCK = threading.Lock()
 _SESSION_COOKIE = "opendl_session"
+_LOGOUT_COOKIE = "opendl_logged_out"
 _MAX_SESSIONS = 64
 _PAIR_TTL = 120.0
 DEFAULT_DAEMON_PORT = 1700
@@ -75,6 +77,18 @@ class _BadRequest(ValueError):
 
 class _Forbidden(PermissionError):
     pass
+
+
+def _host_header_is_loopback(host_hdr: str) -> bool:
+    """Verify the HTTP Host header names a loopback host (blocks DNS rebinding)."""
+    raw = (host_hdr or "").strip()
+    if not raw:
+        return False
+    try:
+        hostname = (urlparse(f"http://{raw}").hostname or "").strip().lower()
+    except Exception:
+        return False
+    return bool(hostname) and is_loopback_host(hostname)
 
 
 def validate_bind_policy(
@@ -418,15 +432,56 @@ def ensure_token(mgr: DownloadManager, token: str | None = None) -> str:
     return ensure_token_at(_token_path(mgr), token)
 
 
-def _job_with_segments(job) -> dict:
-    """Return job dict enriched with real per-segment completion percentages from disk."""
+def _job_with_segments(job, mgr: Optional[DownloadManager] = None) -> dict:
+    """Return job dict enriched with live/disk transfer telemetry, error diagnosis, and legacy segments."""
     d = job.to_dict()
+    if d.get("error"):
+        d["error_info"] = classify_error(d.get("error"))
+    else:
+        d["error_info"] = None
+
     conns = max(1, int(d.get("connections") or 1))
     status = d.get("status")
     dest = d.get("dest")
+
+    transfer = None
+    if mgr is not None and hasattr(mgr, "get_transfer_telemetry"):
+        try:
+            transfer = mgr.get_transfer_telemetry(job.id)
+        except Exception:
+            transfer = None
+    if transfer is None:
+        transfer = telemetry_from_disk(
+            dest,
+            total=int(d.get("total") or 0),
+            downloaded=int(d.get("downloaded") or 0),
+            status=str(status or "paused"),
+            max_connections=conns,
+            protocol=str(d.get("protocol") or "http"),
+            backend=str(d.get("backend") or "auto"),
+        )
+    d["transfer"] = transfer
+
     if status == Status.COMPLETED.value:
         d["segments"] = [100.0] * conns
         return d
+
+    t_spans = transfer.get("spans") if isinstance(transfer, dict) else None
+    if isinstance(t_spans, list) and t_spans:
+        out_t: list[float] = []
+        for sp in t_spans:
+            if not isinstance(sp, (list, tuple)) or len(sp) < 3:
+                continue
+            s, done, e = int(sp[0]), int(sp[1]), int(sp[2])
+            if e >= s:
+                want = max(1, e - s + 1)
+                out_t.append(round(min(100.0, max(0.0, done) * 100.0 / want), 1))
+            else:
+                out_t.append(0.0)
+        if out_t:
+            d["segments"] = out_t
+            return d
+
     if dest:
         meta_path = dest + ".opendl"
         parts_dir = dest + ".opendl-parts"
@@ -435,17 +490,6 @@ def _job_with_segments(job) -> dict:
             if os.path.isfile(meta_path):
                 with open(meta_path, encoding="utf-8") as f:
                     meta = json.load(f)
-                if isinstance(meta, dict) and meta.get("version") == 2 and isinstance(meta.get("spans"), list) and meta["spans"]:
-                    out = []
-                    for sp in meta["spans"]:
-                        if not isinstance(sp, (list, tuple)) or len(sp) != 3:
-                            continue
-                        s, done, e = int(sp[0]), int(sp[1]), int(sp[2])
-                        want = max(1, e - s + 1)
-                        out.append(round(min(100.0, max(0.0, done) * 100.0 / want), 1))
-                    if out:
-                        d["segments"] = out
-                        return d
                 segs = meta.get("segments") if isinstance(meta, dict) else None
                 if isinstance(segs, list) and segs and os.path.isdir(parts_dir):
                     out = []
@@ -977,6 +1021,14 @@ def _make_handler(
             attrs.append("Secure")
         return "; ".join(attrs)
 
+    def _logout_cookie_header(*, clear: bool = False) -> str:
+        attrs = [f"{_LOGOUT_COOKIE}={'' if clear else '1'}", "Path=/", "HttpOnly", "SameSite=Strict"]
+        if clear:
+            attrs.append("Max-Age=0")
+        if secure_cookie:
+            attrs.append("Secure")
+        return "; ".join(attrs)
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):  # quiet
             pass
@@ -998,6 +1050,18 @@ def _make_handler(
                 return None
             m = jar.get(_SESSION_COOKIE)
             return m.value if m and m.value else None
+
+        def _has_logout_cookie(self) -> bool:
+            raw_cookie = self.headers.get("Cookie")
+            if not raw_cookie:
+                return False
+            jar = SimpleCookie()
+            try:
+                jar.load(raw_cookie)
+            except Exception:
+                return False
+            m = jar.get(_LOGOUT_COOKIE)
+            return bool(m and m.value == "1")
 
         def _auth_method(self) -> Optional[str]:
             """Authenticate via Authorization: Bearer header or HttpOnly session cookie (never query string)."""
@@ -1057,8 +1121,21 @@ def _make_handler(
             except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError, OSError):
                 self.close_connection = True
 
-        def _send_html(self, html: str, code=200, csp: str | None = None):
-            self._send_bytes(html.encode("utf-8"), "text/html; charset=utf-8", code=code, cache_control="no-store", csp=csp)
+        def _send_html(
+            self,
+            html: str,
+            code=200,
+            csp: str | None = None,
+            extra_headers: Optional[list[tuple[str, str]]] = None,
+        ):
+            self._send_bytes(
+                html.encode("utf-8"),
+                "text/html; charset=utf-8",
+                code=code,
+                cache_control="no-store",
+                csp=csp,
+                extra_headers=extra_headers,
+            )
 
         def _send(self, obj, code=200, extra_headers: Optional[list[tuple[str, str]]] = None):
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -1111,7 +1188,33 @@ def _make_handler(
                     "img-src 'self' data:; connect-src 'self'; "
                     "base-uri 'none'; form-action 'self'; frame-ancestors 'self'"
                 )
-                self._send_html(render_dashboard(nonce), csp=csp)
+                extra_headers: list[tuple[str, str]] = []
+                # Seamless local loopback browser auth: opening http://127.0.0.1:<port>/
+                # in any browser automatically establishes an HttpOnly; SameSite=Strict
+                # session cookie without asking for a token, while preserving:
+                #  - strict token/pair auth for --allow-remote daemons
+                #  - Host loopback verification (blocks DNS rebinding)
+                #  - cross-site subresource/fetch/iframe rejection via Sec-Fetch-*
+                #  - explicit Sign Out via opendl_logged_out=1 cookie
+                #  - raw /api/* 401 enforcement & X-OpenDL-CSRF + Origin checks
+                sec_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                sec_mode = (self.headers.get("Sec-Fetch-Mode") or "").strip().lower()
+                sec_dest = (self.headers.get("Sec-Fetch-Dest") or "").strip().lower()
+                is_cross_site_non_nav = (sec_site == "cross-site") and not (
+                    sec_mode == "navigate" and sec_dest == "document"
+                )
+                if (
+                    not allow_remote
+                    and is_loopback_host(str(self.client_address[0]))
+                    and _host_header_is_loopback(self.headers.get("Host") or "")
+                    and not is_cross_site_non_nav
+                    and not self._has_logout_cookie()
+                    and self._auth_method() is None
+                ):
+                    with token_lock:
+                        sid = _mint_session_locked()
+                    extra_headers.append(("Set-Cookie", _session_cookie_header(sid)))
+                self._send_html(render_dashboard(nonce), csp=csp, extra_headers=extra_headers or None)
                 return
             if not self._auth_ok():
                 self._send({"ok": False, "error": "unauthorized"}, 401)
@@ -1137,7 +1240,7 @@ def _make_handler(
                         "data": {
                             "stats": mgr.stats(),
                             "jobs": [j.to_dict() for j in mgr.list()],
-                            "selected": _job_with_segments(sel_job) if sel_job else None,
+                            "selected": _job_with_segments(sel_job, mgr) if sel_job else None,
                             "config": {
                                 "max_concurrent": mgr.max_concurrent,
                                 "speed_limit": mgr.speed_limit,
@@ -1153,6 +1256,19 @@ def _make_handler(
                             },
                         },
                     })
+                elif path == "/api/orphans":
+                    orphans = list(mgr.find_orphaned_temp_files() or [])
+                    total_bytes = 0
+                    for item in orphans:
+                        total_bytes += int(item.get("size") or 0)
+                    self._send({
+                        "ok": True,
+                        "data": {
+                            "files": orphans,
+                            "count": len(orphans),
+                            "total_bytes": total_bytes,
+                        },
+                    })
                 elif path in ("/api/ls", "/api/list"):
                     status = (qs.get("status") or [""])[0] or None
                     queue = (qs.get("queue") or [""])[0] or None
@@ -1163,7 +1279,7 @@ def _make_handler(
                     if not j:
                         self._send({"ok": False, "error": "not found"}, 404)
                     else:
-                        self._send({"ok": True, "data": _job_with_segments(j)})
+                        self._send({"ok": True, "data": _job_with_segments(j, mgr)})
                 elif path == "/api/status":
                     self._send({"ok": True, "data": mgr.stats()})
                 elif path == "/api/events":
@@ -1207,10 +1323,11 @@ def _make_handler(
                 if not valid or sid is None:
                     self._send({"ok": False, "error": "invalid or expired pairing code"}, 401)
                     return
-                self._send(
-                    {"ok": True},
-                    extra_headers=[("Set-Cookie", _session_cookie_header(sid))],
-                )
+                pair_hdrs: list[tuple[str, str]] = []
+                if self._has_logout_cookie():
+                    pair_hdrs.append(("Set-Cookie", _logout_cookie_header(clear=True)))
+                pair_hdrs.append(("Set-Cookie", _session_cookie_header(sid)))
+                self._send({"ok": True}, extra_headers=pair_hdrs)
                 return
             if path == "/api/auth/login":
                 if not self._csrf_ok():
@@ -1235,10 +1352,11 @@ def _make_handler(
                 if not valid or sid is None:
                     self._send({"ok": False, "error": "unauthorized"}, 401)
                     return
-                self._send(
-                    {"ok": True},
-                    extra_headers=[("Set-Cookie", _session_cookie_header(sid))],
-                )
+                login_hdrs: list[tuple[str, str]] = []
+                if self._has_logout_cookie():
+                    login_hdrs.append(("Set-Cookie", _logout_cookie_header(clear=True)))
+                login_hdrs.append(("Set-Cookie", _session_cookie_header(sid)))
+                self._send({"ok": True}, extra_headers=login_hdrs)
                 return
 
             auth_kind = self._auth_method()
@@ -1269,7 +1387,10 @@ def _make_handler(
                                 pass
                     self._send(
                         {"ok": True},
-                        extra_headers=[("Set-Cookie", _session_cookie_header("", clear=True))],
+                        extra_headers=[
+                            ("Set-Cookie", _session_cookie_header("", clear=True)),
+                            ("Set-Cookie", _logout_cookie_header(clear=False)),
+                        ],
                     )
                     return
                 if path == "/api/auth/mint_pair":
@@ -1494,6 +1615,9 @@ def _make_handler(
                     if not jid:
                         raise _BadRequest("id is required")
                     self._send({"ok": mgr.refresh(str(jid), body.get("url"))})
+                elif path == "/api/orphans/cleanup":
+                    res = mgr.cleanup_orphaned_temp_files()
+                    self._send({"ok": True, **res})
                 elif path == "/api/priority":
                     jid = body.get("id")
                     if not jid:

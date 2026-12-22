@@ -2,6 +2,26 @@
 
 All notable changes to OpenDL are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **FDM-style Sea Glass Bottom Inspector Dock & High-Density 2D Block Map:**
+  - Replaced the right drawer with a clean, resizable Sea Glass Bottom Inspector Dock (`Overview · Progress · Connections · Events`) featuring a pure Canvas 2D high-density block map (`opendl/web/static/progress_map.js`, `dock.js`, `dock.css`) with specular cell gleam, live pulse animations, per-cell byte-range/connection tooltips, and unknown-size dynamic streaming blocks (never stuck at `0%` on chunked/GitHub archive downloads).
+  - Unified live transfer telemetry (`opendl/core/transfer.py`) across multi-segment HTTP, single-stream, unknown-size streaming, HLS segments, and BitTorrent `bitfield` pieces, exposed via `/api/jobs/{id}` and `/api/snapshot`.
+  - Plain-language error classifier (`opendl/core/errors.py`) with actionable next steps, plus one-click **Update Link** (`POST /api/refresh`) that preserves `.part` resume data on expired signed URLs.
+  - Orphaned temp-file scanner & cleaner (`GET /api/orphans`, `POST /api/orphans/cleanup`, Settings UI) for leftover `.part` / `.opendl` / `.hls-parts` files.
+- **Sea Glass UI Polish (Web Dashboard & Terminal TUI):**
+  - Custom **Sea Glass checkboxes** across all tables and modals, category-tinted **Sea Glass file icon badges** (`.file-ico`), unified frosted input/select/card specular rims, and Light-theme contrast fixes.
+  - Upgraded the Rich TUI Control Center (`opendl/tui/widgets.py`, `views.py`, `modals.py`, `app.py`) to **6 Sea Glass TrueColor themes** matching the Web Dashboard (`abyssal`, `obsidian`, `amethyst`, `volcanic`, `lunar`, `seaglass`; press `[g]` to cycle), layered glass surfaces, Sea Glass status pills, gradient progress bars, and a 4-tab FDM-style Inspector (`Overview · Progress · Conns · Events`).
+- **Seamless Localhost Browser Auto-Auth:** Opening `http://127.0.0.1:1700/` (or `localhost`) in any browser on a local-only loopback daemon automatically sets an `HttpOnly; SameSite=Strict` session cookie without prompting for a token, guarded by loopback peer IP, loopback `Host` header (blocks DNS rebinding), `Sec-Fetch-*` cross-site checks, explicit Sign Out (`opendl_logged_out=1`), and disabled on `--allow-remote` daemons.
+
+### Fixed
+- **22 Public-Release Engine & Resilience Fixes:**
+  - Atomic `.opendl` flush ordering (never commits resume metadata if disk flush fails), `.part` preservation across `refresh()` URL changes, captive-portal/login HTML guard before writing `.part`, transparent `gzip`/`deflate` stream handling, per-span stall/slow-tail watchdog, offline/sleep-wake `waiting_network` backoff without burning retry budget, live `Single -> Multi` upgrade via warm stream handoff, redirect-scoped cookie jar + loop detection, periodic free-space checks during unknown-size streaming, weak/per-POP ETag tolerance + clean `200 OK` fallback, genuine 0-byte file completion (`416 bytes */0`), IRI/IDNA normalization + Happy Eyeballs fast IPv4/IPv6 fallback, explicit `HTTP 407` proxy auth detection, RFC 5987/2047 `Content-Disposition` + MIME extension inference, Windows `MAX_PATH` protection + exponential Defender/AV lock retry (`WinError 32`), Linux `posix_fallocate` for large files, late-rename destination collision reservation, HLS `#EXT-X-ENDLIST` live detection & progress estimate, `aria2c` live speed-limit/Snail hook + bitfield telemetry, and Windows `taskkill /T /F` process-tree cleanup for `yt-dlp`/`ffmpeg`.
+  - Fixed Web Dashboard Dropzone drag-and-drop bugs (`.torrent` staging, `.txt` batch files, duplicate check, and full-viewport overlay edge cases).
+
+---
+
 ## [0.1.2] - 2026-12-21 (Fresh-User UX, Setup/Autostart, Uninstall, Work-Stealing & PyPI Fixes)
 
 ### Added

@@ -420,7 +420,14 @@ def _render_form_fields_table(modal: ModalState, accent2: str, max_height: Optio
         body.append(Text(f"↓ {len(modal.fields) - s1} more field(s) — Tab/↓ or scroll", style="dim"))
 
 
-def _render_unified_menu(modal: ModalState, theme: str, accent2: str, width: int, max_height: Optional[int]):
+def _render_unified_menu(
+    modal: ModalState,
+    theme: str,
+    accent2: str,
+    width: int,
+    max_height: Optional[int],
+    panel_style: str = "#eaf0ff on #161e34",
+):
     tab = str(modal.payload.get("tab") or "actions")
     body = []
 
@@ -551,22 +558,32 @@ def _render_unified_menu(modal: ModalState, theme: str, accent2: str, width: int
             body.append(Text("  ←→ tab · Esc / ? close", style="dim"))
 
     pad = (1, 1) if (max_height is None or max_height >= 24) else (0, 1)
-    return Panel(Group(*body), title=f"[bold {theme}] Menu [/]", border_style=accent2, box=box.ROUNDED, padding=pad)
+    return Panel(
+        Group(*body),
+        title=f"[bold {theme}] Menu [/]",
+        border_style=accent2,
+        style=panel_style,
+        box=box.ROUNDED,
+        padding=pad,
+    )
 
 
 def render_modal_rich(
     modal: ModalState,
-    theme: str = "magenta",
-    accent2: str = "cyan",
+    theme: str = "#8a9bff",
+    accent2: str = "#38e8df",
     width: int = 80,
     max_height: Optional[int] = None,
+    panel_style: str = "#eaf0ff on #161e34",
 ):
     if not _HAS_RICH:
         raise ImportError(
             'The Rich TUI requires the optional \'tui\' extra: pip install "opendl-cli[tui]"'
         )
     if modal.kind == "menu_overlay":
-        return _render_unified_menu(modal, theme=theme, accent2=accent2, width=width, max_height=max_height)
+        return _render_unified_menu(
+            modal, theme=theme, accent2=accent2, width=width, max_height=max_height, panel_style=panel_style
+        )
 
     body = []
     if modal.subtitle:
@@ -760,4 +777,11 @@ def render_modal_rich(
 
     from rich.markup import escape as _esc_markup
     pad = (1, 2) if (max_height is None or max_height >= 22) else (0, 1)
-    return Panel(Group(*body), title=f"[bold {theme}] {_esc_markup(str(modal.title))} [/]", border_style=accent2, box=box.ROUNDED, padding=pad)
+    return Panel(
+        Group(*body),
+        title=f"[bold {theme}] {_esc_markup(str(modal.title))} [/]",
+        border_style=accent2,
+        style=panel_style,
+        box=box.ROUNDED,
+        padding=pad,
+    )

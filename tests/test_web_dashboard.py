@@ -276,7 +276,8 @@ class TestWebDashboardAndDaemon(unittest.TestCase):
             "sessLbl",
             "missingAlertBtn",
             "seqModeBtn",
-            "barCapSel",
+            "globalCapSel",
+            "snailModeBtn",
         ):
             self.assertIn(token, DASHBOARD_HTML)
 

@@ -108,6 +108,11 @@ const SFX = (()=>{
 try { localStorage.removeItem('opendl_token'); } catch (_) {}
 let lastRotatedToken = '';
 let pairBootstrapCode = '';
+let manualSignedOut = false;
+let autoLocalAuthAttempted = false;
+function isLocalLoopbackPage(){
+  return /^(127\.0\.0\.1|localhost|\[::1\]|::1)$/i.test(location.hostname || '');
+}
 
 function capturePairCodeFromFragment(){
   try{
@@ -200,7 +205,8 @@ const state = {
   addMode: 'single',
   evFilter: 'all',
   mcpMode: 'stdio',
-  drTab: 'overview',
+  drTab: localStorage.getItem('opendl_dock_tab') || 'progress',
+  dockMinimized: false,
   selectedId: null,
   selectedDetail: null,
   checkedIds: new Set(),
@@ -306,6 +312,7 @@ function applyTheme(idx){
   }
   $('#themeShort').textContent = T.short || T.name;
   renderThemeGrid();
+  if(window.OpenDLDock) window.OpenDLDock.onThemeChange();
 }
 
 function renderThemeGrid(){
@@ -373,12 +380,27 @@ $('#confirmOkBtn').addEventListener('click', async () => {
 });
 
 /* ═════════════ Counts, Header, Sidebar Queue Filter & Status Bar ═════════════ */
-function catIconId(j){
+function catKindOf(j){
   const c = (j.category || '').toLowerCase();
-  if(c === 'video') return 'i-video';
-  if(c === 'music' || c === 'audio') return 'i-music';
-  if(c === 'archive') return 'i-archive';
-  if(c === 'image') return 'i-image';
+  if(c === 'video') return 'video';
+  if(c === 'music' || c === 'audio') return 'audio';
+  if(c === 'archive') return 'archive';
+  if(c === 'image') return 'image';
+  if(c === 'program' || c === 'software') return 'program';
+  const name = String(j.filename || j.url || '').toLowerCase().split(/[?#]/)[0];
+  if(/\.(zip|tar|gz|tgz|7z|rar|bz2|xz|zst)$/.test(name)) return 'archive';
+  if(/\.(mp4|mkv|webm|mov|avi|m3u8|ts|flv)$/.test(name)) return 'video';
+  if(/\.(mp3|flac|wav|ogg|aac|m4a|opus)$/.test(name)) return 'audio';
+  if(/\.(png|jpe?g|webp|gif|svg|avif|bmp|ico)$/.test(name)) return 'image';
+  if(/\.(exe|msi|dmg|pkg|deb|rpm|appimage|iso|apk)$/.test(name)) return 'program';
+  return 'file';
+}
+function catIconId(j){
+  const k = catKindOf(j);
+  if(k === 'video') return 'i-video';
+  if(k === 'audio') return 'i-music';
+  if(k === 'archive') return 'i-archive';
+  if(k === 'image') return 'i-image';
   return 'i-file';
 }
 
@@ -477,16 +499,6 @@ function renderStatusBarControls(){
   const seqBtn = $('#seqModeBtn');
   seqBtn.classList.toggle('seq', conc === 1);
   $('#seqModeLbl').textContent = conc === 1 ? 'SEQ 1-BY-1' : `conc ${conc}`;
-
-  const capVal = String(state.config.speed_limit || 0);
-  const barSel = $('#barCapSel');
-  if([...barSel.options].some(o => o.value === capVal)){
-    barSel.value = capVal;
-  } else {
-    const opt = document.createElement('option');
-    opt.value = capVal; opt.textContent = fmtSpeed(state.config.speed_limit);
-    barSel.appendChild(opt); barSel.value = capVal;
-  }
 }
 
 function renderSpark(){
@@ -559,7 +571,7 @@ function createJobRow(j){
     <td class="col-chk"><input type="checkbox" class="row-chk js-chk" aria-label="Select download"></td>
     <td>
       <div class="file-cell">
-        <div class="file-ico"><svg class="i"><use href="#${catIconId(j)}"/></svg></div>
+        <div class="file-ico" data-cat="${catKindOf(j)}"><svg class="i"><use href="#${catIconId(j)}"/></svg></div>
         <div class="file-meta">
           <div class="file-name"></div>
           <div class="file-sub"></div>
@@ -598,6 +610,9 @@ function patchJobRow(tr, j){
   const nameEl = tr.querySelector('.file-name');
   if(nameEl.textContent !== name){ nameEl.textContent = name; nameEl.title = j.url || name; }
 
+  const icoWrap = tr.querySelector('.file-ico');
+  const wantCat = catKindOf(j);
+  if(icoWrap && icoWrap.dataset.cat !== wantCat) icoWrap.dataset.cat = wantCat;
   const icoUse = tr.querySelector('.file-ico use');
   const wantIco = '#' + catIconId(j);
   if(icoUse.getAttribute('href') !== wantIco) icoUse.setAttribute('href', wantIco);
@@ -633,11 +648,19 @@ function patchJobRow(tr, j){
   if(pill.className !== pillCls) pill.className = pillCls;
   if(pill.textContent !== pillTxt) pill.textContent = pillTxt;
 
+  const isStreaming = (j.status === 'active' && !(Number(j.total) > 0));
   const targetPct = Math.min(100, Math.max(0, Number(j.progress) || 0));
   if(!state.visualPct.has(j.id)) state.visualPct.set(j.id, targetPct);
   const visPct = state.visualPct.get(j.id);
-  const pctFmt = (targetPct <= 0 || targetPct >= 100) ? Math.round(targetPct) + '%' : (targetPct < 10 ? targetPct.toFixed(1) + '%' : Math.round(targetPct) + '%');
-  tr.querySelector('.js-pct').textContent = pctFmt;
+  const pctEl = tr.querySelector('.js-pct');
+  if(isStreaming){
+    pctEl.textContent = 'Stream';
+    pctEl.classList.add('streaming');
+  } else {
+    const pctFmt = (targetPct <= 0 || targetPct >= 100) ? Math.round(targetPct) + '%' : (targetPct < 10 ? targetPct.toFixed(1) + '%' : Math.round(targetPct) + '%');
+    pctEl.textContent = pctFmt;
+    pctEl.classList.remove('streaming');
+  }
   tr.querySelector('.js-done').textContent = j.downloaded > 0 && j.status !== 'completed' ? fmtBytes(j.downloaded) : '';
 
   const wave = tr.querySelector('.dl-wave');
@@ -646,6 +669,8 @@ function patchJobRow(tr, j){
   if(j.status !== 'active'){
     state.visualPct.set(j.id, targetPct);
     wave.setAttribute('d', wavePath(targetPct, false));
+  } else if(isStreaming){
+    wave.setAttribute('d', wavePath(100, true));
   } else {
     wave.setAttribute('d', wavePath(visPct, true));
   }
@@ -656,7 +681,10 @@ function patchJobRow(tr, j){
   spdCell.style.opacity = isAct ? '1' : '.35';
   spdCell.textContent = isAct && j.speed > 0 ? fmtSpeed(j.speed) : '';
 
-  tr.querySelector('.js-size').textContent = (j.total || j.downloaded) > 0 ? fmtBytes(j.total || j.downloaded) : '';
+  let sizeTxt = '';
+  if(Number(j.total) > 0) sizeTxt = fmtBytes(j.total);
+  else if(Number(j.downloaded) > 0) sizeTxt = j.status === 'completed' ? fmtBytes(j.downloaded) : `${fmtBytes(j.downloaded)} / ?`;
+  tr.querySelector('.js-size').textContent = sizeTxt;
   tr.querySelector('.js-eta').textContent = fmtEta(j);
 
   const pv = Number(j.priority) || 0;
@@ -740,9 +768,11 @@ function renderDownloads(){
   state.visibleIds = list.map(j => j.id);
 
   const emptyEl = $('#dlEmpty');
+  const dlView = $('#view-downloads');
+  if(dlView) dlView.classList.toggle('is-empty', !list.length);
   emptyEl.style.display = list.length ? 'none' : 'flex';
   if(!list.length){
-    $('#dlEmptyMsg').textContent = state.jobs.length ? 'No downloads match this filter.' : 'No downloads yet.';
+    $('#dlEmptyMsg').textContent = state.jobs.length ? 'No downloads match this filter.' : 'Drag-and-drop URL or torrent file';
   }
 
   const tbody = $('#dlBody');
@@ -1544,15 +1574,31 @@ document.addEventListener('drop', async e => {
   }
 });
 
-/* ═════════════ Smart Auto-Save Inspector Drawer (Overview + Job Events) ═════════════ */
+/* ═════════════ FDM-Style Sea Glass Bottom Inspector Dock ═════════════ */
 function setInspectorTab(tab){
-  state.drTab = tab;
-  $$('#drTabs .seg-tab').forEach(b => b.classList.toggle('active', b.dataset.drtab === tab));
-  $('#drOverviewPane').style.display = tab === 'overview' ? 'block' : 'none';
-  $('#drEventsPane').style.display = tab === 'events' ? 'block' : 'none';
-  if(tab === 'events') renderInspectorEvents();
+  const valid = ['overview','progress','connections','events'];
+  const next = valid.includes(tab) ? tab : 'progress';
+  state.drTab = next;
+  localStorage.setItem('opendl_dock_tab', next);
+  $$('#drTabs .dock-tab').forEach(b => b.classList.toggle('active', b.dataset.drtab === next));
+  $('#drOverviewPane').classList.toggle('active', next === 'overview');
+  $('#dockProgPane').classList.toggle('active', next === 'progress');
+  $('#dockConnsPane').classList.toggle('active', next === 'connections');
+  $('#drEventsPane').classList.toggle('active', next === 'events');
+  if(next === 'events') renderInspectorEvents();
+  if(next === 'progress' && window.OpenDLDock){
+    window.OpenDLDock.syncProgView();
+    if(state.selectedDetail) window.OpenDLDock.renderProgressTab(state.selectedDetail);
+  }
+  if(next === 'connections' && window.OpenDLDock && state.selectedDetail){
+    window.OpenDLDock.renderConnectionsTab(state.selectedDetail);
+  }
 }
-$$('#drTabs .seg-tab').forEach(b => b.addEventListener('click', () => {
+window._opendlSetInspectorTab = setInspectorTab;
+window._opendlRenderInspectorEvents = () => renderInspectorEvents();
+window._opendlToast = (m) => toast(m);
+
+$$('#drTabs .dock-tab').forEach(b => b.addEventListener('click', () => {
   SFX.tap(580);
   setInspectorTab(b.dataset.drtab);
 }));
@@ -1560,76 +1606,77 @@ $$('#drTabs .seg-tab').forEach(b => b.addEventListener('click', () => {
 function renderInspectorEvents(){
   if(!state.selectedId) return;
   const evs = state.events.filter(e => e.job_id === state.selectedId);
+  const errCount = evs.filter(e => /fail|error|quarantine/i.test(e.type || '')).length;
+  const evBadge = $('#dockEvBadge');
+  if(evBadge){
+    evBadge.textContent = String(errCount);
+    evBadge.classList.toggle('err', errCount > 0);
+    evBadge.style.display = errCount > 0 ? 'inline-block' : 'none';
+  }
   $('#drEventList').innerHTML = renderEventRowsHtml(evs);
 }
 
 function renderInspectorData(j){
   if(!j) return;
   const title = j.filename || j.url || j.id;
-  if($('#drTitle').textContent !== title) $('#drTitle').textContent = title;
+  if($('#drTitle').textContent !== title){ $('#drTitle').textContent = title; $('#drTitle').title = title; }
   $('#drSubId').textContent = `INSPECTOR · ${(j.id || '').slice(0, 8)}`;
 
   const st = j.status;
   const isMissing = st === 'completed' && Boolean(j.file_missing);
-  const showSegs = st === 'active' || (st === 'paused' && (j.progress || 0) > 0);
-  $('#drSegWrap').style.display = showSegs ? 'block' : 'none';
-  if(showSegs){
-    const segs = Array.isArray(j.segments) && j.segments.length
-      ? j.segments
-      : [Math.min(100, Math.max(0, Number(j.progress) || 0))];
-    const lbl = `${segs.length} segment${segs.length > 1 ? 's' : ''} · ${j.connections || 4}x`;
-    if($('#drSegLbl').textContent !== lbl) $('#drSegLbl').textContent = lbl;
-    const cg = $('#drChunks');
-    if(cg.children.length !== segs.length){
-      cg.innerHTML = segs.map(c => `<div class="chunk" title="${Number(c).toFixed(1)}%"><i style="--w:${Number(c).toFixed(1)}%"></i></div>`).join('');
+  const tr = j.transfer || {};
+  const actC = Number(tr.active_connections || 0);
+  const maxC = Number(tr.max_connections || j.connections || 1);
+  const isStream = (st === 'active' && !(Number(j.total) > 0));
+
+  // Header live telemetry readout + connection badge (show badge only when active)
+  const connBadge = $('#dockConnsBadge');
+  if(connBadge){
+    const showBadge = st === 'active' || actC > 0;
+    connBadge.style.display = showBadge ? 'inline-block' : 'none';
+    connBadge.textContent = st === 'active' ? `${actC}/${maxC}` : String(actC);
+  }
+  const liveMeta = $('#dockLiveMeta');
+  if(liveMeta){
+    if(st === 'active'){
+      const pctPart = isStream ? 'Streaming' : `${(Number(j.progress) || 0).toFixed(1)}%`;
+      const sizePart = `${fmtBytes(j.downloaded)} / ${j.total ? fmtBytes(j.total) : '?'}`;
+      const spdPart = j.speed > 0 ? ` · ${fmtSpeed(j.speed)}` : '';
+      liveMeta.textContent = `${pctPart} · ${sizePart}${spdPart}`;
+      liveMeta.style.color = 'var(--cya-acc)';
+    } else if(st === 'completed'){
+      liveMeta.textContent = isMissing ? 'Missing on disk' : `Completed · ${fmtBytes(j.total || j.downloaded)}`;
+      liveMeta.style.color = isMissing ? 'var(--amb-acc)' : 'var(--eme-acc)';
+    } else if(st === 'failed'){
+      liveMeta.textContent = 'Failed';
+      liveMeta.style.color = 'var(--cor-acc)';
     } else {
-      segs.forEach((c, idx) => {
-        const box = cg.children[idx];
-        const pctStr = Number(c).toFixed(1) + '%';
-        box.title = pctStr;
-        box.firstElementChild.style.setProperty('--w', pctStr);
-      });
+      liveMeta.textContent = `${st} · ${fmtBytes(j.downloaded)}${j.total ? ' / ' + fmtBytes(j.total) : ''}`;
+      liveMeta.style.color = '';
     }
   }
 
-  // Status-aware alert banner (Missing / Failed)
-  const alertEl = $('#drAlert');
-  if(isMissing){
-    alertEl.className = 'dr-alert warn';
-    alertEl.style.display = 'flex';
-    alertEl.innerHTML = `<svg class="i" style="flex:none;margin-top:1px"><use href="#i-warn"/></svg><span>File missing on disk (deleted or moved externally). Click <strong>Re-download</strong> below to fetch it again.</span>`;
-  } else if(st === 'failed' && j.error){
-    alertEl.className = 'dr-alert err';
-    alertEl.style.display = 'flex';
-    alertEl.innerHTML = `<svg class="i" style="flex:none;margin-top:1px"><use href="#i-error-circle"/></svg><span>${esc(j.error)}</span>`;
-  } else {
-    alertEl.style.display = 'none';
+  // Render Progress & Connections tabs via Sea Glass Dock controller
+  if(window.OpenDLDock){
+    window.OpenDLDock.renderProgressTab(j);
+    window.OpenDLDock.renderConnectionsTab(j);
+    window.OpenDLDock.renderSmartAlert(j, isMissing);
   }
 
-  // Status-aware metadata (hide meaningless/default fields)
+  // Concise Overview metadata (no duplication of dock header stats)
   const kvRows = [];
-  kvRows.push(['Status', isMissing ? 'missing on disk (deleted or moved)' : st]);
   if(st === 'active'){
-    kvRows.push(['Transferred', `${fmtBytes(j.downloaded)} / ${j.total ? fmtBytes(j.total) : '?'} (${(j.progress||0).toFixed(1)}%)`]);
     kvRows.push(['Speed / ETA', `${fmtSpeed(j.speed)}${fmtEta(j) ? ' · ETA ' + fmtEta(j) : ''}`]);
     const engParts = [...new Set([j.backend, j.protocol].filter(Boolean))];
-    kvRows.push(['Engine', `${engParts.join(' · ')} · ${j.connections || 4} conns`]);
-  } else if(st === 'paused' || st === 'queued'){
-    if((j.progress || 0) > 0) kvRows.push(['Progress', `${fmtBytes(j.downloaded)} / ${j.total ? fmtBytes(j.total) : '?'} (${(j.progress||0).toFixed(1)}%)`]);
-    else if(j.total > 0) kvRows.push(['Size', fmtBytes(j.total)]);
+    kvRows.push(['Engine', `${engParts.join(' · ')} · ${actC}/${maxC} conns`]);
   } else if(st === 'completed'){
-    if(j.total || j.downloaded) kvRows.push(['Size', fmtBytes(j.total || j.downloaded)]);
     if(j.finished) kvRows.push(['Completed', fmtDateTs(j.finished)]);
-    if(j.duration) kvRows.push(['Duration', fmtDur(j.duration)]);
-    if(j.avg_speed) kvRows.push(['Avg Speed', fmtSpeed(j.avg_speed)]);
+    const perf = [j.duration ? fmtDur(j.duration) : '', j.avg_speed ? fmtSpeed(j.avg_speed) : ''].filter(Boolean).join(' · ');
+    if(perf) kvRows.push(['Duration / Avg', perf]);
   } else if(st === 'failed'){
-    if(j.error) kvRows.push(['Error', j.error]);
-    if(j.retry_count) kvRows.push(['Retries', String(j.retry_count)]);
     const qinfo = j.meta && typeof j.meta === 'object' ? j.meta.quarantine : null;
-    if(qinfo && qinfo.path){
-      kvRows.push(['Quarantined File', qinfo.path]);
-      if(qinfo.actual) kvRows.push(['Actual Hash', `${qinfo.checksum_type || 'sha256'}: ${qinfo.actual}`]);
-    }
+    if(qinfo && qinfo.path) kvRows.push(['Quarantined', qinfo.path]);
+    if(j.retry_count) kvRows.push(['Retries', String(j.retry_count)]);
   }
   if(j.speed_limit) kvRows.push(['Speed Cap', fmtSpeed(j.speed_limit)]);
   if(j.checksum) kvRows.push(['Checksum', `${j.checksum_type}: ${j.checksum}`]);
@@ -1637,9 +1684,7 @@ function renderInspectorData(j){
   kvRows.push(['URL', j.url]);
 
   $('#drMeta').innerHTML = kvRows.map(([k, v]) => {
-    const style = (k === 'Error') ? ' style="color:var(--cor-acc);font-weight:700"'
-                : (k === 'Status' && isMissing ? ' style="color:var(--amb-acc);font-weight:700"' : '');
-    return `<div class="kv"><span>${esc(k)}</span><span class="mono"${style}>${esc(v)}</span></div>`;
+    return `<div class="kv"><span>${esc(k)}</span><span class="mono">${esc(v)}</span></div>`;
   }).join('');
 
   // Show quick controls only for non-completed jobs
@@ -1651,12 +1696,14 @@ function renderInspectorData(j){
   const capKB = j.speed_limit ? Math.round(j.speed_limit / KB) : 0;
   $$('[data-drcap]').forEach(b => b.classList.toggle('on', parseInt(b.dataset.drcap, 10) === capKB));
 
-  if($('#drawer').dataset.jobId !== j.id){
-    $('#drawer').dataset.jobId = j.id;
+  const dockEl = $('#bottomDock');
+  if(dockEl.dataset.jobId !== j.id){
+    dockEl.dataset.jobId = j.id;
     $('#drLimitKB').value = capKB;
     populateQueueSelects();
     $('#drEditQueue').value = j.queue || 'default';
     $('#drChecksumBox').style.display = 'none';
+    if(window.OpenDLDock) window.OpenDLDock.resetHighlight();
   }
 
   const toggleBtn = $('#drToggleBtn');
@@ -1668,6 +1715,8 @@ function renderInspectorData(j){
     toggleBtn.style.display = 'none';
   }
   $('#drPrioNowBtn').style.display = (st === 'queued' || st === 'paused') ? 'inline-flex' : 'none';
+  const updBtn = $('#drUpdateLinkBtn');
+  if(updBtn) updBtn.style.display = (st === 'failed' || st === 'paused') ? 'inline-flex' : 'none';
   const retryBtn = $('#drRetryBtn');
   retryBtn.style.display = (st === 'failed' || st === 'canceled' || isMissing) ? 'inline-flex' : 'none';
   retryBtn.textContent = isMissing ? 'Re-download' : 'Retry';
@@ -1689,25 +1738,98 @@ async function fetchInspectorDetail(id){
 
 async function openInspector(id){
   state.selectedId = id;
-  setInspectorTab('overview');
+  setInspectorTab(state.drTab || 'progress');
+  const dock = $('#bottomDock');
+  dock.classList.add('open');
+  dock.setAttribute('aria-hidden', 'false');
+  $('#drawerBg').classList.add('open');
   const j = state.jobs.find(x => x.id === id) || state.selectedDetail;
   if(j) renderInspectorData(j);
-  $('#drawerBg').classList.add('open');
-  $('#drawer').classList.add('open');
-  $('#drawer').setAttribute('aria-hidden', 'false');
   renderDownloads();
+  if(window.OpenDLDock) requestAnimationFrame(() => window.OpenDLDock.onResize());
   await Promise.all([fetchInspectorDetail(id), refreshEvents()]);
 }
 
 function closeInspector(){
   state.selectedId = null;
   state.selectedDetail = null;
-  delete $('#drawer').dataset.jobId;
+  const dock = $('#bottomDock');
+  delete dock.dataset.jobId;
+  dock.classList.remove('open');
+  dock.setAttribute('aria-hidden', 'true');
   $('#drawerBg').classList.remove('open');
-  $('#drawer').classList.remove('open');
-  $('#drawer').setAttribute('aria-hidden', 'true');
   renderDownloads();
 }
+
+/* Update Expired Link Modal */
+function openRefreshUrlModal(){
+  const j = state.selectedDetail || state.jobs.find(x => x.id === state.selectedId);
+  if(!j) return;
+  $('#refreshUrlName').textContent = j.filename || j.id;
+  $('#refreshUrlInput').value = j.url || '';
+  openModal('refreshUrlModal');
+  setTimeout(() => { $('#refreshUrlInput').focus(); $('#refreshUrlInput').select(); }, 60);
+}
+if($('#drUpdateLinkBtn')) $('#drUpdateLinkBtn').addEventListener('click', openRefreshUrlModal);
+if($('#refreshUrlForm')) $('#refreshUrlForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const newUrl = ($('#refreshUrlInput').value || '').trim();
+  if(!state.selectedId || !newUrl) return;
+  try{
+    const r = await api('/api/refresh', {id: state.selectedId, url: newUrl});
+    if(r && r.ok){
+      closeModal('refreshUrlModal');
+      SFX.chime();
+      toast('URL updated — resuming with existing partial data');
+      await pollNow();
+      await fetchInspectorDetail(state.selectedId);
+    } else {
+      toast((r && r.error) || 'Failed to update URL');
+    }
+  }catch(err){ toast(err.message || 'Failed to update URL'); }
+});
+
+/* Smart Error Diagnostic Action Buttons inside #drAlert */
+if($('#drAlert')) $('#drAlert').addEventListener('click', e => {
+  const btn = e.target.closest('[data-diag-act]');
+  if(!btn || !state.selectedId) return;
+  const act = btn.dataset.diagAct;
+  if(act === 'update_url') openRefreshUrlModal();
+  else if(act === 'open_settings'){ SFX.tap(580); navigate('settings'); }
+  else if(act === 'retry') jobAction('retry', state.selectedId);
+});
+
+/* Settings -> Orphaned Temp Files Scanner & Cleaner */
+async function scanOrphans(){
+  const sub = $('#orphansSub'), cleanBtn = $('#cleanOrphansBtn');
+  if(!sub) return;
+  sub.textContent = 'Scanning download folder…';
+  try{
+    const r = await api('/api/orphans');
+    if(r && r.ok && r.data){
+      const cnt = r.data.count || 0;
+      const tot = r.data.total_bytes || 0;
+      if(cnt === 0){
+        sub.textContent = 'Clean — no orphaned temp files found.';
+        if(cleanBtn) cleanBtn.style.display = 'none';
+      } else {
+        sub.textContent = `Found ${cnt} orphaned temp file(s) using ${fmtBytes(tot)}.`;
+        if(cleanBtn) cleanBtn.style.display = 'inline-flex';
+      }
+    }
+  }catch(err){ sub.textContent = err.message || 'Scan failed'; }
+}
+if($('#scanOrphansBtn')) $('#scanOrphansBtn').addEventListener('click', () => { SFX.tap(580); scanOrphans(); });
+if($('#cleanOrphansBtn')) $('#cleanOrphansBtn').addEventListener('click', async () => {
+  try{
+    const r = await api('/api/orphans/cleanup', {});
+    if(r && r.ok){
+      SFX.chime();
+      toast(`Cleaned ${r.removed || 0} orphaned file(s) (${fmtBytes(r.reclaimed_bytes || 0)} reclaimed)`);
+      scanOrphans();
+    }
+  }catch(err){ toast(err.message || 'Cleanup failed'); }
+});
 $('#drClose').addEventListener('click', closeInspector);
 $('#drawerBg').addEventListener('click', closeInspector);
 
@@ -2025,11 +2147,6 @@ async function toggleSequentialMode(){
   }catch(e){ toast(e.message); }
 }
 $('#seqModeBtn').addEventListener('click', toggleSequentialMode);
-$('#barCapSel').addEventListener('change', e => {
-  const v = parseInt(e.target.value, 10) || 0;
-  SFX.tap(v ? 520 : 700);
-  updateConfig({speed_limit: v}, v ? `Global speed cap: ${fmtSpeed(v)}` : 'Global speed cap lifted');
-});
 
 /* ═════════════ Queues, Schedules, Events & Settings Handlers ═════════════ */
 function openQueueModal(q=null){
@@ -2312,6 +2429,8 @@ async function saveAndConnectToken(raw){
       toast((r && r.error) || 'Invalid daemon token');
       return false;
     }
+    manualSignedOut = false;
+    autoLocalAuthAttempted = false;
     lastRotatedToken = '';
     if($('#tokenInput')) $('#tokenInput').value = '';
     if($('#authTokenInput')) $('#authTokenInput').value = '';
@@ -2337,6 +2456,7 @@ $('#applyTokenBtn').addEventListener('click', async () => {
 if($('#logoutBtn')) $('#logoutBtn').addEventListener('click', async () => {
   try{
     await api('/api/auth/logout', {});
+    manualSignedOut = true;
     lastRotatedToken = '';
     if($('#tokenInput')) $('#tokenInput').value = '';
     setConnState('auth', 'Signed out — enter daemon token to reconnect');
@@ -2543,7 +2663,7 @@ document.addEventListener('webkitfullscreenchange', updateFullscreenUI);
 /* Keyboard Shortcuts */
 addEventListener('keydown', e => {
   if(e.key === 'Escape'){
-    ['addModal','queueModal','schedModal','authModal','confirmModal'].forEach(closeModal);
+    ['addModal','queueModal','schedModal','authModal','confirmModal','refreshUrlModal'].forEach(closeModal);
     closeMoreMenu();
     closeCtxMenu();
     if(state.selectedId) closeInspector();
@@ -2615,6 +2735,7 @@ async function pollNow(){
     const data = (snap && snap.ok && snap.data) ? snap.data : null;
     if(!data) return;
     setConnState('ok', 'Daemon live');
+    autoLocalAuthAttempted = false;
     state.stats = data.stats || state.stats;
     state.jobs = (data.jobs || []).slice();
     if(data.config) Object.assign(state.config, data.config);
@@ -2650,6 +2771,14 @@ async function pollNow(){
     }
   }catch(e){
     const needAuth = e.code === 401;
+    if(needAuth && !manualSignedOut && !autoLocalAuthAttempted && isLocalLoopbackPage()){
+      autoLocalAuthAttempted = true;
+      try{
+        await fetch('/', {credentials:'same-origin', cache:'no-store'});
+        pollingInFlight = false;
+        return await pollNow();
+      }catch(_){}
+    }
     setConnState(needAuth ? 'auth' : 'offline', e.message);
     if(needAuth && !state.authModalShown){
       state.authModalShown = true;
@@ -2677,7 +2806,8 @@ let pollTimer = null;
 function schedulePoll(){
   clearTimeout(pollTimer);
   const hasActive = (state.stats.active || 0) > 0;
-  const delay = document.hidden ? 3000 : (hasActive ? 650 : 1400);
+  const dockLive = Boolean(state.selectedId && !state.dockMinimized && hasActive);
+  const delay = document.hidden ? 3000 : (dockLive ? 550 : (hasActive ? 700 : 1500));
   pollTimer = setTimeout(async () => {
     if(!document.hidden && state.polling){
       await pollNow();
@@ -2711,9 +2841,10 @@ function animWave(){
   wavePhase -= 0.14;
   for(const j of state.jobs){
     if(j.status === 'active'){
-      const target = Math.min(100, Math.max(0, Number(j.progress) || 0));
+      const isStream = !(Number(j.total) > 0);
+      const target = isStream ? 100 : Math.min(100, Math.max(0, Number(j.progress) || 0));
       const cur = state.visualPct.get(j.id) ?? target;
-      const next = cur + (target - cur) * 0.18;
+      const next = isStream ? 100 : (cur + (target - cur) * 0.18);
       state.visualPct.set(j.id, next);
       const path = document.querySelector(`.dl-wave[data-wid="${CSS.escape(j.id)}"]`);
       if(path) path.setAttribute('d', wavePath(next, true));
@@ -2750,6 +2881,10 @@ if(_snailBtn){
 }
 
 /* Boot */
+if(window.OpenDLDock) window.OpenDLDock.init();
+else {
+  setTimeout(() => toast('OpenDL was updated — restart "opendl web" to load the new Bottom Dock UI', 'OK'), 400);
+}
 applyTheme(state.themeIdx);
 applySpotlight(state.spotlight);
 $('#swAudio').classList.toggle('on', SFX.isEnabled());

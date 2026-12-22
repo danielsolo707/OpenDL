@@ -5,12 +5,58 @@ import os
 import re
 import socket
 from dataclasses import dataclass
+from email.header import decode_header
 from typing import Optional
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse, unquote
-from urllib.request import Request, HTTPRedirectHandler
+from urllib.parse import unquote, unquote_to_bytes, urlparse
+from urllib.request import HTTPRedirectHandler, Request
 
-from .net import DEFAULT_USER_AGENT, build_safe_opener, ssl_context_for
+from .net import DEFAULT_USER_AGENT, build_safe_opener, normalize_iri, ssl_context_for
+
+_MIME_EXT_MAP = {
+    "application/pdf": ".pdf",
+    "application/zip": ".zip",
+    "application/x-zip-compressed": ".zip",
+    "application/gzip": ".gz",
+    "application/x-gzip": ".gz",
+    "application/x-tar": ".tar",
+    "application/x-7z-compressed": ".7z",
+    "application/x-rar-compressed": ".rar",
+    "application/vnd.rar": ".rar",
+    "application/x-xz": ".xz",
+    "application/zstd": ".zst",
+    "application/x-bzip2": ".bz2",
+    "application/x-iso9660-image": ".iso",
+    "application/vnd.debian.binary-package": ".deb",
+    "application/x-rpm": ".rpm",
+    "application/vnd.android.package-archive": ".apk",
+    "application/x-msdownload": ".exe",
+    "application/x-msi": ".msi",
+    "application/x-apple-diskimage": ".dmg",
+    "application/json": ".json",
+    "application/xml": ".xml",
+    "application/wasm": ".wasm",
+    "application/epub+zip": ".epub",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "video/x-matroska": ".mkv",
+    "video/quicktime": ".mov",
+    "audio/mpeg": ".mp3",
+    "audio/ogg": ".ogg",
+    "audio/flac": ".flac",
+    "audio/wav": ".wav",
+    "audio/mp4": ".m4a",
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/svg+xml": ".svg",
+    "text/csv": ".csv",
+    "text/plain": ".txt",
+}
 
 
 @dataclass
@@ -45,19 +91,66 @@ def sanitize_filename(name: str) -> str:
     return name[:255].rstrip(" .") or "download"
 
 
+def _decode_rfc2047(raw: str) -> str:
+    if "=?" not in raw or "?=" not in raw:
+        return raw
+    try:
+        parts = decode_header(raw)
+        out: list[str] = []
+        for chunk, enc in parts:
+            if isinstance(chunk, bytes):
+                out.append(chunk.decode(enc or "utf-8", errors="replace"))
+            else:
+                out.append(str(chunk))
+        return "".join(out)
+    except Exception:
+        return raw
+
+
+def _infer_ext_from_content_type(content_type: Optional[str]) -> str:
+    if not content_type:
+        return ""
+    mime = str(content_type).split(";", 1)[0].strip().lower()
+    return _MIME_EXT_MAP.get(mime, "")
+
+
 def _filename_from_headers(headers, url: str) -> Optional[str]:
     cd = headers.get("Content-Disposition") or headers.get("content-disposition")
+    ct = headers.get("Content-Type") or headers.get("content-type")
     if cd:
-        m = re.search(r"filename\*=(?:UTF-8|utf-8|iso-8859-1)'[^']*'([^;\"]+)", cd, re.I)
+        # 1) RFC 5987 filename*=charset'lang'value (any charset)
+        m = re.search(r"filename\*\s*=\s*([^'\s;]+)'[^']*'\s*\"?([^;\"]+)\"?", cd, re.I)
         if m:
-            return sanitize_filename(m.group(1).strip().strip('"'))
-        m = re.search(r'filename="?([^";]+)"?', cd, re.I)
+            charset = (m.group(1) or "utf-8").strip()
+            val = m.group(2).strip().strip('"')
+            try:
+                decoded = unquote_to_bytes(val).decode(charset, errors="replace")
+            except LookupError:
+                decoded = unquote(val)
+            return sanitize_filename(decoded)
+        # 2) Quoted filename="..."
+        m = re.search(r'filename\s*=\s*"((?:\\.|[^"\\])+)"', cd, re.I)
         if m:
-            return sanitize_filename(m.group(1))
+            raw_fn = re.sub(r'\\(.)', r'\1', m.group(1)).strip()
+            return sanitize_filename(_decode_rfc2047(raw_fn))
+        # 3) Unquoted filename=... (may contain spaces up to `;`)
+        m = re.search(r"filename\s*=\s*([^;]+)", cd, re.I)
+        if m:
+            raw_fn = m.group(1).strip().strip('"').strip("'")
+            if raw_fn:
+                return sanitize_filename(_decode_rfc2047(raw_fn))
     path = urlparse(url).path
     base = path.rsplit("/", 1)[-1]
     if base:
-        return sanitize_filename(base)
+        fn = sanitize_filename(base)
+        if "." not in fn:
+            ext = _infer_ext_from_content_type(ct)
+            if ext:
+                fn = sanitize_filename(fn + ext)
+        return fn
+    ext = _infer_ext_from_content_type(ct)
+    if ext:
+        return sanitize_filename("download" + ext)
     return None
 
 
@@ -104,6 +197,7 @@ class _SafeRedirectHandler(HTTPRedirectHandler):
         self.blocked_target: Optional[str] = None
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        newurl = normalize_iri(newurl)
         scheme = urlparse(newurl).scheme.lower()
         if scheme not in ("http", "https"):
             self.blocked_target = newurl
@@ -158,6 +252,7 @@ def probe(
 ) -> ProbeInfo:
     import time
 
+    url = normalize_iri(url)
     base_headers = _default_probe_headers(dict(headers or {}))
     req_headers = auth.headers_for(url, base_headers) if (auth is not None and hasattr(auth, "headers_for")) else dict(base_headers)
     proxy = auth.proxy_for(url) if (auth is not None and hasattr(auth, "proxy_for")) else None
@@ -245,6 +340,19 @@ def probe(
                 if redir_handler2.blocked_target:
                     info.blocked_redirect = redir_handler2.blocked_target
                     return info
+                # Genuine zero-byte file returns HTTP 416 `Content-Range: bytes */0` for `Range: bytes=0-0`.
+                if exc.code == 416 and exc.headers is not None:
+                    cr416 = exc.headers.get("Content-Range") or ""
+                    m416 = re.match(r"\s*bytes\s+\*/(\d+)\s*$", cr416, re.I)
+                    if m416 and int(m416.group(1)) == 0:
+                        info.size = 0
+                        info.supports_ranges = True
+                        if not info.content_type:
+                            info.content_type = exc.headers.get("Content-Type")
+                        if not info.filename:
+                            info.filename = _filename_from_headers(exc.headers, info.final_url)
+                        got_get_http = True
+                        break
                 got_get_http = not _is_transient_probe_error(exc)
                 get_transient = _is_transient_probe_error(exc)
             except Exception as exc:

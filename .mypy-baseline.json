@@ -16,6 +16,7 @@
     "opendl/core/scheduler.py",
     "opendl/core/secrets.py",
     "opendl/core/store.py",
+    "opendl/core/transfer.py",
     "opendl/engine/hls.py",
     "opendl/engine/http.py",
     "opendl/engine/qbittorrent.py",

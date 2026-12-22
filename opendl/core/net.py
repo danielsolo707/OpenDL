@@ -7,15 +7,218 @@ import http.client
 import ipaddress
 import math
 import os
+import re
 import socket
 import ssl
 import struct
+import threading
 import time
 import urllib.request
 from typing import Any, Optional
-from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlparse, urlunparse
 
 DEFAULT_USER_AGENT = "OpenDL/0.1"
+_UNESCAPED_PCT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+_FAMILY_CACHE_LOCK = threading.Lock()
+_FAMILY_CACHE: dict[str, tuple[int, float]] = {}
+_FAMILY_CACHE_TTL = 300.0
+
+
+def normalize_iri(url: str) -> str:
+    """Normalize an IRI/URL so spaces, Unicode hosts/paths, and raw brackets are valid ASCII HTTP URLs.
+
+    Preserves existing `%XX` escapes without double-encoding, encodes raw `%`, spaces, `[`/`]`,
+    and non-ASCII characters in path/query, and Punycode-encodes internationalized hostnames.
+    """
+    raw = str(url or "").strip().replace("\r", "").replace("\n", "")
+    if not raw or "://" not in raw:
+        return raw
+    try:
+        p = urlparse(raw)
+    except ValueError:
+        return raw
+    scheme = (p.scheme or "").lower()
+    if scheme not in ("http", "https", "ftp", "sftp"):
+        return raw
+
+    netloc = p.netloc
+    try:
+        host = p.hostname
+        if host:
+            try:
+                host.encode("ascii")
+                ascii_host = host
+            except UnicodeEncodeError:
+                ascii_host = host.encode("idna").decode("ascii")
+            if ":" in ascii_host and not ascii_host.startswith("["):
+                ascii_host = f"[{ascii_host}]"
+            userinfo = ""
+            if p.username is not None:
+                u = quote(_UNESCAPED_PCT_RE.sub("%25", p.username), safe="-._~!$&'()*+,;=%")
+                if p.password is not None:
+                    pw = quote(_UNESCAPED_PCT_RE.sub("%25", p.password), safe="-._~!$&'()*+,;=%")
+                    userinfo = f"{u}:{pw}@"
+                else:
+                    userinfo = f"{u}@"
+            port_part = f":{p.port}" if p.port is not None else ""
+            netloc = f"{userinfo}{ascii_host}{port_part}"
+    except Exception:
+        netloc = p.netloc
+
+    path = quote(_UNESCAPED_PCT_RE.sub("%25", p.path or ""), safe="/:@!$&'()*+,;=-._~%")
+    params = quote(_UNESCAPED_PCT_RE.sub("%25", p.params or ""), safe="/:@!$&'()*+,;=-._~%")
+    query = quote(_UNESCAPED_PCT_RE.sub("%25", p.query or ""), safe="/:@!$&'()*+,;=-._~?%=#")
+    frag = quote(_UNESCAPED_PCT_RE.sub("%25", p.fragment or ""), safe="/:@!$&'()*+,;=-._~?%=")
+    return urlunparse((scheme, netloc, path, params, query, frag))
+
+
+def _remember_family(host: str, family: int) -> None:
+    if not host:
+        return
+    with _FAMILY_CACHE_LOCK:
+        if len(_FAMILY_CACHE) > 256:
+            now = time.monotonic()
+            stale = [k for k, (_, exp) in _FAMILY_CACHE.items() if exp <= now]
+            for k in stale:
+                _FAMILY_CACHE.pop(k, None)
+        _FAMILY_CACHE[host.lower()] = (family, time.monotonic() + _FAMILY_CACHE_TTL)
+
+
+def _cached_family(host: str) -> Optional[int]:
+    if not host:
+        return None
+    with _FAMILY_CACHE_LOCK:
+        entry = _FAMILY_CACHE.get(host.lower())
+        if entry is None:
+            return None
+        fam, exp = entry
+        if time.monotonic() > exp:
+            _FAMILY_CACHE.pop(host.lower(), None)
+            return None
+        return fam
+
+
+def create_connection_fast(
+    address: tuple[str, int],
+    timeout: Any = None,
+    source_address: Optional[tuple[str, int]] = None,
+    *,
+    happy_eyeballs_delay: float = 0.25,
+) -> socket.socket:
+    """Connect with lightweight Happy Eyeballs (RFC 8305) to avoid 20-30s stalls on broken IPv6 routes."""
+    host, port = address
+    raw_t = timeout
+    eff_t: Optional[float] = None if (raw_t is None or raw_t is getattr(socket, "_GLOBAL_DEFAULT_TIMEOUT", None)) else float(raw_t)
+
+    # Fast path for loopback / IP literals: no dual-stack racing needed.
+    if is_loopback_host(host):
+        return socket.create_connection((host, port), timeout=eff_t, source_address=source_address)
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return socket.create_connection((host, port), timeout=eff_t, source_address=source_address)
+    except ValueError:
+        pass
+
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    if not infos:
+        raise OSError(f"getaddrinfo returned empty list for {host}:{port}")
+
+    v4 = [info for info in infos if info[0] == socket.AF_INET]
+    v6 = [info for info in infos if info[0] == socket.AF_INET6]
+
+    # Single-stack host: connect directly with standard semantics.
+    if not v4 or not v6:
+        last_err: Optional[OSError] = None
+        for af, socktype, proto, _canon, sa in infos:
+            s: Optional[socket.socket] = None
+            try:
+                s = socket.socket(af, socktype, proto)
+                if eff_t is not None:
+                    s.settimeout(eff_t)
+                if source_address:
+                    s.bind(source_address)
+                s.connect(sa)
+                _remember_family(host, af)
+                return s
+            except OSError as exc:
+                last_err = exc
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+        raise last_err or OSError(f"could not connect to {host}:{port}")
+
+    # Dual-stack host: prefer recently working family, race alternate family after `happy_eyeballs_delay`.
+    pref = _cached_family(host)
+    primary = v4 if pref == socket.AF_INET else v6
+    secondary = v6 if pref == socket.AF_INET else v4
+
+    lock = threading.Lock()
+    done_ev = threading.Event()
+    winner: list[Optional[socket.socket]] = [None]
+    winner_fam: list[int] = [0]
+    errs: list[OSError] = []
+
+    def _attempt(candidates: list[Any], start_delay: float) -> None:
+        if start_delay > 0.0 and done_ev.wait(start_delay):
+            return
+        for af, socktype, proto, _canon, sa in candidates:
+            if done_ev.is_set():
+                return
+            s: Optional[socket.socket] = None
+            try:
+                s = socket.socket(af, socktype, proto)
+                if eff_t is not None:
+                    s.settimeout(eff_t)
+                if source_address:
+                    s.bind(source_address)
+                s.connect(sa)
+                with lock:
+                    if winner[0] is None:
+                        winner[0] = s
+                        winner_fam[0] = af
+                        done_ev.set()
+                        return
+                try:
+                    s.close()
+                except OSError:
+                    pass
+                return
+            except OSError as exc:
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+                with lock:
+                    errs.append(exc)
+
+    t1 = threading.Thread(target=_attempt, args=(primary, 0.0), daemon=True)
+    t2 = threading.Thread(target=_attempt, args=(secondary, max(0.05, float(happy_eyeballs_delay))), daemon=True)
+    t1.start()
+    t2.start()
+
+    wait_cap = (eff_t + 1.0) if eff_t is not None else 35.0
+    deadline = time.monotonic() + wait_cap
+    while not done_ev.is_set():
+        if not t1.is_alive() and not t2.is_alive():
+            break
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        done_ev.wait(min(0.05, rem))
+
+    with lock:
+        sock = winner[0]
+        fam = winner_fam[0]
+        first_err = errs[0] if errs else None
+    if sock is not None:
+        _remember_family(host, fam)
+        return sock
+    if first_err is not None:
+        raise first_err
+    raise TimeoutError(f"timed out connecting to {host}:{port}")
 
 
 class ProxyConnectError(OSError):
@@ -428,8 +631,10 @@ def open_http_connect_socket(
         status_line = head.splitlines()[0] if head else ""
         parts = status_line.split(None, 2)
         code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        if code == 407:
+            raise ProxyConnectError(f"HTTP 407 Proxy Authentication Required for {target}: {status_line}")
         if code != 200:
-            raise OSError(f"HTTP CONNECT proxy failed for {target}: {status_line or 'empty response'}")
+            raise ProxyConnectError(f"HTTP CONNECT proxy failed for {target}: {status_line or 'empty response'}")
         return sock
     except Exception:
         try:
@@ -468,16 +673,16 @@ class ProxiedHTTPConnection(http.client.HTTPConnection):
         self._http_proxy_active = False
 
     def connect(self):
-        if not self._proxy_url:
-            super().connect()
-            return
-        scheme, phost, pport, _u, _p = _proxy_host_port_creds(self._proxy_url)
         raw_t = self.timeout
         t: float = 30.0 if (raw_t is _DEFAULT_SOCKET_TIMEOUT or raw_t is None) else float(raw_t)
         src_addr = getattr(self, "source_address", None)
+        if not self._proxy_url:
+            self.sock = create_connection_fast((self.host, self.port), timeout=t, source_address=src_addr)
+            return
+        scheme, phost, pport, _u, _p = _proxy_host_port_creds(self._proxy_url)
         if scheme in ("http", "https"):
             try:
-                sock = socket.create_connection((phost, pport), timeout=t, source_address=src_addr)
+                sock = create_connection_fast((phost, pport), timeout=t, source_address=src_addr)
                 if scheme == "https":
                     ctx = ssl.create_default_context()
                     sock = ctx.wrap_socket(sock, server_hostname=phost)
@@ -488,14 +693,14 @@ class ProxiedHTTPConnection(http.client.HTTPConnection):
                 if not self._allow_direct_fallback:
                     raise
                 self._http_proxy_active = False
-                super().connect()
+                self.sock = create_connection_fast((self.host, self.port), timeout=t, source_address=src_addr)
                 return
         try:
             self.sock = open_proxied_socket(self.host, self.port, self._proxy_url, timeout=t)
         except ProxyConnectError:
             if not self._allow_direct_fallback:
                 raise
-            super().connect()
+            self.sock = create_connection_fast((self.host, self.port), timeout=t, source_address=src_addr)
 
     def putrequest(self, method, url, skip_host=False, skip_accept_encoding=False):
         if self._proxy_url and self.sock is None:
@@ -524,18 +729,18 @@ class ProxiedHTTPSConnection(http.client.HTTPSConnection):
         self._allow_direct_fallback = allow_direct_fallback
 
     def connect(self):
-        if not self._proxy_url:
-            super().connect()
-            return
         raw_t = self.timeout
         t: float = 30.0 if (raw_t is _DEFAULT_SOCKET_TIMEOUT or raw_t is None) else float(raw_t)
         src_addr = getattr(self, "source_address", None)
-        try:
-            raw_sock = open_proxied_socket(self.host, self.port, self._proxy_url, timeout=t)
-        except ProxyConnectError:
-            if not self._allow_direct_fallback:
-                raise
-            raw_sock = socket.create_connection((self.host, self.port), timeout=t, source_address=src_addr)
+        if not self._proxy_url:
+            raw_sock = create_connection_fast((self.host, self.port), timeout=t, source_address=src_addr)
+        else:
+            try:
+                raw_sock = open_proxied_socket(self.host, self.port, self._proxy_url, timeout=t)
+            except ProxyConnectError:
+                if not self._allow_direct_fallback:
+                    raise
+                raw_sock = create_connection_fast((self.host, self.port), timeout=t, source_address=src_addr)
         try:
             ctx = getattr(self, "_context", None) or ssl.create_default_context()
             self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)

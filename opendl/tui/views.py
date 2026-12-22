@@ -6,18 +6,29 @@ import json
 import os
 import shutil
 import time
-from typing import Optional
+from typing import Any, Optional
 
+from ..core.errors import classify_error
 from ..core.model import Schedule, Status, priority_label
 from ..core.scheduler import next_fire_for
+from ..core.transfer import (
+    BLOCK_ACTIVE,
+    BLOCK_DONE,
+    BLOCK_PARTIAL,
+    BLOCK_PREALLOC,
+    BLOCK_RETRYING,
+    compute_block_map,
+    telemetry_from_disk,
+)
 from .modals import hit_style, pill, render_modal_rich
 from .widgets import (
     _SORT_SHORT,
     _SORT_WORDS,
     _STATUS_ICON,
     _STATUS_STYLE,
-    _THEMES,
+    _resolve_tui_palette,
     _bar,
+    _stream_bar,
     _choose_download_columns,
     _common_display_suffix,
     _eta_of,
@@ -29,6 +40,7 @@ from .widgets import (
     _sparkline,
     _truncate_middle,
     _ui_btn,
+    _unicode_bar_safe,
 )
 
 try:
@@ -227,41 +239,59 @@ def _build_footer_bar(state, mgr, stats: dict, accent2: str, width: int) -> tupl
     return bar, 2
 
 
-def _build_header_panel(mgr, state, stats: dict, theme: str, accent2: str, width: int, spark: str = "") -> "Panel":
-    """Compact single-line header: brand + clickable view tabs on left, speed + single mode indicator on right."""
+def _build_header_panel(
+    mgr,
+    state,
+    stats: dict,
+    theme: str,
+    accent2: str,
+    width: int,
+    spark: str = "",
+    pal: Optional[dict[str, str]] = None,
+) -> "Panel":
+    """Compact single-line Sea Glass header: brand + clickable pill tabs on left, speed + mode on right."""
+    p = pal or _resolve_tui_palette("abyssal")
     inner = max(40, width - 4)
     grid = Table.grid(expand=True)
     grid.add_column(justify="left", ratio=1, no_wrap=True)
     grid.add_column(justify="right", no_wrap=True)
 
     left = Text()
-    left.append("◆ OpenDL", style=f"bold {theme}")
+    left.append("◆ ", style=f"bold {accent2}")
+    left.append("Open", style=f"bold {p['ink']}")
+    left.append("DL", style=f"bold {theme}")
     left.append("   " if inner >= 86 else "  ")
 
-    sep = " · " if inner >= 86 else " "
+    sep = " " if inner >= 86 else " "
     for idx, v in enumerate(_VIEWS):
         is_cur = (v == state.view)
-        lbl = v.title()
-        st = f"bold {theme} underline" if is_cur else "grey58"
+        lbl = f" {v.title()} " if is_cur else v.title()
+        st = f"bold {accent2} on {p['surface_hi']}" if is_cur else p["muted"]
         left.append_text(pill(lbl, ("tab", v), style=st))
         if idx < len(_VIEWS) - 1:
-            left.append(sep, style="grey35")
+            left.append(" · " if (inner >= 86 and not is_cur) else sep, style=p["border"])
 
     spd = float(stats.get("downloading_bytes_per_sec") or 0.0)
-    spd_style = f"bold {accent2}" if spd > 0 else "grey62"
+    spd_style = f"bold {accent2}" if spd > 0 else p["muted"]
     right = Text()
     if spark and inner >= 112:
         right.append(spark + "  ", style=accent2)
-    right.append("↓ ", style="grey54")
+    right.append("↓ ", style=p["muted"])
     right.append(f"{_human(spd)}/s", style=spd_style)
     right.append("  ")
     if mgr.max_concurrent == 1:
-        right.append_text(pill("SEQ 1-BY-1", ("key", "s"), style="bold #d29922"))
+        right.append_text(pill(" SEQ 1-BY-1 ", ("key", "s"), style=p["pill_missing"]))
     else:
-        right.append_text(pill(f"conc {mgr.max_concurrent}", ("key", "s"), style="grey62"))
+        right.append_text(pill(f" conc {mgr.max_concurrent} ", ("key", "s"), style=f"{p['muted']} on {p['surface_hi']}"))
 
     grid.add_row(left, right)
-    return Panel(grid, border_style="grey35", box=box.ROUNDED, padding=(0, 1))
+    return Panel(
+        grid,
+        border_style=p["border"],
+        style=f"{p['ink']} on {p['surface']}",
+        box=box.ROUNDED,
+        padding=(0, 1),
+    )
 
 
 def _build_filter_bar(state, all_jobs: list, accent2: str, pane_width: int) -> "Table | Text":
@@ -377,18 +407,149 @@ def _job_segment_pcts(job) -> list:
     return out
 
 
+def _get_job_transfer(mgr, job) -> dict:
+    """Fetch live in-memory telemetry from manager/daemon, falling back cleanly to disk."""
+    if mgr is not None and hasattr(mgr, "get_transfer_telemetry"):
+        try:
+            snap = mgr.get_transfer_telemetry(job.id)
+            if isinstance(snap, dict):
+                return snap
+        except Exception:
+            pass
+    if isinstance(getattr(job, "transfer", None), dict):
+        return job.transfer
+    return telemetry_from_disk(
+        getattr(job, "dest", None),
+        total=int(getattr(job, "total", 0) or 0),
+        downloaded=int(getattr(job, "downloaded", 0) or 0),
+        status=job.status.value,
+        max_connections=int(getattr(job, "connections", 4) or 4),
+        protocol=str(getattr(job, "protocol", "http") or "http"),
+        backend=str(getattr(job, "backend", "auto") or "auto"),
+    )
+
+
+def _inspector_progress(mgr, job, insp_w: int, accent2: str):
+    """FDM-style high-density 2D block map grid in TUI with Sea Glass colors and streaming mode."""
+    tr = _get_job_transfer(mgr, job)
+    cols = max(16, min(34, insp_w - 6))
+    rows = 7
+    total = int(tr.get("total") or getattr(job, "total", 0) or 0)
+    dl = int(tr.get("downloaded") or getattr(job, "downloaded", 0) or 0)
+    alloc = int(tr.get("allocated_bytes") or 0)
+    mode = str(tr.get("mode") or ("single" if total > 0 else "stream_unknown"))
+    bmap = compute_block_map(
+        tr.get("spans") or [],
+        total,
+        cols * rows,
+        downloaded=dl,
+        allocated_bytes=alloc,
+        mode=mode,
+        bitfield_hex=tr.get("bitfield"),
+        bitfield_pieces=int(tr.get("bitfield_pieces") or 0),
+        completed=(job.status == Status.COMPLETED),
+    )
+    use_uni = _unicode_bar_safe()
+    pulse = (int(time.time() * 4) % 2) == 0
+    done_ch = "■" if use_uni else "#"
+    act_ch = "▓" if use_uni else "@"
+    part_ch = "▪" if use_uni else "+"
+    pre_ch = "▫" if use_uni else ":"
+    pend_ch = "░" if use_uni else "."
+    done_st = "#4ea864" if job.status == Status.COMPLETED else accent2
+    act_st = f"bold {accent2}" if pulse else "bold white"
+
+    blocks = bmap["blocks"]
+    lines: list[Any] = []
+    for r in range(rows):
+        row_txt = Text()
+        base = r * cols
+        for c in range(cols):
+            st_b = blocks[base + c]
+            if st_b == BLOCK_DONE:
+                row_txt.append(done_ch, style=done_st)
+            elif st_b == BLOCK_ACTIVE:
+                row_txt.append(act_ch, style=act_st)
+            elif st_b == BLOCK_RETRYING:
+                row_txt.append(part_ch, style="bold #f85149")
+            elif st_b == BLOCK_PARTIAL:
+                row_txt.append(part_ch, style="sky_blue3")
+            elif st_b == BLOCK_PREALLOC:
+                row_txt.append(pre_ch, style="grey42")
+            else:
+                row_txt.append(pend_ch, style="grey30")
+        lines.append(row_txt)
+
+    act_c = int(tr.get("active_connections") or 0)
+    max_c = int(tr.get("max_connections") or getattr(job, "connections", 1) or 1)
+    rng_flag = tr.get("supports_ranges")
+    rng_txt = "yes" if rng_flag is True else ("no" if rng_flag is False else "?")
+    cell_sz = _human(bmap["block_size"]) if bmap.get("block_size") else "-"
+    lines.append(Text(""))
+    lines.append(Text(
+        f"Blocks {bmap['done_blocks']}/{bmap['total_blocks']} · Cell {cell_sz} · Conns {act_c}/{max_c} · Range {rng_txt}",
+        style="grey74",
+    ))
+    leg = Text()
+    leg.append(f"{done_ch} done  ", style=done_st)
+    leg.append(f"{act_ch} active  ", style=f"bold {accent2}")
+    leg.append(f"{part_ch} part  ", style="sky_blue3")
+    leg.append(f"{pend_ch} pend", style="grey46")
+    lines.append(leg)
+
+    note = tr.get("state_note") or (
+        f"Streaming · {_human(dl)} received · no Content-Length"
+        if (bmap.get("streaming") and (job.status == Status.ACTIVE or dl > 0))
+        else (tr.get("single_reason") if (max_c > 1 and act_c <= 1) else "")
+    )
+    if note:
+        lines.append(Text(str(note), style="#d29922" if tr.get("waiting_network") or bmap.get("streaming") else "dim"))
+    return Group(*lines)
+
+
+def _inspector_conns(mgr, job, insp_w: int, accent2: str):
+    """FDM-style live Connections table in TUI Inspector."""
+    tr = _get_job_transfer(mgr, job)
+    conns = tr.get("connections") or []
+    items: list[Any] = []
+    reason = tr.get("state_note") or tr.get("single_reason")
+    if reason:
+        items.append(Text(str(reason), style="#d29922" if tr.get("waiting_network") else "dim"))
+        items.append(Text(""))
+    if not conns:
+        msg = (
+            "Completed — no active connections."
+            if job.status == Status.COMPLETED
+            else ("Paused — resume to inspect live connections." if job.status == Status.PAUSED else "No active connections yet.")
+        )
+        items.append(Text(msg, style="dim"))
+        return Group(*items)
+
+    tbl = Table(expand=True, header_style="bold grey62", box=box.SIMPLE, padding=(0, 1), collapse_padding=True)
+    tbl.add_column("#", width=3, no_wrap=True)
+    tbl.add_column("State", width=11, no_wrap=True)
+    tbl.add_column("Range", ratio=1, no_wrap=True)
+    tbl.add_column("Speed", width=9, justify="right", no_wrap=True)
+    for c in conns[:10]:
+        s = int(c.get("start") or 0)
+        e = int(c.get("end") if c.get("end") is not None else -1)
+        rng_s = f"{_human(s)}-{_human(e)}" if e >= s else f"{_human(s)}-∞"
+        spd = float(c.get("speed") or 0.0)
+        st_s = str(c.get("state") or "idle").lower()
+        st_col = accent2 if st_s == "downloading" else ("#4ea864" if st_s == "done" else ("#f85149" if st_s == "retrying" else "grey62"))
+        tbl.add_row(
+            f"#{c.get('id', '?')}",
+            Text(st_s, style=st_col),
+            Text(rng_s, style="grey74"),
+            Text(f"{_human(spd)}/s" if spd > 0 else "—", style=accent2 if spd > 0 else "dim"),
+        )
+    items.append(tbl)
+    return Group(*items)
+
+
 def _inspector_segments(job, bar_w: int, accent2: str):
-    segs = _job_segment_pcts(job)
-    if not segs:
-        return Text("No segment metadata on disk yet (.opendl).", style="dim")
-    tbl = Table.grid(padding=(0, 1), expand=True)
-    tbl.add_column(width=7, style="dim")
-    tbl.add_column(ratio=1)
-    for i, pct in enumerate(segs[:8], 1):
-        tbl.add_row(f"Seg {i}", _bar(pct, width=max(8, bar_w), color=accent2, show_pct=True))
-    if len(segs) > 8:
-        tbl.add_row("", Text(f"+{len(segs) - 8} more segments", style="dim"))
-    return tbl
+    """Backward-compatible wrapper around _inspector_progress."""
+    return _inspector_progress(None, job, max(36, bar_w + 20), accent2)
 
 
 def _inspector_events(mgr, job, accent2: str):
@@ -415,7 +576,7 @@ def _inspector_events(mgr, job, accent2: str):
     return tbl
 
 
-def _inspector_overview_rows(sj, state, accent2: str, val_width: int, bar_w: int) -> list[tuple[str, object]]:
+def _inspector_overview_rows(sj, state, accent2: str, val_width: int, bar_w: int, transfer: Optional[dict] = None) -> list[tuple[str, object]]:
     """Build status-aware Inspector rows, hiding meaningless/default fields and middle-truncating long values."""
     st = sj.status.value
     disp_st = _job_display_status(sj)
@@ -431,10 +592,12 @@ def _inspector_overview_rows(sj, state, accent2: str, val_width: int, bar_w: int
     q_prio_val = Text.assemble((f"{sj.queue} · ", "grey74"), (prio_lbl, prio_style))
 
     if st == "active":
+        is_stream = not sj.total
+        prog_bar = _stream_bar(width=bar_w, color=accent2) if is_stream else _bar(sj.progress, width=bar_w, color=accent2)
         rows.append((
             "Progress",
             Text.assemble(
-                _bar(sj.progress, width=bar_w, color=accent2),
+                prog_bar,
                 ("  ", ""),
                 (f"{_human(sj.downloaded)} / {_human(sj.total) if sj.total else '?'}", "grey74"),
             ),
@@ -447,7 +610,10 @@ def _inspector_overview_rows(sj, state, accent2: str, val_width: int, bar_w: int
         if sl_val:
             rows.append(("Limit", f"{_human(sl_val)}/s"))
         rows.append(("Queue/Prio", q_prio_val))
-        rows.append(("Engine", f"{sj.backend} · {sj.protocol} · {getattr(sj, 'connections', 4)} conns"))
+        max_c = int(getattr(sj, "connections", 4) or 4)
+        act_c = int(transfer.get("active_connections") or 0) if isinstance(transfer, dict) else 0
+        conns_lbl = f"{act_c}/{max_c} conns" if isinstance(transfer, dict) else f"{max_c} conns"
+        rows.append(("Engine", f"{sj.backend} · {sj.protocol} · {conns_lbl}"))
 
     elif st in ("paused", "queued"):
         rows.append(("Status", Text(f"{_STATUS_ICON.get(st, '')} {st}", style=st_col)))
@@ -501,7 +667,12 @@ def _inspector_overview_rows(sj, state, accent2: str, val_width: int, bar_w: int
     elif st == "failed":
         rows.append(("Status", Text(f"{_STATUS_ICON['failed']} failed", style="bold #f85149")))
         if sj.error:
-            rows.append(("Error", Text(str(sj.error), style="bold #f85149")))
+            diag = getattr(sj, "error_info", None) or classify_error(sj.error)
+            if isinstance(diag, dict) and diag.get("title"):
+                rows.append(("Cause", Text(str(diag["title"]), style="bold #f85149")))
+                if diag.get("next_step"):
+                    rows.append(("Next step", Text(str(diag["next_step"]), style="#d29922")))
+            rows.append(("Error", Text(str(sj.error), style="dim #f85149")))
         rc = getattr(sj, "retry_count", 0) or 0
         if rc > 0:
             rows.append(("Retries", str(rc)))
@@ -578,15 +749,25 @@ def _inspector_actions_grid(sj, accent2: str) -> "Table":
     return acts
 
 
-def _build_inspector_panel(mgr, state, theme: str, accent2: str, width: int, filtered_jobs_fn) -> "Panel":
+def _build_inspector_panel(
+    mgr,
+    state,
+    theme: str,
+    accent2: str,
+    width: int,
+    filtered_jobs_fn,
+    pal: Optional[dict[str, str]] = None,
+) -> "Panel":
+    p = pal or _resolve_tui_palette("abyssal")
+    p_style = f"{p['ink']} on {p['surface']}"
     insp_focused = (state.focus == "inspector")
-    b_style = accent2 if insp_focused else "grey35"
-    t_style = f"bold {accent2}" if insp_focused else "grey62"
+    b_style = p["border_focus"] if insp_focused else p["border"]
+    t_style = f"bold {accent2}" if insp_focused else p["muted"]
 
     if state.view == "queues":
         qs = mgr.list_queues() if hasattr(mgr, "list_queues") else []
         if not qs:
-            return Panel(Text("No queues.", style="dim"), title=f"[{t_style}]Queue[/]", border_style=b_style, box=box.ROUNDED, padding=(1, 1))
+            return Panel(Text("No queues.", style="dim"), title=f"[{t_style}]Queue[/]", border_style=b_style, style=p_style, box=box.ROUNDED, padding=(1, 1))
         idx = max(0, min(state.selected_idx, len(qs) - 1))
         q = qs[idx]
         qd = q if isinstance(q, dict) else q.__dict__
@@ -598,7 +779,7 @@ def _build_inspector_panel(mgr, state, theme: str, accent2: str, width: int, fil
         kv.add_column(width=13, style="dim")
         kv.add_column(ratio=1)
         kv.add_row("Queue", Text(qn, style=f"bold {accent2}"))
-        kv.add_row("Concurrency", Text(f"{conc} {'(1-by-1)' if conc == 1 else '(parallel)'}", style="#d29922" if conc == 1 else "white"))
+        kv.add_row("Concurrency", Text(f"{conc} {'(1-by-1)' if conc == 1 else '(parallel)'}", style="#fbbf24" if conc == 1 else p["ink"]))
         kv.add_row("Priority", str(qd.get("priority", 0)))
         if sl:
             kv.add_row("Speed Limit", _human(sl) + "/s")
@@ -610,20 +791,20 @@ def _build_inspector_panel(mgr, state, theme: str, accent2: str, width: int, fil
         if qd.get("on_stop"):
             kv.add_row("On Stop", str(qd["on_stop"]))
         acts = Text.assemble(
-            _ui_btn("Edit [e]", ("key", "e"), variant="link", accent=accent2), (" · ", "grey35"),
+            _ui_btn("Edit [e]", ("key", "e"), variant="link", accent=accent2), (" · ", p["border"]),
             _ui_btn("Toggle Seq [s]", ("key", "s"), variant="link", accent=accent2), ("\n", ""),
-            _ui_btn("Pause/Res [Space]", ("key", " "), variant="link", accent=accent2), (" · ", "grey35"),
+            _ui_btn("Pause/Res [Space]", ("key", " "), variant="link", accent=accent2), (" · ", p["border"]),
             _ui_btn("Delete [d]", ("key", "d"), variant="danger", accent=accent2),
         )
         from rich.markup import escape as _esc_markup
-        return Panel(Group(kv, Text(""), acts), title=f"[{t_style}]Queue · {_esc_markup(str(qn))}[/]", border_style=b_style, box=box.ROUNDED, padding=(1, 1))
+        return Panel(Group(kv, Text(""), acts), title=f"[{t_style}]Queue · {_esc_markup(str(qn))}[/]", border_style=b_style, style=p_style, box=box.ROUNDED, padding=(1, 1))
 
     if state.view == "schedules":
         ss = mgr.list_schedules() if hasattr(mgr, "list_schedules") else []
         if not ss:
             return Panel(
                 Group(Text("No schedule selected.\n", style="dim"), _ui_btn("+ New Schedule [n]", ("key", "n"), variant="link", accent=accent2)),
-                title=f"[{t_style}]Schedule[/]", border_style=b_style, box=box.ROUNDED, padding=(1, 1),
+                title=f"[{t_style}]Schedule[/]", border_style=b_style, style=p_style, box=box.ROUNDED, padding=(1, 1),
             )
         idx = max(0, min(state.selected_idx, len(ss) - 1))
         sd = ss[idx] if isinstance(ss[idx], dict) else ss[idx].to_dict()
@@ -633,7 +814,7 @@ def _build_inspector_panel(mgr, state, theme: str, accent2: str, width: int, fil
         kv.add_column(ratio=1)
         kv.add_row("ID", str(sd.get("id", ""))[:12])
         kv.add_row("Kind", str(sd.get("kind", "")))
-        kv.add_row("Enabled", Text("active" if en else "disabled", style="bold #4ea864" if en else "bold #f85149"))
+        kv.add_row("Enabled", Text("active" if en else "disabled", style="bold #34d399" if en else "bold #fb7185"))
         kv.add_row("Time / Int", str(sd.get("at") or f"{sd.get('interval_seconds', 0)}s"))
         if sd.get("start") or sd.get("stop"):
             kv.add_row("Window", f"{sd.get('start') or '-'} → {sd.get('stop') or '-'}")
@@ -643,18 +824,18 @@ def _build_inspector_panel(mgr, state, theme: str, accent2: str, width: int, fil
             kv.add_row("Next fire", Text(nxt, style=accent2))
         kv.add_row("Target", _truncate_middle(str(sd.get("url") or sd.get("target") or "-"), max(20, width // 3 - 18)))
         acts = Text.assemble(
-            _ui_btn("Enable [Space]" if not en else "Disable [Space]", ("key", " "), variant="link", accent=accent2), (" · ", "grey35"),
-            _ui_btn("Edit [e]", ("key", "e"), variant="link", accent=accent2), (" · ", "grey35"),
+            _ui_btn("Enable [Space]" if not en else "Disable [Space]", ("key", " "), variant="link", accent=accent2), (" · ", p["border"]),
+            _ui_btn("Edit [e]", ("key", "e"), variant="link", accent=accent2), (" · ", p["border"]),
             _ui_btn("Delete [d]", ("key", "d"), variant="danger", accent=accent2),
         )
-        return Panel(Group(kv, Text(""), acts), title=f"[{t_style}]Schedule[/]", border_style=b_style, box=box.ROUNDED, padding=(1, 1))
+        return Panel(Group(kv, Text(""), acts), title=f"[{t_style}]Schedule[/]", border_style=b_style, style=p_style, box=box.ROUNDED, padding=(1, 1))
 
     if state.view == "events":
         evs = mgr.store.list_events(100) if hasattr(mgr, "store") else []
         if state.event_filter != "all":
             evs = [e for e in evs if state.event_filter in str(e.get("type", "")).lower()]
         if not evs:
-            return Panel(Text("No events matching filter.", style="dim"), title=f"[{t_style}]Event[/]", border_style=b_style, box=box.ROUNDED, padding=(1, 1))
+            return Panel(Text("No events matching filter.", style="dim"), title=f"[{t_style}]Event[/]", border_style=b_style, style=p_style, box=box.ROUNDED, padding=(1, 1))
         idx = max(0, min(state.selected_idx, len(evs) - 1))
         ev = evs[idx]
         kv = Table.grid(padding=(0, 1), expand=True)
@@ -664,7 +845,7 @@ def _build_inspector_panel(mgr, state, theme: str, accent2: str, width: int, fil
             kv.add_row(str(k2), json.dumps(v2, ensure_ascii=False) if isinstance(v2, (dict, list)) else str(v2))
         return Panel(
             Group(kv, Text(""), _ui_btn("Inspect JSON [Enter]", ("key", "\r"), variant="link", accent=accent2)),
-            title=f"[{t_style}]Event[/]", border_style=b_style, box=box.ROUNDED, padding=(1, 1),
+            title=f"[{t_style}]Event[/]", border_style=b_style, style=p_style, box=box.ROUNDED, padding=(1, 1),
         )
 
     # Downloads Inspector
@@ -676,11 +857,11 @@ def _build_inspector_panel(mgr, state, theme: str, accent2: str, width: int, fil
                 Text(""),
                 Text.assemble(
                     _ui_btn("Add [a]", ("key", "a"), variant="link", accent=accent2),
-                    ("  ·  ", "grey35"),
+                    ("  ·  ", p["border"]),
                     _ui_btn("Save Folder [f]", ("inspector_cmd", "open_folder_picker"), variant="link", accent=accent2),
                 ),
             ),
-            title=f"[{t_style}]Inspector[/]", border_style=b_style, box=box.ROUNDED, padding=(1, 1),
+            title=f"[{t_style}]Inspector[/]", border_style=b_style, style=p_style, box=box.ROUNDED, padding=(1, 1),
         )
 
     idx = max(0, min(state.selected_idx, len(jobs) - 1))
@@ -688,33 +869,38 @@ def _build_inspector_panel(mgr, state, theme: str, accent2: str, width: int, fil
     insp_w = max(36, width // 3)
     val_w = max(18, insp_w - 17)
     bar_w = max(10, min(14, val_w - 12))
+    transfer = _get_job_transfer(mgr, sj)
 
     kv = Table.grid(padding=(0, 1), expand=True)
     kv.add_column(width=11, style="dim", no_wrap=True)
     kv.add_column(ratio=1)
-    for k, v in _inspector_overview_rows(sj, state, accent2, val_w, bar_w):
+    for k, v in _inspector_overview_rows(sj, state, accent2, val_w, bar_w, transfer=transfer):
         kv.add_row(k, v)
 
     acts = _inspector_actions_grid(sj, accent2)
 
+    cur_tab = "progress" if state.inspector_tab == "segments" else state.inspector_tab
     tabs = Text()
-    names = ("overview", "segments", "events")
+    names = ("overview", "progress", "conns", "events")
     for i, name in enumerate(names):
-        cur = state.inspector_tab == name
-        st_tab = f"bold {accent2} underline" if cur else "grey58"
-        tabs.append_text(pill(name.title(), ("inspector_tab", name), style=st_tab))
+        cur = cur_tab == name
+        lbl_tab = f" {name.title()} " if cur else name.title()
+        st_tab = f"bold {accent2} on {p['surface_hi']}" if cur else p["muted"]
+        tabs.append_text(pill(lbl_tab, ("inspector_tab", name), style=st_tab))
         if i < len(names) - 1:
-            tabs.append(" · ", style="grey35")
+            tabs.append(" " if cur else " · ", style=p["border"])
 
-    if state.inspector_tab == "segments":
-        content = _inspector_segments(sj, bar_w, accent2)
-    elif state.inspector_tab == "events":
+    if cur_tab == "progress":
+        content = _inspector_progress(mgr, sj, insp_w, accent2)
+    elif cur_tab == "conns":
+        content = _inspector_conns(mgr, sj, insp_w, accent2)
+    elif cur_tab == "events":
         content = _inspector_events(mgr, sj, accent2)
     else:
         content = Group(kv, Text(""), acts)
 
     title_txt = Text(f"Inspector · {sj.id[:8]}", style=t_style)
-    return Panel(Group(tabs, Text(""), content), title=title_txt, border_style=b_style, box=box.ROUNDED, padding=(0, 1))
+    return Panel(Group(tabs, Text(""), content), title=title_txt, border_style=b_style, style=p_style, box=box.ROUNDED, padding=(0, 1))
 
 
 def _build_drop_zone_panel(
@@ -727,6 +913,7 @@ def _build_drop_zone_panel(
     is_mode: bool = False,
     is_hover: bool = False,
     top_bar=None,
+    pal: Optional[dict[str, str]] = None,
 ) -> "Panel":
     """Animated Sea Glass dashed drop-zone frame modeled on the FDM drag-and-drop canvas."""
     inner_w = max(36, width - 6)
@@ -855,6 +1042,7 @@ def _build_drop_zone_panel(
         Group(*group_items),
         title=f"[{t_style}]{title_lbl}[/]",
         border_style=panel_border,
+        style=f"{(pal or _resolve_tui_palette('abyssal'))['ink']} on {(pal or _resolve_tui_palette('abyssal'))['surface']}",
         box=box.ROUNDED,
         padding=(0, 1),
     )
@@ -878,8 +1066,10 @@ def build_rich_renderable(
     width = term_width or sz.columns
     height = term_height or sz.lines
     cfg = mgr_config_fn(mgr)
-    theme_name = (state.theme_override or cfg.get("tui_theme") or os.environ.get("OPENDL_THEME", "magenta")).lower()
-    theme, accent2 = _THEMES.get(theme_name, (theme_name, "cyan"))
+    theme_name = (state.theme_override or cfg.get("tui_theme") or os.environ.get("OPENDL_THEME", "abyssal")).lower()
+    pal = _resolve_tui_palette(theme_name)
+    theme, accent2 = pal["accent"], pal["accent2"]
+    panel_style = f"{pal['ink']} on {pal['surface']}"
     if hasattr(state, "drain_probe_results"):
         state.drain_probe_results(mgr)
     stats = mgr.stats()
@@ -892,7 +1082,7 @@ def build_rich_renderable(
         len(state.speed_samples) >= 2 and any(v > 0 for v in state.speed_samples)
     ) else ""
 
-    header_panel = _build_header_panel(mgr, state, stats, theme, accent2, width, spark=spark)
+    header_panel = _build_header_panel(mgr, state, stats, theme, accent2, width, spark=spark, pal=pal)
     footer_bar, footer_lines = _build_footer_bar(state, mgr, stats, accent2, width)
     header_size = 3
     deck_size = max(4, footer_lines + 2)
@@ -918,10 +1108,10 @@ def build_rich_renderable(
     visible_rows = max(4, height - header_size - actual_deck - extra_chrome)
 
     list_focused = (state.focus == "list")
-    main_border = accent2 if (list_focused and state.modal is None) else "grey35"
-    main_title_style = f"bold {accent2}" if (list_focused and state.modal is None) else "grey62"
-    sel_row_bg = "on #222933" if list_focused else "on #171b22"
-    sel_marker_style = f"bold {accent2}" if list_focused else "grey58"
+    main_border = pal["border_focus"] if (list_focused and state.modal is None) else pal["border"]
+    main_title_style = f"bold {accent2}" if (list_focused and state.modal is None) else pal["muted"]
+    sel_row_bg = f"on {pal['row_sel']}" if list_focused else f"on {pal['row_sel_dim']}"
+    sel_marker_style = f"bold {accent2}" if list_focused else pal["muted"]
 
     if state.modal is not None:
         is_help = state.modal.kind == "menu_overlay" and state.modal.payload.get("tab") == "help"
@@ -932,13 +1122,14 @@ def build_rich_renderable(
         modal_panel = render_modal_rich(
             state.modal, theme=theme, accent2=accent2, width=modal_w,
             max_height=max(12, height - header_size - actual_deck),
+            panel_style=f"{pal['ink']} on {pal['surface_hi']}",
         )
         middle_renderable = Align.center(modal_panel, vertical="middle") if Align is not None else modal_panel
 
     elif is_drop_mode or is_hover:
         ws_h = max(9, height - header_size - actual_deck)
         middle_renderable = _build_drop_zone_panel(
-            state, theme, accent2, width, ws_h, is_mode=True, is_hover=is_hover,
+            state, theme, accent2, width, ws_h, is_mode=True, is_hover=is_hover, pal=pal,
         )
 
     elif state.view == "queues":
@@ -974,7 +1165,7 @@ def build_rich_renderable(
         middle_renderable = Panel(
             Group(tbar, qt),
             title=f"[{main_title_style}]Queues · {len(qs)}[/]",
-            border_style=main_border, box=box.ROUNDED, padding=(0, 1),
+            border_style=main_border, style=panel_style, box=box.ROUNDED, padding=(0, 1),
         )
 
     elif state.view == "schedules":
@@ -1019,7 +1210,7 @@ def build_rich_renderable(
         middle_renderable = Panel(
             Group(tbar, st_tbl),
             title=f"[{main_title_style}]Schedules · {len(ss)}[/]",
-            border_style=main_border, box=box.ROUNDED, padding=(0, 1),
+            border_style=main_border, style=panel_style, box=box.ROUNDED, padding=(0, 1),
         )
 
     elif state.view == "events":
@@ -1056,7 +1247,7 @@ def build_rich_renderable(
         middle_renderable = Panel(
             Group(tbar, et),
             title=f"[{main_title_style}]Events · {len(evs)}[/]",
-            border_style=main_border, box=box.ROUNDED, padding=(0, 1),
+            border_style=main_border, style=panel_style, box=box.ROUNDED, padding=(0, 1),
         )
 
     elif state.view == "settings":
@@ -1122,7 +1313,7 @@ def build_rich_renderable(
         middle_renderable = Panel(
             Group(stbl, engines),
             title=f"[{main_title_style}]Settings[/]",
-            border_style=main_border, box=box.ROUNDED, padding=(0, 2),
+            border_style=main_border, style=panel_style, box=box.ROUNDED, padding=(0, 2),
         )
 
     else:
@@ -1170,7 +1361,7 @@ def build_rich_renderable(
             state._empty_drop_visible = True
             ws_h = max(9, height - header_size - actual_deck)
             middle_renderable = _build_drop_zone_panel(
-                state, theme, accent2, pane_width, ws_h, is_mode=False, is_hover=is_hover, top_bar=fbar,
+                state, theme, accent2, pane_width, ws_h, is_mode=False, is_hover=is_hover, top_bar=fbar, pal=pal,
             )
         else:
             state._empty_drop_visible = False
@@ -1202,31 +1393,37 @@ def build_rich_renderable(
                     fn_disp = _format_filename(j.filename or j.url or "", name_budget, common_suffix=common_suf)
 
                     is_act = j.status == Status.ACTIVE
+                    is_stream = is_act and not j.total
                     speed_txt = f"{_human(j.speed)}/s" if (is_act and j.speed and j.speed > 0) else ""
-                    size_txt = _human(j.total or j.downloaded) if (j.total or j.downloaded) else ""
+                    if j.total:
+                        size_txt = _human(j.total)
+                    elif j.downloaded:
+                        size_txt = _human(j.downloaded) if j.status == Status.COMPLETED else f"{_human(j.downloaded)}/?"
+                    else:
+                        size_txt = ""
                     eta_txt = _eta_of(j) if is_act else ""
 
                     bar_col = accent2 if disp_st == "active" else st_style
                     if is_missing:
                         row_style = "on #3d2e12" if sel else ("on #2b210e" if not marked else "on #332710")
                     else:
-                        row_style = sel_row_bg if sel else ("on #151c26" if marked else "")
+                        row_style = sel_row_bg if sel else (f"on {pal['row_marked']}" if marked else "")
                     hit_row = ("row", idx)
                     mark_st = (
-                        "bold #4ea864" if marked
-                        else ("bold #f5cc66" if (is_missing and sel) else ("bold #d29922" if is_missing else (sel_marker_style if sel else "")))
+                        "bold #34d399" if marked
+                        else ("bold #f5cc66" if (is_missing and sel) else ("bold #fbbf24" if is_missing else (sel_marker_style if sel else "")))
                     )
                     if is_missing:
                         fn_st = "bold #f5cc66" if sel else "#e3b341"
                         file_parts = []
                         if prio_tag:
                             file_parts.append((prio_tag[0], hit_style(prio_tag[1], hit_row)))
-                        file_parts.append(("! ", hit_style("bold #d29922", hit_row)))
+                        file_parts.append(("! ", hit_style("bold #fbbf24", hit_row)))
                         file_parts.append((fn_disp, hit_style(fn_st, hit_row)))
                         file_cell = Text.assemble(*file_parts)
-                        status_cell = pill(" ! missing ", hit_row, style="bold #0d1117 on #d29922")
+                        status_cell = pill(" ! missing ", hit_row, style=pal["pill_missing"])
                     else:
-                        fn_st = "bold white" if sel else ("grey58" if disp_st in ("paused", "canceled") else "grey85")
+                        fn_st = f"bold {pal['ink']}" if sel else (pal["muted"] if disp_st in ("paused", "canceled") else pal["ink"])
                         if prio_tag:
                             file_cell = Text.assemble(
                                 (prio_tag[0], hit_style(prio_tag[1], hit_row)),
@@ -1234,7 +1431,8 @@ def build_rich_renderable(
                             )
                         else:
                             file_cell = Text(fn_disp, style=hit_style(fn_st, hit_row))
-                        status_cell = Text(f"{icon} {disp_st}", style=hit_style(st_style, hit_row))
+                        pill_st = pal.get(f"pill_{disp_st}", st_style)
+                        status_cell = pill(f" {icon} {disp_st} ", hit_row, style=pill_st)
 
                     cells = [
                         Text(mark_glyph, style=hit_style(mark_st, ("mark_row", idx))),
@@ -1245,8 +1443,11 @@ def build_rich_renderable(
                         if is_missing:
                             rd_lbl = " [R] re-download " if bar_w >= 12 else " [R] re-dl "
                             cells.append(pill(rd_lbl, ("row_redownload", idx), style="bold #0d1117 on #e3b341"))
+                        elif is_stream:
+                            cells.append(_stream_bar(width=bar_w, color=bar_col, track_color=pal["track"]))
                         else:
-                            cells.append(_bar(j.progress, width=bar_w, color=bar_col))
+                            grad = (theme, accent2) if disp_st == "active" else None
+                            cells.append(_bar(j.progress, width=bar_w, color=bar_col, gradient=grad, track_color=pal["track"]))
                     if "size" in opt_cols:
                         cells.append(Text(size_txt, style=hit_style("#d29922" if is_missing else "grey70", hit_row)))
                     if "speed" in opt_cols:
@@ -1286,6 +1487,7 @@ def build_rich_renderable(
                 subtitle=subtitle_txt,
                 subtitle_align="right",
                 border_style=main_border,
+                style=panel_style,
                 box=box.ROUNDED,
                 padding=(0, 1),
             )
@@ -1297,7 +1499,7 @@ def build_rich_renderable(
         mid.split_row(
             Layout(middle_renderable, name="main", ratio=2),
             Layout(
-                _build_inspector_panel(mgr, state, theme, accent2, width, filtered_jobs_fn),
+                _build_inspector_panel(mgr, state, theme, accent2, width, filtered_jobs_fn, pal=pal),
                 name="inspector", ratio=1, minimum_size=36,
             ),
         )
@@ -1308,7 +1510,14 @@ def build_rich_renderable(
     if not hide_deck:
         from rich.markup import escape as _esc_markup
         deck_title = f"[bold {accent2}]▸ {_esc_markup(str(state.toast))}[/]" if (state.toast and time.time() < state.toast_until) else None
-        deck_panel = Panel(footer_bar, title=deck_title, border_style="grey35", box=box.ROUNDED, padding=(0, 1))
+        deck_panel = Panel(
+            footer_bar,
+            title=deck_title,
+            border_style=pal["border"],
+            style=panel_style,
+            box=box.ROUNDED,
+            padding=(0, 1),
+        )
         sections.append(Layout(deck_panel, name="footer", size=deck_size))
 
     root.split_column(*sections)

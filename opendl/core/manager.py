@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 import uuid
-from typing import Optional
+from typing import Any, List, Optional
 
 try:  # POSIX advisory locking
     import fcntl  # type: ignore
@@ -24,7 +24,13 @@ from urllib.parse import unquote, urlparse
 
 from .categorize import categorize, category_dir
 from .errors import ChecksumMismatchError, DownloadError, DownloadPaused, file_checksum, validate_checksum_type
-from .fsutil import check_disk_space_and_writable, quarantine_file, secure_dir_permissions
+from .fsutil import (
+    check_disk_space_and_writable,
+    find_orphaned_temp_files,
+    fit_path_for_os,
+    quarantine_file,
+    secure_dir_permissions,
+)
 from .hooks import run_hook
 from .model import Event, Job, PRIORITY_HIGH, Queue, Schedule, Status, parse_priority
 from .net import redact_url, url_has_credentials
@@ -42,6 +48,7 @@ from .probe import detect_protocol, probe, sanitize_filename
 from .ratelimit import ConnectionGovernor, RateLimiter
 from .scheduler import Scheduler
 from .store import Store
+from .transfer import telemetry_from_disk
 
 CORE_PROTOCOLS = {"http", "https", "file"}
 VALID_PROXY_MODES = {"system", "direct", "custom"}
@@ -380,7 +387,7 @@ class DownloadManager:
         dp = str(duplicate_policy if duplicate_policy is not None else saved_dp).strip().lower()
         self.duplicate_policy = dp if dp in VALID_DUPLICATE_POLICIES else "smart"
         self.user_agent = str(user_agent if user_agent is not None else (saved_ua or "")).strip()
-        self.tui_theme = str(self.store.get_setting("tui_theme", os.environ.get("OPENDL_THEME", "magenta")))
+        self.tui_theme = str(self.store.get_setting("tui_theme", os.environ.get("OPENDL_THEME", "abyssal")))
         self.on_event = on_event
         self.redirect_guard = redirect_guard
 
@@ -391,6 +398,9 @@ class DownloadManager:
         self._stop_flags: dict = {}
         self._explicit_cancels: set = set()
         self._limiters: dict = {}
+        self._live_speed_hooks: dict = {}
+        self._live_telemetry: dict[str, dict] = {}
+        self._reserved_dests: dict[str, str] = {}
         self._queue_limiters: dict[str, RateLimiter] = {}
         self._global_limiter = RateLimiter(self.speed_limit)
         self.connection_governor = ConnectionGovernor(
@@ -503,24 +513,37 @@ class DownloadManager:
                 return True
         return False
 
-    def _active_dests_set(self) -> set[str]:
-        return {
+    def _active_dests_set(self, *, exclude_job_id: Optional[str] = None) -> set[str]:
+        out = {
             os.path.normcase(os.path.abspath(j.dest))
             for j in self.store.list_jobs()
-            if j.dest and j.status in (Status.QUEUED, Status.ACTIVE, Status.PAUSED)
+            if j.dest and j.id != exclude_job_id and j.status in (Status.QUEUED, Status.ACTIVE, Status.PAUSED)
         }
+        for jid, nd in self._reserved_dests.items():
+            if jid != exclude_job_id and nd:
+                out.add(nd)
+        return out
 
-    def _unique_dest(self, out_dir: str, filename: str, *, active_dests: Optional[set[str]] = None) -> str:
-        taken = self._active_dests_set() if active_dests is None else active_dests
-        candidate = os.path.join(out_dir, filename)
+    def _unique_dest(
+        self,
+        out_dir: str,
+        filename: str,
+        *,
+        active_dests: Optional[set[str]] = None,
+        exclude_job_id: Optional[str] = None,
+    ) -> str:
+        safe_fn = fit_path_for_os(out_dir, filename)
+        taken = self._active_dests_set(exclude_job_id=exclude_job_id) if active_dests is None else active_dests
+        candidate = os.path.join(out_dir, safe_fn)
         if not self._dest_taken(candidate, active_dests=taken):
             return candidate
-        stem, ext = os.path.splitext(filename)
+        stem, ext = os.path.splitext(safe_fn)
         for i in range(1, 10000):
-            candidate = os.path.join(out_dir, f"{stem} ({i}){ext}")
+            cand_fn = fit_path_for_os(out_dir, f"{stem} ({i}){ext}")
+            candidate = os.path.join(out_dir, cand_fn)
             if not self._dest_taken(candidate, active_dests=taken):
                 return candidate
-        return os.path.join(out_dir, f"{stem}-{uuid.uuid4().hex[:8]}{ext}")
+        return os.path.join(out_dir, fit_path_for_os(out_dir, f"{stem}-{uuid.uuid4().hex[:8]}{ext}"))
 
     # ---------------- schedules ----------------
     def add_schedule(self, s: Schedule) -> Schedule:
@@ -800,8 +823,9 @@ class DownloadManager:
                                 os.remove(p)
                             except OSError:
                                 pass
-                    if os.path.isdir(dest + ".opendl-parts"):
-                        shutil.rmtree(dest + ".opendl-parts", ignore_errors=True)
+                    for d_suf in (".opendl-parts", ".hls-parts"):
+                        if os.path.isdir(dest + d_suf):
+                            shutil.rmtree(dest + d_suf, ignore_errors=True)
             else:
                 dest = self._unique_dest(out_dir, info_filename)
 
@@ -1449,7 +1473,11 @@ class DownloadManager:
                         raise DownloadError("canceled")
                     if pause.is_set():
                         raise DownloadPaused("paused")
-                    probe_info = pinfo
+                    if pinfo.size < 0 and not pinfo.supports_ranges and not pinfo.filename:
+                        # Opaque probe (e.g. HEAD rejected): let HttpEngine use single-GET warm_stream directly.
+                        probe_info = None
+                    else:
+                        probe_info = pinfo
                     with self._lock:
                         if not pinfo.supports_ranges:
                             self._non_resumable_jobs.add(job_id)
@@ -1475,6 +1503,7 @@ class DownloadManager:
                                 base_dir = (q.default_dir if q and q.default_dir else None) or self.download_dir
                                 new_out_dir = category_dir(new_cat, base_dir) if (self.auto_categorize and new_cat) else base_dir
                             os.makedirs(new_out_dir, exist_ok=True)
+                            new_fn = fit_path_for_os(new_out_dir, new_fn)
                             candidate_path = os.path.join(new_out_dir, new_fn)
                             eff_dp = (
                                 str(job.meta.get("duplicate_policy") or "").strip().lower()
@@ -1493,19 +1522,33 @@ class DownloadManager:
                             elif eff_dp == "overwrite":
                                 if job_policy is not None:
                                     validate_policy_path(job_policy, candidate_path)
+                                with self._lock:
+                                    taken_now = self._active_dests_set(exclude_job_id=job_id)
+                                    norm_cand = os.path.normcase(os.path.abspath(candidate_path))
+                                    if norm_cand in taken_now:
+                                        candidate_path = self._unique_dest(new_out_dir, new_fn, active_dests=taken_now)
+                                    self._reserved_dests[job_id] = os.path.normcase(os.path.abspath(candidate_path))
                                 job.dest = candidate_path
-                                job.filename = new_fn
+                                job.filename = os.path.basename(candidate_path)
                                 job.category = new_cat
                                 changed = True
                             else:
+                                renamed_for_conflict = False
                                 with self._lock:
-                                    new_dest = self._unique_dest(new_out_dir, new_fn)
+                                    new_dest = self._unique_dest(new_out_dir, new_fn, exclude_job_id=job_id)
+                                    self._reserved_dests[job_id] = os.path.normcase(os.path.abspath(new_dest))
+                                    renamed_for_conflict = (os.path.basename(new_dest) != new_fn)
                                 if job_policy is not None:
                                     validate_policy_path(job_policy, new_dest)
                                 job.dest = new_dest
                                 job.filename = os.path.basename(new_dest)
                                 job.category = new_cat
                                 changed = True
+                                if renamed_for_conflict:
+                                    self._emit(
+                                        "job.renamed", job,
+                                        data={"reason": "existing file preserved", "filename": job.filename},
+                                    )
                     if changed:
                         with self._lock:
                             cur_chk = self.store.get_job(job_id)
@@ -1624,6 +1667,21 @@ class DownloadManager:
                 domain_limiter=self.domain_limiter,
                 auth=eff_auth,
             )
+            def on_telemetry_cb(snap: dict) -> None:
+                if isinstance(snap, dict):
+                    with self._lock:
+                        self._live_telemetry[job_id] = snap
+
+            def on_speed_hook_cb(fn) -> None:
+                with self._lock:
+                    if fn is None:
+                        self._live_speed_hooks.pop(job_id, None)
+                    else:
+                        self._live_speed_hooks[job_id] = fn
+
+            allow_url_change = bool(isinstance(job.meta, dict) and job.meta.get("url_refreshed"))
+            allow_html = bool(isinstance(job.meta, dict) and job.meta.get("allow_html"))
+
             extra_kw = {
                 "proxy_mode": self.proxy_mode,
                 "proxy_url": self.proxy_url,
@@ -1632,6 +1690,10 @@ class DownloadManager:
                 "release_on_pause": True,
                 "on_probe": on_probe_cb,
                 "on_retry": on_retry_cb,
+                "on_telemetry": on_telemetry_cb,
+                "on_speed_hook": on_speed_hook_cb,
+                "allow_url_change": allow_url_change,
+                "allow_html": allow_html,
                 "connection_governor": self.connection_governor,
                 "job_id": job.id,
                 "method": req_method if req_method != "GET" else None,
@@ -1662,7 +1724,12 @@ class DownloadManager:
                         raise
                     # Primary unreachable/failed: fall back to sequential mirror failover (dropping stale probe_info).
                     from ..extras import download_with_mirrors
-                    fb_extra = {k: v for k, v in extra_kw.items() if v is not None and k != "probe_info"}
+                    _sig_params = inspect.signature(engine.download).parameters
+                    _has_vk = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _sig_params.values())
+                    fb_extra = {
+                        k: v for k, v in extra_kw.items()
+                        if v is not None and k != "probe_info" and (_has_vk or k in _sig_params)
+                    }
                     out_path = download_with_mirrors(engine, list(mirrors), job.dest, **{**kw, **fb_extra})
             else:
                 out_path = self._call_engine_download(engine, job.url, job.dest, kw, extra_kw)
@@ -1887,6 +1954,9 @@ class DownloadManager:
                 self._stop_flags.pop(job_id, None)
                 self._explicit_cancels.discard(job_id)
                 self._limiters.pop(job_id, None)
+                self._live_speed_hooks.pop(job_id, None)
+                self._live_telemetry.pop(job_id, None)
+                self._reserved_dests.pop(job_id, None)
                 self._removed.discard(job_id)
                 if was_removed or self.store.get_job(job_id) is None:
                     removed_dest = locals().get("job").dest if "job" in locals() and locals().get("job") else None
@@ -1897,7 +1967,7 @@ class DownloadManager:
                     for j in self.store.list_jobs()
                 )
                 if not still_used:
-                    for suf in (".part", ".opendl", ".opendl-parts"):
+                    for suf in (".part", ".opendl", ".opendl-parts", ".hls-parts"):
                         p = removed_dest + suf
                         if os.path.isdir(p):
                             shutil.rmtree(p, ignore_errors=True)
@@ -2052,7 +2122,7 @@ class DownloadManager:
                 except OSError:
                     pass
         if job.dest:
-            for suffix in (".part", ".opendl", ".opendl-parts"):
+            for suffix in (".part", ".opendl", ".opendl-parts", ".hls-parts"):
                 p = job.dest + suffix
                 if os.path.isdir(p):
                     shutil.rmtree(p, ignore_errors=True)
@@ -2061,8 +2131,73 @@ class DownloadManager:
                         os.remove(p)
                     except OSError:
                         pass
+        with self._lock:
+            self._live_telemetry.pop(job_id, None)
+            self._live_speed_hooks.pop(job_id, None)
+            self._reserved_dests.pop(job_id, None)
         self.store.remove_job(job_id)
         return True
+
+    def _notify_live_speed_hooks(self, job_id: Optional[str] = None) -> None:
+        with self._lock:
+            items = (
+                [(job_id, self._live_speed_hooks.get(job_id), self._limiters.get(job_id))]
+                if job_id is not None
+                else [(jid, fn, self._limiters.get(jid)) for jid, fn in list(self._live_speed_hooks.items())]
+            )
+        for _jid, fn, lim in items:
+            if callable(fn):
+                try:
+                    eff_rate = int(lim.rate) if lim is not None else int(self.speed_limit)
+                    fn(eff_rate)
+                except Exception:
+                    pass
+
+    def get_transfer_telemetry(self, job_id: str) -> Optional[dict]:
+        """Return live in-memory transfer telemetry for an active job, or disk-backed snapshot otherwise."""
+        with self._lock:
+            live = self._live_telemetry.get(job_id)
+            if live is not None:
+                return dict(live)
+            non_res = job_id in self._non_resumable_jobs
+        job = self.store.get_job(job_id)
+        if not job:
+            return None
+        return telemetry_from_disk(
+            job.dest,
+            total=job.total,
+            downloaded=job.downloaded,
+            status=job.status.value,
+            max_connections=job.connections,
+            supports_ranges=(False if non_res else None),
+            protocol=job.protocol,
+            backend=job.backend,
+        )
+
+    def find_orphaned_temp_files(self) -> List[dict[str, Any]]:
+        """Scan download_dir for orphaned `.part`/`.opendl`/`.opendl-parts`/`.hls-parts` files."""
+        owned = {j.dest for j in self.store.list_jobs() if j.dest}
+        return find_orphaned_temp_files(self.download_dir, owned)
+
+    def cleanup_orphaned_temp_files(self) -> dict:
+        """Delete orphaned temp files in download_dir and report count + bytes reclaimed."""
+        orphans = self.find_orphaned_temp_files()
+        removed = 0
+        reclaimed = 0
+        for item in orphans:
+            p = item.get("path")
+            if not p:
+                continue
+            try:
+                if os.path.isdir(p):
+                    shutil.rmtree(p, ignore_errors=True)
+                elif os.path.exists(p):
+                    os.remove(p)
+                removed += 1
+                reclaimed += int(item.get("size") or 0)
+            except OSError:
+                pass
+        return {"removed": removed, "reclaimed_bytes": reclaimed}
 
     def set_limit(self, job_id: str, bytes_per_sec: int) -> bool:
         val = max(0, int(bytes_per_sec))
@@ -2073,6 +2208,7 @@ class DownloadManager:
         lim = self._limiters.get(job_id)
         if lim is not None:
             lim.set_rate(val)
+        self._notify_live_speed_hooks(job_id)
         return True
 
     def refresh(self, job_id: str, new_url: Optional[str] = None) -> bool:
@@ -2087,8 +2223,11 @@ class DownloadManager:
                 elif self.redirect_guard is not None and detect_protocol(new_url) in CORE_PROTOCOLS:
                     if not self.redirect_guard(new_url):
                         raise DownloadError(f"blocked url: {new_url}")
-                self.store.update_job_fields(job_id, url=new_url)
+                meta_u = dict(job.meta) if isinstance(job.meta, dict) else {}
+                meta_u["url_refreshed"] = True
+                self.store.update_job_fields(job_id, url=new_url, meta=meta_u)
                 job.url = new_url
+                job.meta = meta_u
             if job.status in (Status.FAILED, Status.PAUSED, Status.CANCELED):
                 # Conditional transition: never clobber a concurrent pause/cancel.
                 if job.status == Status.FAILED:
@@ -2184,6 +2323,7 @@ class DownloadManager:
         val = max(0, int(bytes_per_sec))
         self.speed_limit = val
         self._global_limiter.set_rate(val)
+        self._notify_live_speed_hooks()
         if persist:
             self.store.set_setting("speed_limit", val)
             self._seen_settings_rev = self.store.bump_settings_rev()
@@ -2215,7 +2355,7 @@ class DownloadManager:
             "backend": self.backend,
             "speed_limit": self.speed_limit,
             "auto_categorize": self.auto_categorize,
-            "tui_theme": getattr(self, "tui_theme", "magenta"),
+            "tui_theme": getattr(self, "tui_theme", "abyssal"),
             "proxy_mode": getattr(self, "proxy_mode", "system"),
             "proxy_url": redact_url(getattr(self, "proxy_url", "")),
             "has_proxy_credentials": url_has_credentials(getattr(self, "proxy_url", "")),
@@ -2435,6 +2575,9 @@ class DownloadManager:
                 if not self.redirect_guard(clean_u):
                     raise DownloadError(f"blocked url: {clean_u}")
             fields["url"] = clean_u
+            meta_u = dict(job.meta) if isinstance(job.meta, dict) else {}
+            meta_u["url_refreshed"] = True
+            fields["meta"] = meta_u
         if priority is not None:
             fields["priority"] = int(priority)
         if queue is not None and queue.strip():
@@ -2449,6 +2592,7 @@ class DownloadManager:
             lim = self._limiters.get(job_id)
             if lim is not None:
                 lim.set_rate(fields["speed_limit"])
+            self._notify_live_speed_hooks(job_id)
         if backend is not None and backend.strip():
             b_val = backend.strip()
             if pol is not None:

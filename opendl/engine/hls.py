@@ -14,14 +14,16 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import urljoin, urlparse
 
 from ..core.errors import ChecksumMismatchError, DownloadError, DownloadPaused, file_checksum, validate_checksum_type
 from ..core.fsutil import check_disk_space_and_writable, quarantine_file, replace_with_retry
 from ..core.probe import build_browser_headers
 from ..core.ratelimit import RateLimiter
+from ..core.transfer import make_transfer_snapshot
 from .http import (
     CHUNK,
     _Canceled,
@@ -95,6 +97,7 @@ def parse_m3u8(text: str, base_url: str) -> dict:
     last_br_end: Optional[int] = None
     last_br_uri: Optional[str] = None
 
+    is_endlist = False
     for line in lines[1:]:
         if line.startswith("#EXT-X-STREAM-INF:"):
             attrs = _parse_attr_list(line.split(":", 1)[1])
@@ -133,6 +136,8 @@ def parse_m3u8(text: str, base_url: str) -> dict:
                 pending_duration = 0.0
         elif line.startswith("#EXT-X-BYTERANGE:"):
             pending_byterange = line.split(":", 1)[1].strip()
+        elif line.startswith("#EXT-X-ENDLIST"):
+            is_endlist = True
         elif line.startswith("#"):
             continue
         else:
@@ -167,6 +172,7 @@ def parse_m3u8(text: str, base_url: str) -> dict:
         "init_map": init_map,
         "segments": segments,
         "encryption": encryption,
+        "is_live": not is_endlist,
     }
 
 
@@ -199,6 +205,7 @@ class HlsEngine:
         release_on_pause: bool = False,
         on_probe=None,
         on_retry=None,
+        on_telemetry=None,
         max_bytes: Optional[int] = None,
         byte_budget_check=None,
         connection_governor=None,
@@ -357,6 +364,74 @@ class HlsEngine:
             downloaded_bytes = [0]
             completed_segs = [0]
             total_segs = len(items)
+            seg_states = ["idle"] * total_segs
+            is_live_hls = bool(parsed.get("is_live"))
+            last_hls_tele = [0.0]
+            hls_host = urlparse(pl_url).hostname or ""
+
+            def _emit_hls_tele(*, force: bool = False) -> None:
+                if on_telemetry is None:
+                    return
+                now_t = time.monotonic()
+                if not force and (now_t - last_hls_tele[0]) < 0.15:
+                    return
+                last_hls_tele[0] = now_t
+                with prog_lock:
+                    done_b = downloaded_bytes[0]
+                    done_s = completed_segs[0]
+                    avg_seg = max(1, done_b // done_s) if done_s > 0 else 1
+                    est_tot = avg_seg * total_segs if done_s > 0 else total_segs
+                    unit = avg_seg if done_s > 0 else 1
+                    spans_h: list[list[Any]] = []
+                    active_conns_h: list[dict[str, Any]] = []
+                    act_n = 0
+                    for s_idx, st_s in enumerate(seg_states):
+                        s_off = s_idx * unit
+                        e_off = s_off + unit - 1
+                        d_off = unit if st_s == "done" else 0
+                        spans_h.append([s_off, d_off, e_off, st_s])
+                        if st_s == "downloading":
+                            act_n += 1
+                            active_conns_h.append({
+                                "id": s_idx + 1,
+                                "state": "downloading",
+                                "start": s_off,
+                                "end": e_off,
+                                "downloaded": 0,
+                                "total": unit,
+                                "speed": 0.0,
+                                "host": hls_host,
+                                "retries": 0,
+                                "note": f"HLS segment {s_idx + 1}/{total_segs}",
+                            })
+                note = (
+                    f"Live HLS playlist ({done_s}/{total_segs} segments — no #EXT-X-ENDLIST)"
+                    if is_live_hls
+                    else f"HLS VOD ({done_s}/{total_segs} segments)"
+                )
+                try:
+                    on_telemetry(make_transfer_snapshot(
+                        mode="hls",
+                        total=est_tot,
+                        downloaded=done_b if done_s > 0 else 0,
+                        allocated_bytes=done_b,
+                        max_connections=workers,
+                        active_connections=act_n,
+                        supports_ranges=True,
+                        single_reason=None,
+                        spans=spans_h,
+                        connections=active_conns_h,
+                        state_note=note,
+                    ))
+                except Exception:
+                    pass
+
+            def _estimated_total(cur_b: int, done_s: int) -> int:
+                if done_s <= 0 or cur_b <= 0:
+                    return 0
+                if done_s >= total_segs:
+                    return cur_b
+                return max(cur_b, int(round((cur_b / float(done_s)) * total_segs)))
 
             def _download_one(idx: int, item: dict) -> str:
                 seg_path = os.path.join(parts_dir, f"{idx:06d}.seg")
@@ -365,23 +440,31 @@ class HlsEngine:
                     with prog_lock:
                         downloaded_bytes[0] += sz
                         completed_segs[0] += 1
+                        seg_states[idx] = "done"
                         cur_b = downloaded_bytes[0]
+                        done_s = completed_segs[0]
                     if max_bytes is not None and max_bytes > 0 and cur_b > max_bytes:
                         raise _PermanentHttpError(f"download exceeded policy limit of {max_bytes} bytes")
                     if byte_budget_check is not None:
                         byte_budget_check(cur_b, sz)
                     if progress:
-                        progress(cur_b, 0)
+                        progress(cur_b, _estimated_total(cur_b, done_s))
+                    _emit_hls_tele(force=False)
                     return seg_path
 
                 seg_url = item["uri"]
                 if redirect_guard is not None and not redirect_guard(seg_url):
                     raise _PermanentHttpError(f"blocked redirect: {seg_url}")
+                with prog_lock:
+                    seg_states[idx] = "downloading"
+                _emit_hls_tele(force=False)
                 data, _ = _fetch_bytes(seg_url, byte_range=item.get("byte_range"), limit_bytes=True)
                 with prog_lock:
                     downloaded_bytes[0] += len(data)
                     completed_segs[0] += 1
+                    seg_states[idx] = "done"
                     cur_b = downloaded_bytes[0]
+                    done_s = completed_segs[0]
                 if max_bytes is not None and max_bytes > 0 and cur_b > max_bytes:
                     raise _PermanentHttpError(f"download exceeded policy limit of {max_bytes} bytes")
                 if byte_budget_check is not None:
@@ -391,7 +474,8 @@ class HlsEngine:
                     f.write(data)
                 replace_with_retry(tmp_seg, seg_path)
                 if progress:
-                    progress(cur_b, 0)
+                    progress(cur_b, _estimated_total(cur_b, done_s))
+                _emit_hls_tele(force=False)
                 return seg_path
 
             seg_paths: list[Optional[str]] = [None] * total_segs

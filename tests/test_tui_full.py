@@ -512,7 +512,7 @@ class TestTuiControlCenter(_TempMixin, unittest.TestCase):
 
         state.selected_idx = key_to_idx["tui_theme"]
         handle_key(mgr, "RIGHT", state)
-        self.assertEqual(mgr.get_config()["tui_theme"], "cyber")
+        self.assertEqual(mgr.get_config()["tui_theme"], "obsidian")
 
         state.selected_idx = key_to_idx["speed_limit"]
         handle_key(mgr, "\r", state)
@@ -692,7 +692,7 @@ class TestTuiControlCenter(_TempMixin, unittest.TestCase):
         click_hit(lambda h: h == ("setting_act", k2i["sequential"]))
         self.assertEqual(mgr.max_concurrent, 1)
         click_hit(lambda h: h == ("setting_delta", k2i["tui_theme"], 1))
-        self.assertEqual(mgr.get_config()["tui_theme"], "cyber")
+        self.assertEqual(mgr.get_config()["tui_theme"], "obsidian")
 
     def test_windows_vt_mouse_read_key(self):
         import types
@@ -997,13 +997,13 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         with open(j.dest + ".opendl", "w", encoding="utf-8") as f:
             json.dump({"version": 2, "total": 200, "spans": [[0, 50, 99], [100, 50, 199]]}, f)
         state = _TuiState()
-        for expected in ("segments", "events", "overview"):
+        for expected in ("progress", "conns", "events", "overview"):
             handle_key(mgr, "i", state)
             self.assertEqual(state.inspector_tab, expected)
-        state.inspector_tab = "segments"
+        state.inspector_tab = "progress"
         txt = _render_text(build_rich_renderable(mgr, state, term_width=120, term_height=32), width=120, height=32)
-        self.assertIn("Seg 1", txt)
-        self.assertIn("50%", txt)
+        self.assertIn("Blocks", txt)
+        self.assertIn("Conns", txt)
 
     def test_visual_range_selection(self):
         _, _, mgr = self._mk_mgr()
@@ -1129,7 +1129,7 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         self.assertTrue(state.inspector_open)
         self.assertEqual(state.focus, "inspector")
         handle_key(mgr, "]", state)
-        self.assertEqual(state.inspector_tab, "segments")
+        self.assertEqual(state.inspector_tab, "progress")
         handle_key(mgr, "[", state)
         self.assertEqual(state.inspector_tab, "overview")
         handle_key(mgr, "\x1b", state)

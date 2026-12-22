@@ -1,6 +1,8 @@
 """Filesystem helpers shared by core, web and MCP."""
 from __future__ import annotations
 
+import errno
+import hashlib
 import os
 import secrets
 import shutil
@@ -9,7 +11,101 @@ import tempfile
 import threading
 import time
 from collections import deque
-from typing import Optional
+from typing import Any, Callable, Optional
+
+_PERMANENT_DISK_ERRNOS = frozenset(
+    e for e in (
+        getattr(errno, "ENOSPC", None),
+        getattr(errno, "EROFS", None),
+        getattr(errno, "EISDIR", None),
+        getattr(errno, "ENAMETOOLONG", None),
+        getattr(errno, "EFBIG", None),
+        getattr(errno, "EDQUOT", None),
+    ) if e is not None
+)
+# Windows WinError codes that represent permanent disk/path failures (never transient):
+# 19=ERROR_WRITE_PROTECT, 21=ERROR_NOT_READY, 39=ERROR_HANDLE_DISK_FULL,
+# 112=ERROR_DISK_FULL, 123=ERROR_INVALID_NAME, 206=ERROR_FILENAME_EXCED_RANGE,
+# 1006=ERROR_FILE_INVALID
+_PERMANENT_WINERRORS = frozenset({19, 21, 39, 112, 123, 206, 1006})
+# Transient Windows file-lock WinError codes (Defender / AV / Search Indexer):
+# 5=ERROR_ACCESS_DENIED, 32=ERROR_SHARING_VIOLATION, 33=ERROR_LOCK_VIOLATION
+_TRANSIENT_LOCK_WINERRORS = frozenset({5, 32, 33})
+_DOUBLE_ARCH_EXTS = (".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz4", ".user.js")
+_TEMP_SUFFIXES = (".part", ".opendl", ".opendl-parts", ".hls-parts")
+
+
+def is_permanent_disk_error(exc: BaseException) -> bool:
+    """Return True when an OSError represents a non-transient disk/path/media failure."""
+    if not isinstance(exc, OSError):
+        return False
+    err_no = getattr(exc, "errno", None)
+    if err_no in _PERMANENT_DISK_ERRNOS:
+        return True
+    win_err = getattr(exc, "winerror", None)
+    if win_err in _PERMANENT_WINERRORS:
+        return True
+    return False
+
+
+def is_transient_file_lock(exc: BaseException) -> bool:
+    """Return True for transient Windows AV / sharing lock errors during rename/delete."""
+    if isinstance(exc, PermissionError):
+        return True
+    if isinstance(exc, OSError):
+        win_err = getattr(exc, "winerror", None)
+        if win_err in _TRANSIENT_LOCK_WINERRORS:
+            return True
+    return False
+
+
+def fit_path_for_os(
+    dest_dir: str,
+    filename: str,
+    *,
+    reserve_suffix: int = 44,
+    max_path_len: int = 255,
+    force_limit: bool = False,
+) -> str:
+    """Shorten `filename` (preserving extension + short hash) so full path stays under Windows MAX_PATH.
+
+    `reserve_suffix` leaves room for temporary sidecar names such as `.opendl.tmp.<pid>.<tid>`.
+    On POSIX (unless `force_limit=True`), only ensures the basename fits within 255 bytes/chars.
+    """
+    name = (filename or "download").strip() or "download"
+    if os.name != "nt" and not force_limit:
+        if len(name) <= 240:
+            return name
+        max_name = 240
+    else:
+        abs_dir = os.path.abspath(dest_dir or ".")
+        sep_len = 0 if abs_dir.endswith(("\\", "/")) else 1
+        budget = max_path_len - len(abs_dir) - sep_len - max(0, int(reserve_suffix))
+        if len(name) <= budget:
+            return name
+        max_name = max(16, budget)
+
+    low = name.lower()
+    ext = ""
+    for d_ext in _DOUBLE_ARCH_EXTS:
+        if low.endswith(d_ext) and len(name) > len(d_ext):
+            ext = name[-len(d_ext):]
+            stem = name[:-len(d_ext)]
+            break
+    else:
+        stem, ext = os.path.splitext(name)
+        if len(ext) > 24:
+            stem, ext = name, ""
+
+    tag = "_" + hashlib.sha1(name.encode("utf-8", errors="replace")).hexdigest()[:6]
+    keep_stem = max_name - len(ext) - len(tag)
+    if keep_stem < 4:
+        # Directory itself is extremely deep: keep short hash + capped ext
+        ext_cut = ext[: max(0, max_name - len(tag) - 4)]
+        stem_cut = (stem[:4] or "file").rstrip(" .") or "file"
+        return f"{stem_cut}{tag}{ext_cut}"
+    trimmed = stem[:keep_stem].rstrip(" ._-") or stem[:keep_stem].rstrip(" .") or "file"
+    return f"{trimmed}{tag}{ext}"
 
 
 def _windows_principal() -> str:
@@ -71,16 +167,41 @@ def secure_dir_permissions(path: str) -> None:
         pass
 
 
-def replace_with_retry(src: str, dst: str, *, retries: int = 8, delay: float = 0.04) -> None:
-    """Atomic os.replace with bounded retry for transient Windows PermissionError locks."""
-    for attempt in range(max(1, retries)):
+def replace_with_retry(
+    src: str,
+    dst: str,
+    *,
+    retries: int = 18,
+    delay: float = 0.05,
+    max_wait: float = 15.0,
+    on_retry: Optional[Callable[[int, OSError], None]] = None,
+) -> None:
+    """Atomic os.replace with bounded backoff for transient Windows AV / Defender file locks.
+
+    Handles both `PermissionError` and Windows sharing/lock violations (`WinError 5/32/33`)
+    so completed downloads are not failed while an antivirus scanner briefly inspects `.part`.
+    """
+    attempts = max(1, int(retries))
+    deadline = time.monotonic() + max(0.0, float(max_wait))
+    for attempt in range(attempts):
         try:
             os.replace(src, dst)
             return
-        except PermissionError:
-            if os.name != "nt" or attempt + 1 >= retries:
+        except OSError as exc:
+            is_lock = is_transient_file_lock(exc)
+            now = time.monotonic()
+            if os.name != "nt" or not is_lock or attempt + 1 >= attempts or now >= deadline:
                 raise
-            time.sleep(delay * (attempt + 1))
+            if on_retry is not None:
+                try:
+                    on_retry(attempt + 1, exc)
+                except Exception:
+                    pass
+            wait_s = min(1.5, float(delay) * (1.45 ** attempt))
+            rem = deadline - now
+            if rem <= 0:
+                raise
+            time.sleep(min(wait_s, rem))
 
 
 def write_secret_file(path: str, content: str | bytes) -> None:
@@ -215,6 +336,16 @@ class AsyncFileWriter:
                 self._fh.write(b"\x00" * (self._target_size - current_size))
                 self._fh.flush()
                 current_size = self._target_size
+            elif self._preallocate and self._target_size >= 16 * 1024 * 1024 and self._target_size > current_size:
+                # Large files on Linux/POSIX: try instant kernel posix_fallocate first to avoid slow HDD zero-fill stalls.
+                falloc = getattr(os, "posix_fallocate", None)
+                if callable(falloc):
+                    try:
+                        falloc(self._fh.fileno(), current_size, self._target_size - current_size)
+                        current_size = self._target_size
+                    except OSError as exc:
+                        if is_permanent_disk_error(exc):
+                            raise
         except Exception:
             try:
                 self._fh.close()
@@ -464,5 +595,71 @@ def check_disk_space_and_writable(
         except OSError:
             pass
     return True, None
+
+
+def find_orphaned_temp_files(
+    root_dir: str,
+    active_dests: set[str],
+    *,
+    max_depth: int = 2,
+) -> list[dict[str, Any]]:
+    """Find `.part`, `.opendl`, `.opendl-parts`, and `.hls-parts` items not owned by any known job."""
+    base_root = os.path.abspath(os.path.expanduser(root_dir or "."))
+    if not os.path.isdir(base_root):
+        return []
+    norm_owned = {os.path.normcase(os.path.abspath(p)) for p in active_dests if p}
+    orphans: list[dict[str, Any]] = []
+
+    def _entry_size(path: str) -> int:
+        if os.path.isfile(path):
+            try:
+                return os.path.getsize(path)
+            except OSError:
+                return 0
+        total = 0
+        for dirpath, _dirs, files in os.walk(path):
+            for fn in files:
+                try:
+                    total += os.path.getsize(os.path.join(dirpath, fn))
+                except OSError:
+                    pass
+        return total
+
+    def _scan(cur_dir: str, depth: int) -> None:
+        try:
+            entries = list(os.scandir(cur_dir))
+        except OSError:
+            return
+        for entry in entries:
+            name = entry.name
+            matched_suffix = ""
+            for suf in _TEMP_SUFFIXES:
+                if name.endswith(suf) and len(name) > len(suf):
+                    matched_suffix = suf
+                    break
+            if matched_suffix:
+                full = os.path.abspath(entry.path)
+                base_dest = full[:-len(matched_suffix)]
+                if os.path.normcase(base_dest) not in norm_owned:
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                        mtime = float(st.st_mtime)
+                    except OSError:
+                        mtime = 0.0
+                    orphans.append({
+                        "path": full,
+                        "base_dest": base_dest,
+                        "kind": matched_suffix.lstrip("."),
+                        "size": _entry_size(full),
+                        "mtime": mtime,
+                    })
+                continue
+            if depth < max_depth and entry.is_dir(follow_symlinks=False) and not name.startswith("."):
+                _scan(entry.path, depth + 1)
+
+    _scan(base_root, 0)
+    orphans.sort(key=lambda item: (-int(item.get("size") or 0), str(item.get("path") or "")))
+    return orphans
+
 
 
