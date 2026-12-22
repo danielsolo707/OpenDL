@@ -672,16 +672,38 @@ def _inspect_duplicate(
     filename: Optional[str] = None,
 ) -> dict:
     """Inspect whether `url` or `(dest_dir, filename)` already exists in OpenDL or on disk."""
+    from ..core.categorize import categorize, category_dir
     from ..core.probe import sanitize_filename as _sanitize_fn
 
     out_dir = os.path.abspath(os.path.expanduser(dest_dir or mgr.download_dir or "."))
     clean_fn = _sanitize_fn(filename) if (filename and str(filename).strip()) else ""
 
-    dir_job = mgr._pick_duplicate_match(url, out_dir) if url else None
-    any_job = mgr._pick_duplicate_match(url, None) if url else None
+    # Single SQLite read for URL matches instead of scanning the jobs table twice.
+    url_matches = mgr.store.find_jobs_by_url(url) if url else []
+    dir_job = mgr._pick_duplicate_match(url, out_dir, matches=url_matches) if url_matches else None
+    if dir_job is None and url_matches and getattr(mgr, "auto_categorize", False):
+        # Also detect files saved inside an auto-categorize subfolder under `out_dir`.
+        norm_out = os.path.normcase(out_dir)
+        cat_matches = []
+        for j in url_matches:
+            if not j.dest:
+                continue
+            jdir = os.path.normcase(os.path.dirname(os.path.abspath(j.dest)))
+            if os.path.normcase(os.path.dirname(jdir)) == norm_out:
+                cat_matches.append(j)
+        if cat_matches:
+            dir_job = mgr._pick_duplicate_match(url, None, matches=cat_matches)
+    any_job = mgr._pick_duplicate_match(url, None, matches=url_matches) if url_matches else None
 
     disk_path = os.path.join(out_dir, clean_fn) if clean_fn else ""
     disk_exists = bool(disk_path and os.path.isfile(disk_path))
+    if not disk_exists and clean_fn and getattr(mgr, "auto_categorize", False):
+        cat_name = categorize(clean_fn)
+        if cat_name:
+            cat_path = os.path.join(category_dir(cat_name, out_dir), clean_fn)
+            if os.path.isfile(cat_path):
+                disk_path = cat_path
+                disk_exists = True
     disk_size = 0
     if disk_exists:
         try:
@@ -689,13 +711,16 @@ def _inspect_duplicate(
         except OSError:
             disk_size = 0
 
+    def _suggest(target_dir: str, fn: str) -> str:
+        return os.path.basename(mgr._unique_dest(target_dir, fn))
+
     # 1) Same URL already active or queued anywhere
     active_job = dir_job if (dir_job and dir_job.status in (Status.ACTIVE, Status.QUEUED)) else (
         any_job if (any_job and any_job.status in (Status.ACTIVE, Status.QUEUED)) else None
     )
     if active_job is not None:
         job_fn = clean_fn or active_job.filename or "download"
-        suggested = os.path.basename(mgr._unique_dest(out_dir, job_fn))
+        suggested = _suggest(out_dir, job_fn)
         return {
             "exists": True,
             "kind": "active",
@@ -718,7 +743,7 @@ def _inspect_duplicate(
         )
         if same_target:
             job_fn = clean_fn or dir_job.filename or "download"
-            suggested = os.path.basename(mgr._unique_dest(out_dir, job_fn))
+            suggested = _suggest(out_dir, job_fn)
             return {
                 "exists": True,
                 "kind": "incomplete",
@@ -744,7 +769,7 @@ def _inspect_duplicate(
         )
         if job_file_exists and same_target:
             job_fn = clean_fn or dir_job.filename or os.path.basename(job_dest) or "download"
-            suggested = os.path.basename(mgr._unique_dest(out_dir, job_fn))
+            suggested = _suggest(os.path.dirname(job_dest) or out_dir, job_fn)
             ex_size = dir_job.total or dir_job.downloaded
             try:
                 ex_size = os.path.getsize(job_dest)
@@ -764,7 +789,8 @@ def _inspect_duplicate(
 
     # 4) Existing file with the same name on disk (any origin)
     if disk_exists and clean_fn:
-        suggested = os.path.basename(mgr._unique_dest(out_dir, clean_fn))
+        target_parent = os.path.dirname(disk_path) or out_dir
+        suggested = _suggest(target_parent, clean_fn)
         return {
             "exists": True,
             "kind": "file_exists",

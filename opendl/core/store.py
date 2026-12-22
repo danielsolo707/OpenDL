@@ -7,12 +7,31 @@ import sqlite3
 import threading
 import time
 from typing import Optional
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import unquote, urlparse, urlunparse
+from urllib.request import url2pathname
 
 from .fsutil import secure_file_permissions
 from .model import Event, Job, Queue, Schedule, Status
 from .net import redact_url, url_has_credentials
 from .secrets import SecretBox, is_encrypted
+
+
+def file_uri_to_path(uri: str) -> str:
+    """Convert a `file://` URI (standard RFC 8089 or legacy `file://C:\\...`) to a local path."""
+    raw = (uri or "").strip()
+    p = urlparse(raw)
+    if p.scheme.lower() != "file":
+        return raw
+    netloc = unquote(p.netloc or "")
+    path_part = unquote(p.path or "")
+    # Handle legacy non-RFC URIs like `file://C:\foo\bar` or `file://C:/foo/bar`
+    if len(netloc) >= 2 and netloc[0].isalpha() and netloc[1] == ":":
+        joined = netloc + path_part
+        return os.path.normpath(joined)
+    raw_p = url2pathname(p.path or "")
+    if netloc and netloc.lower() != "localhost":
+        return "//" + netloc + raw_p
+    return raw_p
 
 
 def normalize_url_key(url: str) -> str:
@@ -32,6 +51,10 @@ def normalize_url_key(url: str) -> str:
             netloc = f"{netloc}:{port}"
         path = p.path or "/"
         return urlunparse((scheme, netloc, path, p.params, p.query, ""))
+    if scheme == "file":
+        raw_p = file_uri_to_path(raw)
+        if raw_p:
+            return "file://" + os.path.normcase(os.path.abspath(raw_p))
     return raw
 
 SCHEMA = """

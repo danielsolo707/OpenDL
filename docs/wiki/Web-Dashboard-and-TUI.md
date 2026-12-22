@@ -4,6 +4,8 @@ OpenDL gives you two live visual control centers backed by the same SQLite datab
 
 ## Dark Sea Glass Web Dashboard
 
+The **Dark Sea Glass** UI is built with Daniel's own design language. If you'd like to explore or reuse the same visual style in your own projects, check out the reference repository **[sea-glass-ui](https://github.com/danielsolo707/sea-glass-ui)** on GitHub.
+
 Start from the CLI (or click **Dashboard** in the browser extension):
 
 ```bash

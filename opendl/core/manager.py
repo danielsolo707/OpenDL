@@ -21,7 +21,6 @@ try:  # Windows advisory locking
 except Exception:  # pragma: no cover - non-Windows
     msvcrt = None  # type: ignore
 from urllib.parse import unquote, urlparse
-from urllib.request import url2pathname
 
 from .categorize import categorize, category_dir
 from .errors import ChecksumMismatchError, DownloadError, DownloadPaused, file_checksum, validate_checksum_type
@@ -488,11 +487,13 @@ class DownloadManager:
     def _queue(self, name: str) -> Optional[Queue]:
         return self.store.get_queue(name)
 
-    def _dest_taken(self, dest: str) -> bool:
+    def _dest_taken(self, dest: str, *, active_dests: Optional[set[str]] = None) -> bool:
         norm = os.path.normcase(os.path.abspath(dest))
         for p in (dest, dest + ".part", dest + ".opendl", dest + ".opendl-parts"):
             if os.path.exists(p):
                 return True
+        if active_dests is not None:
+            return norm in active_dests
         for j in self.store.list_jobs():
             if not j.dest:
                 continue
@@ -502,14 +503,22 @@ class DownloadManager:
                 return True
         return False
 
-    def _unique_dest(self, out_dir: str, filename: str) -> str:
+    def _active_dests_set(self) -> set[str]:
+        return {
+            os.path.normcase(os.path.abspath(j.dest))
+            for j in self.store.list_jobs()
+            if j.dest and j.status in (Status.QUEUED, Status.ACTIVE, Status.PAUSED)
+        }
+
+    def _unique_dest(self, out_dir: str, filename: str, *, active_dests: Optional[set[str]] = None) -> str:
+        taken = self._active_dests_set() if active_dests is None else active_dests
         candidate = os.path.join(out_dir, filename)
-        if not self._dest_taken(candidate):
+        if not self._dest_taken(candidate, active_dests=taken):
             return candidate
         stem, ext = os.path.splitext(filename)
         for i in range(1, 10000):
             candidate = os.path.join(out_dir, f"{stem} ({i}){ext}")
-            if not self._dest_taken(candidate):
+            if not self._dest_taken(candidate, active_dests=taken):
                 return candidate
         return os.path.join(out_dir, f"{stem}-{uuid.uuid4().hex[:8]}{ext}")
 
@@ -563,8 +572,14 @@ class DownloadManager:
         self._emit("schedule.fired", queue=sched.queue, data={"id": sched.id, "queue": sched.queue, "target": sched.target})
 
     # ---------------- add ----------------
-    def _pick_duplicate_match(self, url: str, dest_dir: Optional[str]) -> Optional[Job]:
-        matches = self.store.find_jobs_by_url(url)
+    def _pick_duplicate_match(
+        self,
+        url: str,
+        dest_dir: Optional[str],
+        *,
+        matches: Optional[list] = None,
+    ) -> Optional[Job]:
+        matches = self.store.find_jobs_by_url(url) if matches is None else list(matches)
         if not matches:
             return None
         if dest_dir:
@@ -658,10 +673,14 @@ class DownloadManager:
         if protocol == "file":
             if policy_obj is not None:
                 raise DownloadError("local file:// sources are blocked by origin policy")
+            eff_file_dup = (on_duplicate or "").strip().lower()
+            if eff_file_dup == "policy":
+                eff_file_dup = self.duplicate_policy
             return self._add_local_file(
                 url, filename=filename, dest_dir=dest_dir, queue=queue,
                 priority=priority, category=category, checksum=checksum,
                 checksum_type=checksum_type, meta=meta,
+                on_duplicate=eff_file_dup or "rename",
             )
 
         if on_duplicate is None:
@@ -823,14 +842,11 @@ class DownloadManager:
         checksum=None,
         checksum_type="sha256",
         meta=None,
+        on_duplicate: str = "rename",
     ):
         if src.lower().startswith("file://"):
-            p = urlparse(src)
-            raw = url2pathname(unquote(p.path))
-            if p.netloc and p.netloc not in ("", "localhost"):
-                src = "//" + p.netloc + raw
-            else:
-                src = raw
+            from .store import file_uri_to_path
+            src = file_uri_to_path(src)
         src = os.path.abspath(src)
         if os.path.isdir(src):
             raise ValueError(f"local source is a directory, not a file: {src}")
@@ -849,11 +865,14 @@ class DownloadManager:
         os.makedirs(out_dir, exist_ok=True)
         with self._lock:
             dest = os.path.join(out_dir, name)
-            same_file = os.path.abspath(src) == os.path.abspath(dest)
-            if not same_file and self._dest_taken(dest):
+            norm_src = os.path.normcase(os.path.abspath(src))
+            norm_dest = os.path.normcase(os.path.abspath(dest))
+            same_file = norm_src == norm_dest
+            if not same_file and on_duplicate != "overwrite" and self._dest_taken(dest):
                 dest = self._unique_dest(out_dir, name)
+                norm_dest = os.path.normcase(os.path.abspath(dest))
             copied = False
-            if os.path.abspath(src) != os.path.abspath(dest):
+            if norm_src != norm_dest:
                 shutil.copy2(src, dest)
                 copied = True
             job_meta = dict(meta or {})

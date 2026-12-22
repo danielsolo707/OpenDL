@@ -268,6 +268,20 @@ class RemoteMgr:
         qs = f"?job_id={urllib.parse.quote(job_id)}" if job_id else ""
         return self._get("/api/snapshot" + qs).get("data", {})
 
+    def check_duplicate(self, url: str, dest_dir: Optional[str] = None, filename: Optional[str] = None) -> dict:
+        payload: dict[str, Any] = {"url": url}
+        if dest_dir:
+            payload["dest_dir"] = dest_dir
+        if filename:
+            payload["filename"] = filename
+        res = self._post("/api/check_duplicate", payload)
+        data = res.get("data")
+        return data if isinstance(data, dict) else {"exists": False}
+
+    def disk_free(self, path: Optional[str] = None) -> int:
+        res = self._post("/api/disk_free", {"path": path} if path else {})
+        return int(res.get("free_disk_bytes") or 0)
+
     def wait(self, job_ids: Optional[Sequence[str]] = None, timeout: Optional[float] = None) -> bool:
         end = None if timeout is None else time.time() + timeout
         ids: Optional[set[str]] = set(job_ids) if job_ids else None

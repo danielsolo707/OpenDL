@@ -7,13 +7,16 @@ Full-featured control from inside the panel (local DownloadManager or RemoteMgr)
 """
 from __future__ import annotations
 
+import codecs
+import collections
 import json
 import os
 import subprocess
 import sys
 import threading
 import time
-from typing import Optional
+from pathlib import Path
+from typing import Any, Optional
 
 from ..core import default_state_dir
 from ..core.errors import DownloadError
@@ -102,11 +105,48 @@ class _TuiState:
         self.density: str = "comfortable"  # comfortable | compact
         self.columns: set = {"speed", "size", "eta", "queue"}
         self.drop_mode: bool = False
+        self.drop_hover: bool = False
         self.drop_flash_until: float = 0.0
+        self._empty_drop_visible: bool = False
+        self.ui_dirty: threading.Event = threading.Event()
+        self._probe_lock: threading.Lock = threading.Lock()
+        self._pending_probe: Optional[tuple] = None
 
     def notify(self, msg: str, ttl: float = 4.5) -> None:
         self.toast = msg
         self.toast_until = time.time() + ttl
+
+    def queue_probe_result(self, modal: ModalState, info) -> None:
+        with self._probe_lock:
+            self._pending_probe = (modal, info)
+        self.ui_dirty.set()
+
+    def drain_probe_results(self, mgr) -> bool:
+        with self._probe_lock:
+            item = self._pending_probe
+            self._pending_probe = None
+        if item is None:
+            return False
+        modal, info = item
+        cur_modal = self.modal
+        if cur_modal is None or cur_modal is not modal:
+            return False
+        cur_modal.payload["probing"] = False
+        cur_modal.payload["probe_done"] = True
+        if info is not None:
+            sz = getattr(info, "size", 0)
+            if sz and sz > 0:
+                cur_modal.payload["size"] = int(sz)
+            fn = getattr(info, "filename", None)
+            if fn and not cur_modal.payload.get("user_edited_fn"):
+                for fld in cur_modal.fields:
+                    if fld.key == "filename":
+                        fld.value = str(fn)
+                        if cur_modal.fields[cur_modal.focus_idx] is fld:
+                            cur_modal.cursor_pos = len(fld.value)
+                        break
+        _refresh_drop_modal_state(mgr, cur_modal)
+        return True
 
 
 def _mgr_config(mgr) -> dict:
@@ -557,13 +597,8 @@ def _strip_dropped_token(raw: str) -> str:
     if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
         s = s[1:-1].strip()
     if s.lower().startswith("file://"):
-        from urllib.parse import unquote, urlparse
-        from urllib.request import url2pathname
-        p = urlparse(s)
-        raw_p = url2pathname(unquote(p.path))
-        if p.netloc and p.netloc.lower() not in ("", "localhost"):
-            return "//" + p.netloc + raw_p
-        return raw_p
+        from ..core.store import file_uri_to_path
+        return file_uri_to_path(s)
     if os.name != "nt" and "\\ " in s:
         s = s.replace("\\ ", " ")
     return s
@@ -650,10 +685,14 @@ def _parse_dropped_payload(raw_text: str) -> Optional[dict]:
                     "size": 0,
                     "source_display": f"{len(batch_urls)} links from {bname}",
                 }
+        try:
+            file_uri = Path(expanded).as_uri()
+        except ValueError:
+            file_uri = "file://" + expanded
         return {
             "kind": "file",
             "badge": "LOCAL FILE",
-            "sources": ["file://" + expanded],
+            "sources": [file_uri],
             "filename": bname,
             "size": fsize,
             "source_display": f"{expanded} ({_human(fsize)})" if fsize else expanded,
@@ -661,10 +700,36 @@ def _parse_dropped_payload(raw_text: str) -> Optional[dict]:
     return None
 
 
+def _check_dup_any_mgr(mgr, url: str, out_dir: str, filename: Optional[str]) -> dict:
+    """Check duplicate status on either a local DownloadManager or a RemoteMgr."""
+    if hasattr(mgr, "check_duplicate"):
+        try:
+            return mgr.check_duplicate(url, dest_dir=out_dir, filename=filename)
+        except Exception:
+            return {"exists": False}
+    from ..web.daemon import _inspect_duplicate
+    return _inspect_duplicate(mgr, url, out_dir, filename)
+
+
+def _cached_free_disk_bytes(mgr, modal: ModalState, out_dir: str) -> int:
+    norm_dir = os.path.normcase(os.path.abspath(os.path.expanduser(out_dir or ".")))
+    if modal.payload.get("_cached_disk_dir") == norm_dir:
+        return int(modal.payload.get("_cached_disk_free") or 0)
+    if hasattr(mgr, "disk_free"):
+        try:
+            free_b = int(mgr.disk_free(out_dir) or 0)
+        except Exception:
+            free_b = 0
+    else:
+        from ..web.daemon import _free_disk_bytes
+        free_b = _free_disk_bytes(out_dir)
+    modal.payload["_cached_disk_dir"] = norm_dir
+    modal.payload["_cached_disk_free"] = free_b
+    return free_b
+
+
 def _refresh_drop_modal_state(mgr, modal: ModalState) -> None:
     """Update live disk-space, size line, and duplicate fields inside the New Download modal."""
-    from ..web.daemon import _free_disk_bytes, _inspect_duplicate
-
     cfg = _mgr_config(mgr)
     out_dir = str(cfg.get("download_dir", ".") or ".")
     fn_val = ""
@@ -674,7 +739,7 @@ def _refresh_drop_modal_state(mgr, modal: ModalState) -> None:
         elif fld.key == "filename":
             fn_val = str(fld.value or "").strip()
 
-    free_b = _free_disk_bytes(out_dir)
+    free_b = _cached_free_disk_bytes(mgr, modal, out_dir)
     known_sz = int(modal.payload.get("size") or 0)
     probing = bool(modal.payload.get("probing"))
     sz_txt = _human(known_sz) if known_sz > 0 else ("checking…" if probing else "Unknown")
@@ -683,7 +748,25 @@ def _refresh_drop_modal_state(mgr, modal: ModalState) -> None:
 
     sources = modal.payload.get("sources") or []
     if len(sources) == 1 and modal.payload.get("kind") != "batch":
-        dup = _inspect_duplicate(mgr, str(sources[0]), out_dir, fn_val or None)
+        src0 = str(sources[0])
+        if modal.payload.get("user_edited_fn"):
+            # Explicit user rename clears duplicate match if the new filename doesn't collide.
+            dup = _check_dup_any_mgr(mgr, src0, out_dir, fn_val or None)
+        else:
+            # First match by URL without locking to an unedited URL-guessed basename
+            # (catches Content-Disposition/redirect/renamed/categorized duplicates immediately).
+            dup = _check_dup_any_mgr(mgr, src0, out_dir, None)
+            if dup.get("exists") and not modal.payload.get("probe_done") and modal.payload.get("kind") == "url":
+                ex_name = str(dup.get("filename") or "")
+                if ex_name and ex_name != fn_val:
+                    for fld in modal.fields:
+                        if fld.key == "filename":
+                            fld.value = ex_name
+                            if modal.fields[modal.focus_idx] is fld:
+                                modal.cursor_pos = len(ex_name)
+                            break
+            elif not dup.get("exists") and fn_val:
+                dup = _check_dup_any_mgr(mgr, src0, out_dir, fn_val)
     else:
         dup = {"exists": False}
     modal.payload["duplicate"] = dup
@@ -739,6 +822,7 @@ def _open_drop_download_modal(mgr, state: _TuiState, parsed: dict) -> ModalState
             "source_display": parsed.get("source_display") or (sources[0] if sources else ""),
             "size": init_sz,
             "probing": is_http,
+            "probe_done": False,
             "user_edited_fn": False,
         },
     )
@@ -748,6 +832,7 @@ def _open_drop_download_modal(mgr, state: _TuiState, parsed: dict) -> ModalState
         url = str(sources[0])
 
         def _bg_probe() -> None:
+            info = None
             try:
                 from ..core.probe import probe as _probe_url
                 info = _probe_url(
@@ -758,23 +843,10 @@ def _open_drop_download_modal(mgr, state: _TuiState, parsed: dict) -> ModalState
                     proxy_url=getattr(mgr, "proxy_url", "") or None,
                     retries=0,
                 )
-                if state.modal is not modal:
-                    return
-                modal.payload["probing"] = False
-                if info.size and info.size > 0:
-                    modal.payload["size"] = int(info.size)
-                if info.filename and not modal.payload.get("user_edited_fn"):
-                    for fld in modal.fields:
-                        if fld.key == "filename":
-                            fld.value = info.filename
-                            if modal.fields[modal.focus_idx] is fld:
-                                modal.cursor_pos = len(info.filename)
-                            break
-                _refresh_drop_modal_state(mgr, modal)
             except Exception:
-                modal.payload["probing"] = False
-                if state.modal is modal:
-                    _refresh_drop_modal_state(mgr, modal)
+                info = None
+            if state.modal is modal:
+                state.queue_probe_result(modal, info)
 
         threading.Thread(target=_bg_probe, daemon=True).start()
     return modal
@@ -1307,6 +1379,7 @@ def _execute_command(mgr, state: _TuiState, cmd: str, data: dict) -> None:
             else:
                 added += 1
         state.drop_mode = False
+        state.drop_hover = False
         state.view = "downloads"
         if resumed and not added:
             state.notify(f"resumed {resumed} existing download(s)")
@@ -1756,6 +1829,13 @@ def _handle_mouse_click(mgr, state: Optional[_TuiState], btn: int, col: int, row
                 else:
                     state.marked.add(jid)
             return True
+        if kind == "row_redownload":
+            idx = hit[1]
+            jobs = _filtered_jobs(mgr, state)
+            if 0 <= idx < len(jobs):
+                state.selected_idx = idx
+                _execute_command(mgr, state, "job_retry", {"job_id": jobs[idx].id})
+            return True
         if kind == "queue_conc_toggle":
             state.selected_idx = hit[1]
             return handle_key(mgr, "s", state)
@@ -1807,8 +1887,55 @@ def _handle_mouse_click(mgr, state: Optional[_TuiState], btn: int, col: int, row
     return True
 
 
+def _read_clipboard_win32() -> Optional[str]:
+    """Instant Win32 CF_UNICODETEXT clipboard reader (avoids slow PowerShell startup)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        u32.OpenClipboard.argtypes = [wintypes.HWND]
+        u32.OpenClipboard.restype = wintypes.BOOL
+        u32.CloseClipboard.argtypes = []
+        u32.CloseClipboard.restype = wintypes.BOOL
+        u32.GetClipboardData.argtypes = [wintypes.UINT]
+        u32.GetClipboardData.restype = wintypes.HANDLE
+        u32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+        u32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+        k32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        k32.GlobalLock.restype = ctypes.c_void_p
+        k32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        k32.GlobalUnlock.restype = wintypes.BOOL
+        CF_UNICODETEXT = 13
+        if not u32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+            return ""
+        if not u32.OpenClipboard(None):
+            return None
+        try:
+            handle = u32.GetClipboardData(CF_UNICODETEXT)
+            if not handle:
+                return ""
+            ptr = k32.GlobalLock(handle)
+            if not ptr:
+                return ""
+            try:
+                return ctypes.wstring_at(ptr) or ""
+            finally:
+                k32.GlobalUnlock(handle)
+        finally:
+            u32.CloseClipboard()
+    except Exception:
+        return None
+
+
 def _read_clipboard() -> str:
-    """Best-effort clipboard text read (Ctrl+V inside modal text fields)."""
+    """Best-effort clipboard text read (Ctrl+V inside modal text fields or main view)."""
+    if os.name == "nt":
+        fast = _read_clipboard_win32()
+        if fast is not None:
+            return fast
     try:
         if os.name == "nt":
             cmd = ["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"]
@@ -1866,6 +1993,9 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
     if key == "RESIZE":
         return True
 
+    if state is not None:
+        state.drain_probe_results(mgr)
+
     # Mouse events (ANSI SGR: ("MOUSE", btn, col, row))
     if isinstance(key, tuple) and key[0] == "MOUSE":
         _, btn, col, row = key
@@ -1894,10 +2024,12 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
             parsed = _parse_dropped_payload(pasted)
             if parsed:
                 state.drop_mode = False
+                state.drop_hover = False
                 state.drop_flash_until = time.time() + 0.35
                 state.view = "downloads"
                 state.modal = _open_drop_download_modal(mgr, state, parsed)
             else:
+                state.drop_hover = False
                 state.notify("dropped text is not a URL or file")
         return True
 
@@ -1936,6 +2068,7 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
         parsed = _parse_dropped_payload(clip)
         if parsed:
             state.drop_mode = False
+            state.drop_hover = False
             state.view = "downloads"
             state.modal = _open_drop_download_modal(mgr, state, parsed)
         else:
@@ -1982,8 +2115,9 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
         return True
 
     if key == "\x1b":
-        if state is not None and state.drop_mode:
+        if state is not None and (state.drop_mode or state.drop_hover):
             state.drop_mode = False
+            state.drop_hover = False
             return True
         if state is not None and state.visual_anchor is not None:
             state.visual_anchor = None
@@ -2003,6 +2137,9 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
             return True
         if key in ("?", "F1"):
             state.modal = _open_unified_menu(mgr, state, tab="help")
+            return True
+        if key == "D":
+            _execute_command(mgr, state, "open_drop_mode", {})
             return True
         if key in ("\t", "]"):
             idx = _VIEWS.index(state.view)
@@ -2246,9 +2383,6 @@ def handle_key(mgr, key, state: Optional[_TuiState] = None, *, interactive_promp
                     mgr.cancel(tid)
                 state.notify(f"canceled {len(targets)} job(s)")
                 return True
-            if key == "D":
-                _execute_command(mgr, state, "open_drop_mode", {})
-                return True
             if k in ("d", "del") and (sel_job is not None or state.marked):
                 _execute_command(mgr, state, "open_delete", {})
                 return True
@@ -2355,6 +2489,250 @@ def _looks_like_drop_burst(text: str) -> bool:
 
 
 _WIN_MOUSE_PREV_BTN = 0
+_WIN_PENDING_EVENTS: collections.deque = collections.deque()
+_POSIX_RX_BUF = bytearray()
+_POSIX_PASTE_START = b"\x1b[200~"
+_POSIX_PASTE_END = b"\x1b[201~"
+_WIN_TERMINAL_CLASSES = frozenset({
+    "CASCADIA_HOSTING_WINDOW_CLASS",
+    "ConsoleWindowClass",
+    "PseudoConsoleWindow",
+    "VirtualConsoleClass",
+    "org.wezfurlong.wezterm",
+    "Alacritty",
+    "mintty",
+})
+
+
+class _WinDragHoverWatcher:
+    """Detect external file/link drags hovering over our Windows terminal before drop."""
+
+    def __init__(self, *, release_grace: float = 0.22):
+        self._release_grace = release_grace
+        self._enabled = sys.platform == "win32"
+        self._hwnd: int = 0
+        self._btn_was_down = False
+        self._started_outside = False
+        self._hovering = False
+        self._dismissed_until_release = False
+        self._release_grace_until = 0.0
+        self._last_hwnd_check = 0.0
+        self._ancestor_pids: Optional[set[int]] = None
+        self._ctypes: Any = None
+        self._wintypes: Any = None
+        self._POINT: Any = None
+        self._PROCESSENTRY32W: Any = None
+        self._u32: Any = None
+        self._k32: Any = None
+        if self._enabled:
+            self._init_win32()
+
+    def _init_win32(self) -> None:
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _POINT(ctypes.Structure):
+                _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+            class _PROCESSENTRY32W(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wintypes.DWORD),
+                    ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", ctypes.c_wchar * 260),
+                ]
+
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetConsoleWindow.argtypes = []
+            k32.GetConsoleWindow.restype = wintypes.HWND
+            u32.IsWindow.argtypes = [wintypes.HWND]
+            u32.IsWindow.restype = wintypes.BOOL
+            u32.IsWindowVisible.argtypes = [wintypes.HWND]
+            u32.IsWindowVisible.restype = wintypes.BOOL
+            u32.GetForegroundWindow.argtypes = []
+            u32.GetForegroundWindow.restype = wintypes.HWND
+            u32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+            u32.GetAsyncKeyState.restype = ctypes.c_short
+            u32.GetCursorPos.argtypes = [ctypes.POINTER(_POINT)]
+            u32.GetCursorPos.restype = wintypes.BOOL
+            u32.WindowFromPoint.argtypes = [_POINT]
+            u32.WindowFromPoint.restype = wintypes.HWND
+            u32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+            u32.GetAncestor.restype = wintypes.HWND
+            u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+            u32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+            u32.GetClassNameW.restype = ctypes.c_int
+            k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+            k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+            k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+            k32.Process32FirstW.restype = wintypes.BOOL
+            k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+            k32.Process32NextW.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+
+            self._ctypes = ctypes
+            self._wintypes = wintypes
+            self._POINT = _POINT
+            self._PROCESSENTRY32W = _PROCESSENTRY32W
+            self._u32 = u32
+            self._k32 = k32
+            self._hwnd = self._resolve_terminal_hwnd()
+        except Exception:
+            self._enabled = False
+
+    def _window_class(self, hwnd: int) -> str:
+        if not hwnd:
+            return ""
+        buf = self._ctypes.create_unicode_buffer(128)
+        if self._u32.GetClassNameW(hwnd, buf, 128) > 0:
+            return str(buf.value or "")
+        return ""
+
+    def _collect_ancestor_pids(self) -> set[int]:
+        if self._ancestor_pids is not None:
+            return self._ancestor_pids
+        parents: dict[int, tuple[int, str]] = {}
+        snap = self._k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if snap and snap != self._ctypes.c_void_p(-1).value:
+            try:
+                pe = self._PROCESSENTRY32W()
+                pe.dwSize = self._ctypes.sizeof(self._PROCESSENTRY32W)
+                ok = self._k32.Process32FirstW(snap, self._ctypes.byref(pe))
+                while ok:
+                    parents[int(pe.th32ProcessID)] = (int(pe.th32ParentProcessID), str(pe.szExeFile or "").lower())
+                    ok = self._k32.Process32NextW(snap, self._ctypes.byref(pe))
+            finally:
+                self._k32.CloseHandle(snap)
+        chain: set[int] = set()
+        cur = os.getpid()
+        for _ in range(16):
+            if cur in chain or cur not in parents:
+                break
+            ppid, exe = parents[cur]
+            if exe in ("explorer.exe", "wininit.exe", "services.exe", "smss.exe"):
+                break
+            chain.add(cur)
+            if not ppid or ppid == cur:
+                break
+            cur = ppid
+        self._ancestor_pids = chain
+        return chain
+
+    def _resolve_terminal_hwnd(self) -> int:
+        if sys.platform != "win32":
+            return 0
+        # 1) Legacy ConHost or direct visible console window
+        con_hwnd = int(self._k32.GetConsoleWindow() or 0)
+        if con_hwnd and self._u32.IsWindowVisible(con_hwnd):
+            root = int(self._u32.GetAncestor(con_hwnd, 2) or con_hwnd)
+            return root
+        # 2) Ancestor process top-level terminal window (Windows Terminal, WezTerm, Alacritty, VS Code)
+        anc = self._collect_ancestor_pids()
+        allow_electron = bool(os.environ.get("TERM_PROGRAM"))
+        found: list[tuple[int, int]] = []
+
+        @self._ctypes.WINFUNCTYPE(self._wintypes.BOOL, self._wintypes.HWND, self._wintypes.LPARAM)
+        def _enum_cb(hwnd, _lp):
+            h = int(hwnd or 0)
+            if not h or not self._u32.IsWindowVisible(h):
+                return True
+            pid = self._wintypes.DWORD()
+            self._u32.GetWindowThreadProcessId(h, self._ctypes.byref(pid))
+            if int(pid.value) not in anc:
+                return True
+            cls = self._window_class(h)
+            if cls in _WIN_TERMINAL_CLASSES:
+                prio = 0 if cls in ("CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass") else 1
+                found.append((prio, h))
+            elif allow_electron and cls == "Chrome_WidgetWin_1":
+                found.append((2, h))
+            return True
+
+        self._u32.EnumWindows(_enum_cb, 0)
+        if found:
+            found.sort(key=lambda pair: pair[0])
+            return found[0][1]
+        # 3) Fallback for Windows 11 def-term COM-launched Windows Terminal tabs
+        if os.environ.get("WT_SESSION"):
+            fg = int(self._u32.GetForegroundWindow() or 0)
+            if fg and self._window_class(fg) in ("CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass"):
+                return fg
+        return 0
+
+    def _window_under_cursor(self) -> int:
+        pt = self._POINT()
+        if not self._u32.GetCursorPos(self._ctypes.byref(pt)):
+            return 0
+        raw = int(self._u32.WindowFromPoint(pt) or 0)
+        if not raw:
+            return 0
+        return int(self._u32.GetAncestor(raw, 2) or raw)
+
+    def dismiss(self) -> None:
+        self._hovering = False
+        self._release_grace_until = 0.0
+        self._dismissed_until_release = True
+
+    def clear_after_drop(self) -> None:
+        self._hovering = False
+        self._started_outside = False
+        self._release_grace_until = 0.0
+
+    def step(self, lbtn_down: bool, under_hwnd: int, target_hwnd: int, now: float) -> bool:
+        """Pure state transition helper (easy to unit test on any OS)."""
+        if not target_hwnd:
+            self._btn_was_down = lbtn_down
+            self._hovering = False
+            self._started_outside = False
+            return False
+        if lbtn_down and not self._btn_was_down:
+            self._started_outside = (under_hwnd != target_hwnd)
+            self._dismissed_until_release = False
+            self._release_grace_until = 0.0
+        if lbtn_down:
+            if self._started_outside and not self._dismissed_until_release:
+                self._hovering = (under_hwnd == target_hwnd)
+            else:
+                self._hovering = False
+        else:
+            if self._btn_was_down and self._hovering:
+                self._release_grace_until = now + self._release_grace
+            self._btn_was_down = False
+            self._started_outside = False
+            self._dismissed_until_release = False
+            if self._release_grace_until > now:
+                return True
+            self._hovering = False
+            return False
+        self._btn_was_down = True
+        return self._hovering
+
+    def poll(self) -> bool:
+        if not self._enabled:
+            return False
+        now = time.monotonic()
+        if not self._hwnd or not self._u32.IsWindow(self._hwnd):
+            if now - self._last_hwnd_check >= 0.5:
+                self._last_hwnd_check = now
+                self._hwnd = self._resolve_terminal_hwnd()
+        try:
+            lbtn_down = bool(self._u32.GetAsyncKeyState(0x01) & 0x8000)
+            under = self._window_under_cursor()
+        except Exception:
+            return False
+        return self.step(lbtn_down, under, self._hwnd, now)
 
 
 def _win_console_types():
@@ -2415,6 +2793,8 @@ def _win_console_types():
 def _win_read_event():
     """Read one actionable keyboard or mouse event directly from Win32 Console Input Buffer."""
     global _WIN_MOUSE_PREV_BTN
+    if _WIN_PENDING_EVENTS:
+        return _WIN_PENDING_EVENTS.popleft()
     import ctypes
     k32 = ctypes.windll.kernel32
     h_in = k32.GetStdHandle(-10)
@@ -2542,6 +2922,8 @@ def _win_read_event():
                     burst_str = "".join(burst)
                     if _looks_like_drop_burst(burst_str):
                         return ("PASTE", burst_str)
+                    if len(burst) > 1:
+                        _WIN_PENDING_EVENTS.extend(burst[1:])
                     return burst[0]
                 return wch
     return None
@@ -2576,6 +2958,134 @@ def _real_stdio():
     return sin, sout
 
 
+def _parse_posix_rx_buf(buf: bytearray, read_more=None):
+    """Parse one event from a raw POSIX byte buffer without mixing buffered I/O and select()."""
+    if not buf and read_more is not None:
+        chunk = read_more(0.0)
+        if chunk:
+            buf.extend(chunk)
+    if not buf:
+        return None
+
+    b0 = buf[0]
+    if b0 == 0x1B:
+        # Ensure we have follow-up bytes if they arrived in a closely following packet.
+        if len(buf) == 1 and read_more is not None:
+            chunk = read_more(0.015)
+            if chunk:
+                buf.extend(chunk)
+        if len(buf) == 1:
+            del buf[:1]
+            return "\x1b"
+
+        if buf[1:2] == b"O":
+            if len(buf) < 3 and read_more is not None:
+                chunk = read_more(0.015)
+                if chunk:
+                    buf.extend(chunk)
+            if len(buf) >= 3:
+                fcode = chr(buf[2])
+                del buf[:3]
+                return {"P": "F1", "Q": "F2", "H": "HOME", "F": "END"}.get(fcode, "\x1b")
+            del buf[:1]
+            return "\x1b"
+
+        if buf[1:2] == b"[":
+            # Wait briefly until a CSI terminator arrives (up to 32 bytes)
+            pos = 2
+            while True:
+                while pos < len(buf) and pos < 34:
+                    cb = buf[pos]
+                    pos += 1
+                    if 0x40 <= cb <= 0x7E:
+                        seq = buf[2:pos].decode("ascii", errors="ignore")
+                        parsed_csi = _parse_ansi_csi(seq)
+                        if parsed_csi == "PASTE_START":
+                            del buf[:pos]
+                            # Accumulate until \x1b[201~ (handles single-chunk and split PTY writes!)
+                            end_deadline = time.monotonic() + 1.0
+                            while len(buf) < 131072:
+                                end_idx = buf.find(_POSIX_PASTE_END)
+                                if end_idx != -1:
+                                    raw_paste = bytes(buf[:end_idx])
+                                    del buf[:end_idx + len(_POSIX_PASTE_END)]
+                                    return ("PASTE", raw_paste.decode("utf-8", errors="ignore"))
+                                if read_more is None or time.monotonic() >= end_deadline:
+                                    break
+                                chunk = read_more(0.05)
+                                if not chunk:
+                                    break
+                                buf.extend(chunk)
+                                end_deadline = time.monotonic() + 0.25
+                            raw_paste = bytes(buf)
+                            buf.clear()
+                            return ("PASTE", raw_paste.decode("utf-8", errors="ignore"))
+                        del buf[:pos]
+                        return parsed_csi
+                if pos >= 34 or read_more is None:
+                    break
+                chunk = read_more(0.015)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            del buf[:1]
+            return "\x1b"
+
+        del buf[:1]
+        return "\x1b"
+
+    # Unbracketed paste/drop burst (e.g. terminal/PTY dropped raw URL or path without ESC[200~)
+    if len(buf) >= 4:
+        esc_pos = buf.find(b"\x1b")
+        nl_pos = -1
+        for sep_b in (b"\r", b"\n"):
+            p = buf.find(sep_b)
+            if p != -1 and (nl_pos == -1 or p < nl_pos):
+                nl_pos = p
+        cut = len(buf)
+        if esc_pos != -1:
+            cut = min(cut, esc_pos)
+        if nl_pos != -1 and nl_pos > 0:
+            cut = min(cut, nl_pos)
+        if cut >= 4:
+            cand = bytes(buf[:cut]).decode("utf-8", errors="ignore")
+            if _looks_like_drop_burst(cand):
+                consume = cut
+                while consume < len(buf) and buf[consume] in (0x0D, 0x0A):
+                    consume += 1
+                del buf[:consume]
+                return ("PASTE", cand)
+
+    # Normal single character (supports multi-byte UTF-8)
+    dec = codecs.getincrementaldecoder("utf-8")("ignore")
+    for idx in range(min(4, len(buf))):
+        ch = dec.decode(bytes([buf[idx]]), final=False)
+        if ch:
+            del buf[:idx + 1]
+            return ch
+        if read_more is not None and idx + 1 == len(buf):
+            chunk = read_more(0.01)
+            if chunk:
+                buf.extend(chunk)
+    b_raw = bytes(buf[:1])
+    del buf[:1]
+    return b_raw.decode("utf-8", errors="ignore") or None
+
+
+def _posix_read_key(sin):
+    import select
+    fd = sin.fileno()
+
+    def _read_more(timeout: float) -> bytes:
+        ready, _, _ = select.select([fd], [], [], timeout)
+        if not ready:
+            return b""
+        try:
+            return os.read(fd, 4096)
+        except OSError:
+            return b""
+
+    return _parse_posix_rx_buf(_POSIX_RX_BUF, _read_more)
 def _read_key():
     sin, _ = _real_stdio()
     try:
@@ -2622,37 +3132,11 @@ def _read_key():
                     return "\x1b"
                 return ch.decode(errors="ignore")
             return None
-        import select
-        if select.select([sys.stdin], [], [], 0)[0]:
-            ch = sys.stdin.read(1)
-            if ch == "\x1b":
-                if select.select([sys.stdin], [], [], 0.01)[0]:
-                    nxt = sys.stdin.read(1)
-                    if nxt == "O" and select.select([sys.stdin], [], [], 0.01)[0]:
-                        fcode = sys.stdin.read(1)
-                        return {"P": "F1", "Q": "F2"}.get(fcode, "\x1b")
-                    if nxt == "[":
-                        buf = ""
-                        while select.select([sys.stdin], [], [], 0.01)[0] and len(buf) < 24:
-                            c = sys.stdin.read(1)
-                            buf += c
-                            if c.isalpha() or c in ("~",):
-                                break
-                        parsed_csi = _parse_ansi_csi(buf)
-                        if parsed_csi == "PASTE_START":
-                            pbuf_p: list[str] = []
-                            while len(pbuf_p) < 65536 and select.select([sys.stdin], [], [], 0.05)[0]:
-                                pbuf_p.append(sys.stdin.read(1))
-                                if "".join(pbuf_p[-6:]) == "\x1b[201~":
-                                    del pbuf_p[-6:]
-                                    break
-                            return ("PASTE", "".join(pbuf_p))
-                        return parsed_csi
-                return "\x1b"
-            return ch
+        if not sin:
+            return None
+        return _posix_read_key(sin)
     except Exception:
         return None
-    return None
 
 
 class _RawStdin:
@@ -2742,6 +3226,7 @@ def run_tui(mgr, interval: float = 1.0):
 
     if _HAS_RICH and sout and sout.isatty():
         console = Console()
+        hover_watcher = _WinDragHoverWatcher()
         try:
             with Live(console=console, screen=True, auto_refresh=False, redirect_stdout=False, redirect_stderr=False) as live:
                 with _RawStdin(mouse=True):
@@ -2753,19 +3238,40 @@ def run_tui(mgr, interval: float = 1.0):
                             )
                         except Exception as e:  # noqa
                             live.update(Panel(Text(f"OpenDL: backend unavailable ({e}). Retrying…", style="red"), title="OpenDL"), refresh=True)
-                        end = time.time() + state.interval
+                        animating = (
+                            state.modal is None
+                            and (state.drop_hover or state.drop_mode or (state.view == "downloads" and state._empty_drop_visible))
+                        )
+                        tick_len = 0.10 if animating else state.interval
+                        end = time.time() + tick_len
                         while time.time() < end:
+                            dirty = False
+                            if state.ui_dirty.is_set():
+                                state.ui_dirty.clear()
+                                dirty = True
+                            if state.modal is None:
+                                hovering = hover_watcher.poll()
+                                if hovering != state.drop_hover:
+                                    state.drop_hover = hovering
+                                    dirty = True
+                            elif state.drop_hover:
+                                state.drop_hover = False
+                                hover_watcher.clear_after_drop()
                             key = _read_key()
                             if key:
                                 try:
+                                    if key == "\x1b" and state.drop_hover:
+                                        hover_watcher.dismiss()
+                                    if isinstance(key, tuple) and key[0] == "PASTE":
+                                        hover_watcher.clear_after_drop()
                                     if not handle_key(mgr, key, state):
                                         return
-                                    live.update(
-                                        build_rich_renderable(mgr, state, term_width=console.width, term_height=console.height),
-                                        refresh=True,
-                                    )
+                                    dirty = True
                                 except Exception as e:  # noqa
                                     state.notify(f"error: {e}")
+                                    dirty = True
+                            if dirty:
+                                break
                             time.sleep(0.03)
         except KeyboardInterrupt:
             return

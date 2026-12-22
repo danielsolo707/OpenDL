@@ -1479,6 +1479,240 @@ class TestTuiDesignPolish(_TempMixin, unittest.TestCase):
         handle_key(mgr, "\x1b", state)
         self.assertFalse(state.drop_mode)
 
+    @unittest.skipUnless(_HAS_RICH, "requires the optional 'tui' extra (rich)")
+    def test_posix_bracketed_paste_and_unbracketed_drop_single_chunk(self):
+        from opendl.tui.app import _parse_posix_rx_buf
+
+        # Single-chunk PTY write (reproduces the buffered sys.stdin.read(1)+select bug on Linux)
+        buf = bytearray(b"\x1b[200~https://example.com/linux-drop.iso\x1b[201~")
+        got = _parse_posix_rx_buf(buf, read_more=None)
+        self.assertEqual(got, ("PASTE", "https://example.com/linux-drop.iso"))
+        self.assertEqual(len(buf), 0)
+
+        # Multi-chunk bracketed paste delivered lazily via read_more
+        chunks = [b"part2.zip\x1b[201~"]
+        buf2 = bytearray(b"\x1b[200~https://example.com/")
+        got2 = _parse_posix_rx_buf(buf2, read_more=lambda _t: chunks.pop(0) if chunks else b"")
+        self.assertEqual(got2, ("PASTE", "https://example.com/part2.zip"))
+
+        # Standard sequences & bare ESC still work cleanly
+        self.assertEqual(_parse_posix_rx_buf(bytearray(b"\x1b"), read_more=lambda _t: b""), "\x1b")
+        self.assertEqual(_parse_posix_rx_buf(bytearray(b"\x1b[A")), "UP")
+        self.assertEqual(_parse_posix_rx_buf(bytearray(b"\x1bOP")), "F1")
+        self.assertEqual(_parse_posix_rx_buf(bytearray(b"\x1b[<0;12;4M")), ("MOUSE", 0, 12, 4))
+
+        # Unbracketed drop burst + multi-byte UTF-8 character
+        self.assertEqual(
+            _parse_posix_rx_buf(bytearray(b"https://example.com/raw.zip\r\n")),
+            ("PASTE", "https://example.com/raw.zip"),
+        )
+        self.assertEqual(_parse_posix_rx_buf(bytearray("سلام".encode("utf-8"))), "س")
+
+        # Real os.pipe() single-write check on POSIX
+        if os.name != "nt":
+            from opendl.tui import app as tui_app
+            rfd, wfd = os.pipe()
+            try:
+                os.write(wfd, b"\x1b[200~https://example.com/pty-real.zip\x1b[201~")
+                tui_app._POSIX_RX_BUF.clear()
+                with os.fdopen(rfd, "rb", closefd=False) as rf:
+                    ev = tui_app._posix_read_key(rf)
+                self.assertEqual(ev, ("PASTE", "https://example.com/pty-real.zip"))
+            finally:
+                os.close(rfd)
+                os.close(wfd)
+
+        # Dropping while in Drop Zone opens New Download modal (does not exit to empty list)
+        _, _, mgr = self._mk_mgr()
+        state = _TuiState()
+        state.drop_mode = True
+        with mock_env_no_probe():
+            handle_key(mgr, ("PASTE", "https://example.com/linux-drop.iso"), state)
+        self.assertFalse(state.drop_mode)
+        self.assertIsNotNone(state.modal)
+        self.assertEqual(state.modal.action_id, "submit_drop_download")
+
+    @unittest.skipUnless(_HAS_RICH, "requires the optional 'tui' extra (rich)")
+    def test_win_drag_hover_watcher_and_global_d_shortcut(self):
+        from opendl.tui.app import _WinDragHoverWatcher
+
+        w = _WinDragHoverWatcher(release_grace=0.2)
+        term, explorer = 1001, 2002
+
+        # Pressing inside terminal (normal click/select) never triggers external drag-hover
+        self.assertFalse(w.step(True, term, term, 1.00))
+        self.assertFalse(w.step(True, term, term, 1.05))
+        self.assertFalse(w.step(False, term, term, 1.10))
+
+        # Pressing outside (Explorer) and dragging over terminal triggers hover overlay immediately
+        self.assertFalse(w.step(True, explorer, term, 2.00))
+        self.assertTrue(w.step(True, term, term, 2.05))
+        self.assertFalse(w.step(True, explorer, term, 2.10))
+        self.assertTrue(w.step(True, term, term, 2.15))
+
+        # Releasing holds briefly during grace period so drop transitions smoothly, then clears
+        self.assertTrue(w.step(False, term, term, 2.20))
+        self.assertFalse(w.step(False, term, term, 2.50))
+
+        # Esc dismiss() suppresses hover until next drag
+        self.assertFalse(w.step(True, explorer, term, 3.00))
+        self.assertTrue(w.step(True, term, term, 3.05))
+        w.dismiss()
+        self.assertFalse(w.step(True, term, term, 3.10))
+        self.assertFalse(w.step(False, term, term, 3.20))
+
+        # Hover overlay renders over non-empty Downloads list & 'D' works from any tab
+        _, _, mgr = self._mk_mgr()
+        mgr.add("https://example.com/existing.bin")
+        state = _TuiState()
+        state.drop_hover = True
+        txt = _render_text(build_rich_renderable(mgr, state, term_width=110, term_height=28), width=110, height=28)
+        self.assertIn("Release file or link here to download", txt)
+        state.drop_hover = False
+        state.view = "queues"
+        handle_key(mgr, "D", state)
+        self.assertEqual(state.view, "downloads")
+        self.assertTrue(state.drop_mode)
+
+    @unittest.skipUnless(_HAS_RICH, "requires the optional 'tui' extra (rich)")
+    def test_drop_modal_duplicate_url_cd_categorized_local_file_and_remote_mgr(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+        from opendl.core.model import Job
+        from opendl.core.store import file_uri_to_path, normalize_url_key
+        from opendl.tui.app import _parse_dropped_payload, _strip_dropped_token
+
+        td, dl, mgr = self._mk_mgr()
+        state = _TuiState()
+
+        # 1) Legacy Windows-style file://C:\... and RFC file:///C:/... both normalize cleanly
+        if os.name == "nt":
+            self.assertEqual(file_uri_to_path(r"file://C:\Users\demo\my file.png"), r"C:\Users\demo\my file.png")
+            self.assertEqual(
+                normalize_url_key(r"file://c:\Users\demo\a.png"),
+                normalize_url_key("file:///C:/Users/demo/a.png"),
+            )
+            self.assertEqual(_strip_dropped_token("file:///C:/Users/demo/my%20file.png"), r"C:\Users\demo\my file.png")
+
+        # 2) Dropping a local file with spaces uses valid RFC URI and adds without FileNotFoundError
+        src_dir = os.path.join(td, "src files")
+        os.makedirs(src_dir, exist_ok=True)
+        local_f = os.path.join(src_dir, "hello world.bin")
+        with open(local_f, "wb") as fp:
+            fp.write(b"local-drop-bytes")
+        parsed_local = _parse_dropped_payload(f'"{local_f}"')
+        self.assertIsNotNone(parsed_local)
+        self.assertTrue(parsed_local["sources"][0].startswith("file:///"))
+        self.assertEqual(Path(file_uri_to_path(parsed_local["sources"][0])), Path(local_f))
+        handle_key(mgr, ("PASTE", f'"{local_f}"'), state)
+        self.assertIsNotNone(state.modal)
+        handle_key(mgr, "\r", state)
+        self.assertIsNone(state.modal)
+        self.assertTrue(os.path.isfile(os.path.join(dl, "hello world.bin")))
+
+        # 3) URL whose saved file has a Content-Disposition name is detected on FIRST drop immediately
+        cd_file = os.path.join(dl, "real_report.pdf")
+        with open(cd_file, "wb") as fp:
+            fp.write(b"%PDF-1.4")
+        cd_url = "https://example.com/download?id=42"
+        j_cd = Job(url=cd_url, filename="real_report.pdf", dest=cd_file, status=Status.COMPLETED, total=8, downloaded=8)
+        mgr.store.upsert_job(j_cd)
+        with mock_env_no_probe():
+            handle_key(mgr, ("PASTE", cd_url), state)
+        self.assertIsNotNone(state.modal)
+        self.assertTrue(state.modal.payload["duplicate"]["exists"])
+        self.assertEqual(state.modal.payload["duplicate"]["kind"], "completed")
+        fn_fld = next(f for f in state.modal.fields if f.key == "filename")
+        self.assertEqual(fn_fld.value, "real_report.pdf")
+        # Editing filename manually clears duplicate warning
+        state.modal.focus_idx = next(i for i, f in enumerate(state.modal.fields) if f.key == "filename")
+        handle_key(mgr, "\x15", state)
+        _type_str(mgr, state, "brand_new_name.pdf")
+        self.assertFalse(state.modal.payload["duplicate"]["exists"])
+        state.modal = None
+
+        # 4) Auto-categorized completed file is detected inside its category subfolder
+        mgr.update_config(auto_categorize=True)
+        arch_dir = os.path.join(dl, "Archive")
+        os.makedirs(arch_dir, exist_ok=True)
+        arch_file = os.path.join(arch_dir, "bundle.zip")
+        with open(arch_file, "wb") as fp:
+            fp.write(b"PK\x03\x04")
+        j_arch = Job(url="https://example.com/bundle.zip", filename="bundle.zip", dest=arch_file, status=Status.COMPLETED, total=4, downloaded=4)
+        mgr.store.upsert_job(j_arch)
+        with mock_env_no_probe():
+            handle_key(mgr, ("PASTE", "https://example.com/bundle.zip"), state)
+        self.assertTrue(state.modal.payload["duplicate"]["exists"])
+
+        # 5) Thread-safe probe result queue sets ui_dirty and drains cleanly on main thread
+        probe_info = SimpleNamespace(size=4096, filename="server_final.zip")
+        state.modal.payload["user_edited_fn"] = False
+        state.modal.payload["probing"] = True
+        state.queue_probe_result(state.modal, probe_info)
+        self.assertTrue(state.ui_dirty.is_set())
+        self.assertTrue(state.drain_probe_results(mgr))
+        self.assertFalse(state.modal.payload["probing"])
+        self.assertEqual(state.modal.payload["size"], 4096)
+        self.assertEqual(next(f for f in state.modal.fields if f.key == "filename").value, "server_final.zip")
+        state.modal = None
+
+        # 6) RemoteMgr-shaped object uses check_duplicate/disk_free instead of crashing
+        class FakeRemote:
+            def get_config(self):
+                return {"download_dir": dl}
+
+            def check_duplicate(self, url, dest_dir=None, filename=None):
+                return {"exists": True, "kind": "completed", "filename": "remote.zip", "existing_size": 1024, "suggested_name": "remote (1).zip"}
+
+            def disk_free(self, path=None):
+                return 10 * 1024 * 1024
+
+        with mock_env_no_probe():
+            handle_key(FakeRemote(), ("PASTE", "https://example.com/remote.zip"), state)
+        self.assertIsNotNone(state.modal)
+        self.assertTrue(state.modal.payload["duplicate"]["exists"])
+        self.assertIn("Disk space:", state.modal.payload["size_line"])
+
+    @unittest.skipUnless(_HAS_RICH, "requires the optional 'tui' extra (rich)")
+    def test_missing_row_overlay_badge_and_click_redownload(self):
+        from opendl.core.model import Job
+        from unittest import mock
+
+        _, dl, mgr = self._mk_mgr()
+        j = Job(
+            url="https://example.com/gone.bin",
+            filename="gone.bin",
+            dest=os.path.join(dl, "gone.bin"),
+            status=Status.COMPLETED,
+            total=2048,
+            downloaded=2048,
+        )
+        mgr.store.upsert_job(j)
+        state = _TuiState()
+        state.inspector_open = False  # default closed view: row itself must be unmistakable
+        txt = _render_text(build_rich_renderable(mgr, state, term_width=120, term_height=28), width=120, height=28)
+        self.assertIn("! missing", txt)
+        self.assertIn("[R] re-download", txt)
+        self.assertIn("missing on disk", txt)
+
+        hit_rd = next((h for h in state.hitboxes if h[3] == ("row_redownload", 0)), None)
+        self.assertIsNotNone(hit_rd)
+        with mock.patch.object(mgr, "refresh", return_value=True) as m_ref:
+            handle_key(mgr, ("MOUSE", 0, (hit_rd[1] + hit_rd[2]) // 2, hit_rd[0]), state)
+            m_ref.assert_called_once_with(j.id)
+
+    def test_sea_glass_ui_reference_in_docs(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        target = "https://github.com/danielsolo707/sea-glass-ui"
+        for rel in ("README.md", os.path.join("docs", "wiki", "Web-Dashboard-and-TUI.md"), os.path.join("docs", "wiki", "Home.md")):
+            with open(os.path.join(root, rel), encoding="utf-8") as fp:
+                self.assertIn(target, fp.read(), f"Missing sea-glass-ui link in {rel}")
+
+
+def mock_env_no_probe():
+    from unittest import mock
+    return mock.patch.dict(os.environ, {"OPENDL_TUI_NO_PROBE": "1"})
+
 
 if __name__ == "__main__":
     unittest.main()

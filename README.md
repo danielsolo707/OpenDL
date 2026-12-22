@@ -25,6 +25,8 @@
 ### Dark Sea Glass Web Dashboard (`opendl web`)
 ![OpenDL Web Dashboard](https://raw.githubusercontent.com/danielsolo707/OpenDL/main/docs/screenshots/webui-downloads-dark.png)
 
+> The **Dark Sea Glass** visual language used across OpenDL is Daniel's own design system. For the reference kit, tokens, and components you can reuse in your own projects, visit **[sea-glass-ui](https://github.com/danielsolo707/sea-glass-ui)**.
+
 ### Interactive TUI Control Center (Split View + Live Inspector)
 ![OpenDL TUI Control Center](https://raw.githubusercontent.com/danielsolo707/OpenDL/main/docs/screenshots/tui-control-center.svg)
 
@@ -38,6 +40,7 @@
 ## Highlights
 
 - **Dark Sea Glass Web Dashboard** (`opendl web`, `opendl server`)
+  - Built on Daniel's own **Sea Glass** design language — see the reference project **[sea-glass-ui](https://github.com/danielsolo707/sea-glass-ui)** if you want to use the same style in your own apps.
   - Ergonomic 3-zone desktop layout with **6 swappable Sea Glass themes** (*Abyssal*, *Obsidian Reef*, *Amethyst*, *Volcanic*, *Lunar Slate*, and *Sea Glass Light*), collapsible sidebar with dynamic queue filters, context-aware top toolbar + `⋯` overflow menu, **1-click Snail Mode** background throttle pill, native **Fullscreen** toggle (`F`), and a persistent bottom status bar (live speed + sparkline, clickable `! N missing` alert, 1-click `SEQ 1-BY-1` toggle, and Speed Cap selector).
   - Power-user workflow: global `Ctrl+V` URL paste & Drag-and-Drop (links or `.txt` batch files), multi-select checkboxes + `Shift+Click` range select + `Ctrl+A` with a floating **Bulk Action Bar** (Pause, Resume, Low/Normal/High priority, Move Queue, Delete), sortable columns, native **Right-Click Context Menu**, and an instant auto-save **Smart Inspector** (`Overview` + `Job Events` tabs, live segment bars, `Download First` preemption, speed preset chips, **Open Folder** reveal button on loopback, and hash verification).
   - Optimized for speed & zero external stalls: system font stacks (instant first paint), single-request `/api/snapshot` polling, idle-pausing `rAF` wave animation, tab-visibility awareness (`visibilitychange`), HttpOnly `SameSite=Strict` cookie sessions (`POST /api/auth/login`), one-time `#pair=` auto sign-in when opened by `opendl web`, **1-click Browser Extension Pairing** & instant loopback token copy (`POST /api/token_reveal`), live **Bearer Token Rotation** (`POST /api/token_rotate`, auto-syncing the extension), HTML-escaped dynamic fields, and a nonce-gated script CSP (`script-src 'nonce-...'`; inline styles allowed via `style-src 'self' 'unsafe-inline'`).
