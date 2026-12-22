@@ -1,8 +1,8 @@
 # OpenDL
 
-**A download manager for humans and AI agents — MCP server (28 tools), CLI, Dark Sea Glass Web Dashboard, TUI, and browser extension, on a zero-dependency Python core (`0.1.2` early alpha).**
+**A download manager for humans and AI agents — MCP server (28 tools), CLI, Dark Sea Glass Web Dashboard, TUI, and browser extension, on a zero-dependency Python core (`0.1.3` early alpha).**
 
-[![Status: Alpha 0.1.2](https://img.shields.io/badge/status-alpha%200.1.2-f59e0b.svg)](https://github.com/danielsolo707/OpenDL/blob/main/CHANGELOG.md)
+[![Status: Alpha 0.1.3](https://img.shields.io/badge/status-alpha%200.1.3-f59e0b.svg)](https://github.com/danielsolo707/OpenDL/blob/main/CHANGELOG.md)
 [![PyPI](https://img.shields.io/pypi/v/opendl-cli.svg)](https://pypi.org/project/opendl-cli/)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-orange.svg)](https://github.com/danielsolo707/OpenDL/blob/main/LICENSE)
@@ -10,7 +10,7 @@
 [![Tests: 329](https://img.shields.io/badge/tests-329%20unit%20%26%20regression-34d399.svg)](#testing)
 [![CI](https://github.com/danielsolo707/OpenDL/actions/workflows/ci.yml/badge.svg)](https://github.com/danielsolo707/OpenDL/actions/workflows/ci.yml)
 
-> **Alpha Notice (`v0.1.2`):** OpenDL is an early public alpha. Its zero-dependency core engine, SQLite persistence, CLI, Web Dashboard, TUI, and MCP server are tested locally against embedded servers, while optional external backends (`aria2c`, `yt-dlp`, `qBittorrent`) and live multi-environment edge cases are still being hardened. See [CHANGELOG.md](https://github.com/danielsolo707/OpenDL/blob/main/CHANGELOG.md) for current scope and known caveats.
+> **Alpha Notice (`v0.1.3`):** OpenDL is an early public alpha. Its zero-dependency core engine, SQLite persistence, CLI, Web Dashboard, TUI, and MCP server are tested locally against embedded servers, while optional external backends (`aria2c`, `yt-dlp`, `qBittorrent`) and live multi-environment edge cases are still being hardened. See [CHANGELOG.md](https://github.com/danielsolo707/OpenDL/blob/main/CHANGELOG.md) for current scope and known caveats.
 
 **OpenDL** unites a policy-scoped **Model Context Protocol (MCP) server for AI agents**, a **mouse-enabled interactive TUI Control Center**, a scriptable **CLI**, a headless **HTTP JSON daemon with a Dark Sea Glass Web Dashboard**, and a **browser extension talking strictly to your local loopback daemon** — all powered by a pure Python standard-library core with SQLite WAL persistence and optional `aria2c`, `yt-dlp`, and `qBittorrent` backends.
 

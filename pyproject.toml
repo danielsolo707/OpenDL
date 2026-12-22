@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opendl-cli"
-version = "0.1.2"
+version = "0.1.3"
 description = "OpenDL — download manager for humans and AI agents (MCP server with 28 tools, CLI, Web Dashboard, TUI; zero-dependency core)"
 readme = "README.md"
 license = "LicenseRef-MITNC-1.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
-authors = [{ name = "Daniel Soleimany" }]
+authors = [{ name = "Daniel Soleimani" }]
 keywords = ["download", "download-manager", "mcp", "model-context-protocol", "ai-agents", "terminal", "tui", "cli", "aria2", "bittorrent", "yt-dlp"]
 classifiers = [
   "Development Status :: 3 - Alpha",

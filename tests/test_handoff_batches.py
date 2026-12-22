@@ -472,11 +472,11 @@ class TestBatch4UpdatesUninstallAndPyPI(unittest.TestCase):
         try:
             import tomllib  # type: ignore[import-not-found]
             data = tomllib.loads(pyproject_text)
-            self.assertEqual(data["project"]["authors"][0]["name"], "Daniel Soleimany")
+            self.assertEqual(data["project"]["authors"][0]["name"], "Daniel Soleimani")
             self.assertIn("mcp", data["project"]["description"].lower())
         except ModuleNotFoundError:
             # Python 3.10 stdlib has no tomllib.
-            self.assertRegex(pyproject_text, r'authors\s*=\s*\[\s*\{\s*name\s*=\s*"Daniel Soleimany"\s*\}\s*\]')
+            self.assertRegex(pyproject_text, r'authors\s*=\s*\[\s*\{\s*name\s*=\s*"Daniel Soleimani"\s*\}\s*\]')
             m = re.search(r'^description\s*=\s*"([^"]+)"', pyproject_text, re.MULTILINE)
             self.assertIsNotNone(m)
             assert m is not None

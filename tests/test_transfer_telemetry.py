@@ -11,8 +11,6 @@ import unittest
 import urllib.request
 from http.server import ThreadingHTTPServer
 
-from rich.console import Console
-
 from opendl.core import DownloadManager
 from opendl.core.errors import classify_error
 from opendl.core.model import Job, Status
@@ -31,8 +29,17 @@ from opendl.tui.views import build_rich_renderable
 from opendl.web.daemon import _make_handler
 from opendl.web.dashboard import render_dashboard
 
+try:
+    import rich  # noqa: F401
+
+    _HAS_RICH = True
+except ImportError:
+    _HAS_RICH = False
+
 
 def _render_tui_text(mgr, state, width=130, height=34) -> str:
+    from rich.console import Console
+
     rend = build_rich_renderable(
         mgr,
         state,
@@ -184,6 +191,7 @@ class TestWebDockApiAndTuiProgress(unittest.TestCase):
         self.assertFalse(os.path.exists(orphan_hls))
         self.assertTrue(os.path.exists(j.dest + ".part"))
 
+    @unittest.skipUnless(_HAS_RICH, "requires the optional 'tui' extra (rich)")
     def test_tui_renders_streaming_progress_grid_conns_and_error_diagnosis(self):
         mgr = DownloadManager(download_dir=self.tmp, db_path=os.path.join(self.tmp, "tui.db"), auto_categorize=False)
         self.addCleanup(mgr.store.close)
