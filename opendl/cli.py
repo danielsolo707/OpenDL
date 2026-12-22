@@ -1078,6 +1078,14 @@ def main(argv: Optional[list] = None) -> int:
                     mgr.stop()
             if args.json or args.output_version == 1:
                 _json({"ok": ok}, version1=args.output_version == 1)
+            elif ok:
+                print(format_user_success("Done. All waited downloads completed."))
+            else:
+                print(format_user_error(
+                    "Wait finished, but not every download completed.",
+                    "At least one waited job is missing, paused, cancelled, or failed.",
+                    "Run `opendl ls` to see each job's status, then `opendl resume <id>` or `opendl wait <id>` to retry.",
+                ), file=sys.stderr)
             return 0 if ok else 1
 
         if cmd == "rm":

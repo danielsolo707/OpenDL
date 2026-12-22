@@ -305,6 +305,8 @@ class RemoteMgr:
         while True:
             jobs = self.list()
             if ids is not None:
+                if not ids <= {j.id for j in jobs}:
+                    return False
                 jobs = [j for j in jobs if j.id in ids]
             pending = [j for j in jobs if j.status in (Status.QUEUED, Status.ACTIVE)]
             if not pending:

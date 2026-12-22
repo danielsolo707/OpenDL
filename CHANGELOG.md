@@ -2,6 +2,12 @@
 
 All notable changes to OpenDL are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **`opendl wait` is no longer silent:** it prints a clear success confirmation when every waited download completed, and a what/why/next-step error (exit code 1) when a waited job is missing, paused, cancelled, or failed. Remote-daemon `wait` now also returns failure for unknown job ids, matching local behavior.
+- **README test count reconciled:** badge and Testing section now both state the real suite size (331 tests).
+
 ## [0.1.3] - 2026-12-22 (Sea Glass Bottom Dock, Release Hardening, Localhost Auto-Auth & CI/PyPI Fixes)
 
 ### Added
@@ -19,6 +25,8 @@ All notable changes to OpenDL are documented in this file.
 - **22 Public-Release Engine & Resilience Fixes:**
   - Atomic `.opendl` flush ordering (never commits resume metadata if disk flush fails), `.part` preservation across `refresh()` URL changes, captive-portal/login HTML guard before writing `.part`, transparent `gzip`/`deflate` stream handling, per-span stall/slow-tail watchdog, offline/sleep-wake `waiting_network` backoff without burning retry budget, live `Single -> Multi` upgrade via warm stream handoff, redirect-scoped cookie jar + loop detection, periodic free-space checks during unknown-size streaming, weak/per-POP ETag tolerance + clean `200 OK` fallback, genuine 0-byte file completion (`416 bytes */0`), IRI/IDNA normalization + Happy Eyeballs fast IPv4/IPv6 fallback, explicit `HTTP 407` proxy auth detection, RFC 5987/2047 `Content-Disposition` + MIME extension inference, Windows `MAX_PATH` protection + exponential Defender/AV lock retry (`WinError 32`), Linux `posix_fallocate` for large files, late-rename destination collision reservation, HLS `#EXT-X-ENDLIST` live detection & progress estimate, `aria2c` live speed-limit/Snail hook + bitfield telemetry, and Windows `taskkill /T /F` process-tree cleanup for `yt-dlp`/`ffmpeg`.
   - Fixed Web Dashboard Dropzone drag-and-drop bugs (`.torrent` staging, `.txt` batch files, duplicate check, and full-viewport overlay edge cases).
+  - **TUI Drop Zone fixes:** Windows drag-hover overlay now appears while a file/link is dragged over the terminal (before release, no need to press `D` first), POSIX bracketed-paste drops reliably open the New Download modal, duplicate downloads are detected in the modal before confirming, and completed jobs whose file was deleted or moved show a clear `missing` status with a Re-download action.
+  - **Dark Sea Glass attribution:** README and wiki now credit Dark Sea Glass as Daniel's own design language and link the [sea-glass-ui](https://github.com/danielsolo707/sea-glass-ui) reference repository.
   - Guarded optional `rich` import in `tests/test_transfer_telemetry.py` with `_HAS_RICH` so core-only (`--no-deps`) `unittest discover` passes cleanly across all CI platforms.
   - Corrected author name spelling to `Daniel Soleimani` in `LICENSE`, `pyproject.toml`, and metadata tests.
 

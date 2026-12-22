@@ -163,6 +163,25 @@ class TestBatch1CliErrorsAndPaths(unittest.TestCase):
             self.assertIn("NOT started yet", err_buf.getvalue())
             self.assertIn("opendl wait", err_buf.getvalue())
 
+    def test_wait_reports_success_and_failure_never_silent(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            db = os.path.join(td, "opendl.db")
+            dl = os.path.join(td, "dl")
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, {"OPENDL_STATE_DIR": td}, clear=False), \
+                 contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = cli_main(["--db", db, "-o", dl, "wait"])
+            self.assertEqual(rc, 0)
+            self.assertIn("Done. All waited downloads completed.", out_buf.getvalue())
+
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, {"OPENDL_STATE_DIR": td}, clear=False), \
+                 contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = cli_main(["--db", db, "-o", dl, "wait", "no-such-job-id"])
+            self.assertEqual(rc, 1)
+            self.assertIn("Error: Wait finished", err_buf.getvalue())
+            self.assertIn("Next step:", err_buf.getvalue())
+
     def test_add_without_daemon_tty_autostarts_transparently(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             db = os.path.join(td, "opendl.db")
